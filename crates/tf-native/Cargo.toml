@@ -1,0 +1,19 @@
+[package]
+name = "tf-native"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[[bin]]
+name = "tensorfold-native"
+path = "src/main.rs"
+
+[dependencies]
+tf-engine-host = { path = "../tf-engine-host" }
+tf-lane-host = { path = "../tf-lane-host" }
+tf-lanes = { path = "../tf-lanes" }
+tf-server = { path = "../tf-server" }
+tf-tokenizer = { path = "../tf-tokenizer" }
+tf-template = { path = "../tf-template" }
+tf-json = { path = "../tf-json" }
+libc = "0.2"

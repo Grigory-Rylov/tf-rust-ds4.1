@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["crates/tf-sampling", "crates/tf-tokenizer", "crates/tf-json", "crates/tf-template", "crates/tf-tools", "crates/tf-config", "crates/tf-engram", "crates/tf-engine-host", "crates/tf-kernels", "crates/tf-safetensors", "crates/tf-server", "crates/tf-lanes", "crates/tf-lane-host", "crates/tf-native"]

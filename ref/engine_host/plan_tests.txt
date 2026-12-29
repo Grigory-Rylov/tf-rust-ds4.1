@@ -1,0 +1,113 @@
+test "an F16 router bias plans as its stored slice; an F16 sink is still refused" {
+    const a = testing.allocator;
+    const c: Config = .{};
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const count = c.expertsOf(42).count;
+    const data = try @import("pack.zig").image(a, &.{
+        .{ .name = "mtp.0.ffn.gate.bias", .dtype = "F16", .shape = &.{count} },
+        .{ .name = "mtp.0.attn.attn_sink", .dtype = "F16", .shape = &.{c.heads} },
+    });
+    defer a.free(data);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = data });
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", a);
+    defer a.free(dir);
+    var p = try Pack.open(a, testing.io, dir);
+    defer p.deinit();
+    var b: Builder = .{ .a = arena.allocator(), .c = &c, .pack = &p, .o = .{ .rank = 0, .world = 1 } };
+    var bias: ?names.NativeSpec = null;
+    var sink: ?names.NativeSpec = null;
+    for ((try names.blockNatives(&c, 42)).items()) |s| {
+        if (std.mem.eql(u8, s.suffix, "ffn.gate.bias")) bias = s;
+        if (std.mem.eql(u8, s.suffix, "attn.attn_sink")) sink = s;
+    }
+    const v = try b.native("mtp.0.ffn.gate.bias", bias.?);
+    try testing.expectEqual(@as(u64, 2 * count), v.bytes);
+    try testing.expectError(error.UnexpectedTensor, b.native("mtp.0.attn.attn_sink", sink.?));
+}
+
+test "CUDA rank planning selects EXL3 over a kept dense sibling from headers alone" {
+    const a = testing.allocator;
+    const prefix = "layers.2.attn.compressor.wkv";
+    var p = Pack.init(a);
+    defer p.deinit();
+    const dense = "{\"layers.2.attn.compressor.wkv.weight\":{\"dtype\":\"BF16\",\"shape\":[512,5120],\"data_offsets\":[0,5242880]}}";
+    const quant = "{\"layers.2.attn.compressor.wkv.trellis\":{\"dtype\":\"I16\",\"shape\":[320,32,80],\"data_offsets\":[0,1638400]}," ++
+        "\"layers.2.attn.compressor.wkv.suh\":{\"dtype\":\"F16\",\"shape\":[5120],\"data_offsets\":[1638400,1648640]}," ++
+        "\"layers.2.attn.compressor.wkv.svh\":{\"dtype\":\"F16\",\"shape\":[512],\"data_offsets\":[1648640,1649664]}}";
+    try p.addHeader("native.safetensors", dense, 5242880);
+    try p.addHeader("layer-02.safetensors", quant, 1649664);
+    const c: Config = .{};
+    for ([_]u32{ 0, 1 }) |rank| {
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        var b: Builder = .{ .a = arena.allocator(), .c = &c, .pack = &p, .o = .{ .rank = rank, .world = 2 } };
+        const g = try b.group(.wq_a, prefix, .whole, 5120, 512);
+        try testing.expectEqual(@as(u32, 10), g.form.exl3.full.k2());
+        try testing.expectEqual(@as(u64, 1638400), g.form.exl3.part.trellis.bytes());
+        try testing.expect(!b.used.contains("layers.2.attn.compressor.wkv.weight"));
+        try testing.expect(names.ignored("layers.2.attn.compressor.wkv.weight", &p));
+    }
+    try testing.expect((try p.projection(prefix)) == .dense);
+    var reversed = Pack.init(a);
+    defer reversed.deinit();
+    try reversed.addHeader("layer-02.safetensors", quant, 1649664);
+    try reversed.addHeader("native.safetensors", dense, 5242880);
+    var buf: [256]u8 = undefined;
+    try testing.expectEqual(@as(u32, 10), (try reversed.group(prefix, &buf)).k2());
+    reversed.names.getPtr("layers.2.attn.compressor.wkv.trellis").?.dtype = .f16;
+    try testing.expectError(error.BadTrellis, reversed.group(prefix, &buf));
+    _ = p.names.swapRemove("layers.2.attn.compressor.wkv.weight");
+    try testing.expectEqual(@as(u32, 10), (try p.group(prefix, &buf)).k2());
+    _ = p.names.swapRemove("layers.2.attn.compressor.wkv.trellis");
+    try testing.expectError(error.MissingTensor, p.group(prefix, &buf));
+    try p.addHeader("dense-only.safetensors", dense, 5242880);
+    try testing.expectError(error.UnsupportedDenseProjection, p.group(prefix, &buf));
+}
+
+test "TF_DSV41_FLOAT_LINEAR off refuses a float-only projection; on, it plans as a native matrix" {
+    const a = testing.allocator;
+    const prefix = "layers.2.attn.compressor.wkv";
+    const c: Config = .{};
+    var p = Pack.init(a);
+    defer p.deinit();
+    try p.addHeader("float.safetensors", "{\"layers.2.attn.compressor.wkv.weight\":{\"dtype\":\"BF16\",\"shape\":[512,5120],\"data_offsets\":[0,5242880]}}", 5242880);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const spec: names.GroupSpec = .{ .proj = .comp_wkv, .suffix = "attn.compressor.wkv", .split = .whole, .k = c.hidden, .n = c.head_dim };
+    // off (the default): the groups are planned as before, and a projection with no trellis is refused as before
+    var off: Builder = .{ .a = arena.allocator(), .c = &c, .pack = &p, .o = .{ .rank = 1, .world = 2 } };
+    try testing.expect(try off.plainSpec(spec, 2, prefix) == null);
+    try testing.expectError(error.MissingTensor, off.group(spec.proj, prefix, spec.split, spec.k, spec.n));
+    var on: Builder = .{ .a = arena.allocator(), .c = &c, .pack = &p, .o = .{ .rank = 1, .world = 2, .float_linear = true } };
+    const v = try on.native("layers.2.attn.compressor.wkv.weight", (try on.plainSpec(spec, 2, prefix)).?);
+    try testing.expectEqual(@as(u64, 5242880), v.bytes);
+    try testing.expect(on.used.contains("layers.2.attn.compressor.wkv.weight"));
+    // these keep their group: a DSpark block, a rank-split or unlisted projection, one also stored as EXL3
+    try testing.expect(try on.plainSpec(spec, c.layers, prefix) == null);
+    try testing.expect(names.plainOf(.{ .proj = .comp_wkv, .suffix = "attn.compressor.wkv", .split = .col, .k = c.hidden, .n = c.head_dim }) == null);
+    try testing.expect(names.plainOf(.{ .proj = .wkv, .suffix = "attn.wkv", .split = .whole, .k = c.hidden, .n = c.head_dim }) == null);
+    try p.addHeader("layer-02.safetensors", "{\"layers.2.attn.compressor.wkv.trellis\":{\"dtype\":\"I16\",\"shape\":[320,32,80],\"data_offsets\":[0,1638400]}}", 1638400);
+    try testing.expect(try on.plainSpec(spec, 2, prefix) == null);
+}
+
+test "TF_DSV41_FLOAT_LINEAR leaves a dense projection with rotation scales refused, on or off" {
+    const a = testing.allocator;
+    const prefix = "layers.2.attn.compressor.wkv";
+    const c: Config = .{};
+    var p = Pack.init(a);
+    defer p.deinit();
+    try p.addHeader("dense.safetensors", "{\"layers.2.attn.compressor.wkv.weight\":{\"dtype\":\"BF16\",\"shape\":[512,5120],\"data_offsets\":[0,5242880]}," ++
+        "\"layers.2.attn.compressor.wkv.suh\":{\"dtype\":\"F16\",\"shape\":[5120],\"data_offsets\":[5242880,5253120]}," ++
+        "\"layers.2.attn.compressor.wkv.svh\":{\"dtype\":\"F16\",\"shape\":[512],\"data_offsets\":[5253120,5254144]}}", 5254144);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const spec: names.GroupSpec = .{ .proj = .comp_wkv, .suffix = "attn.compressor.wkv", .split = .whole, .k = c.hidden, .n = c.head_dim };
+    for ([_]bool{ false, true }) |on| {
+        var b: Builder = .{ .a = arena.allocator(), .c = &c, .pack = &p, .o = .{ .rank = 1, .world = 2, .float_linear = on } };
+        try testing.expect(try b.plainSpec(spec, 2, prefix) == null);
+        try testing.expectError(error.UnsupportedDenseProjection, b.group(spec.proj, prefix, spec.split, spec.k, spec.n));
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "tf-config"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Rust port of TensorFold's DeepSeek-V4.1-Flash config and CSA2 topology (Zig: families/deepseek_v41/config.zig)"
+
+[dependencies]
+tf-json = { path = "../tf-json" }
+
+[dev-dependencies]
+sha2 = "0.10"

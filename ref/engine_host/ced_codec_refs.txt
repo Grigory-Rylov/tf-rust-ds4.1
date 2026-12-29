@@ -1,0 +1,349 @@
+    out[0] = .{ .row = r, .n = first, .at = 0 };
+    if (first == total) return out[0..1];
+    out[1] = .{ .row = 0, .n = total - first, .at = first };
+    return out[0..2];
+}
+
+/// The stash roles (streams [ring, 4 D], normed input, fp32 pre / post [ring, 4], comb [ring, 16]) in glue-step order.
+pub const roles = [_][]const u8{ "s.ced.x", "s.ced.out", "s.ced.pre", "s.ced.post", "s.ced.comb" };
+
+test "replay rules as replay.py / sessions.py / batch.py" {
+    const cfg: Config = .{};
+    try std.testing.expectEqual(@as(u32, 20), try decoderStart(&cfg));
+    // n <= 128: R0 = 0, the decoder sees the whole prefilled part
+    try std.testing.expectEqual(Tail{ .r0 = 0, .m = 0 }, tailOf(0));
+    try std.testing.expectEqual(Tail{ .r0 = 0, .m = 44 }, tailOf(44));
+    try std.testing.expectEqual(Tail{ .r0 = 0, .m = 127 }, tailOf(127));
+    // n = 129 (end 128): R0 = 1 = n - 128
+    try std.testing.expectEqual(Tail{ .r0 = 1, .m = 127 }, tailOf(128));
+    try std.testing.expectEqual(Tail{ .r0 = 32768 - 128, .m = 127 }, tailOf(32767));
+    try std.testing.expectEqual(@as(u64, 32), snapshotPoint(33));
+    try std.testing.expectEqual(@as(u64, 32), snapshotPoint(48));
+    try std.testing.expectEqual(@as(u64, 48), snapshotPoint(49));
+    try std.testing.expectEqual(@as(?u64, null), savePoint(60, 0)); // S = 48 < session_min
+    try std.testing.expectEqual(@as(?u64, 64), savePoint(65, 0));
+    try std.testing.expectEqual(@as(?u64, null), savePoint(65, 64)); // nothing past the resumed position
+    try std.testing.expectEqual(@as(?u64, 4096), savePoint(4100, 1024));
+    // a decoder layer with Engram, or no ratio-1 layer: refused
+    var bad = cfg;
+    bad.engram_layers = @TypeOf(cfg.engram_layers).of(&.{ 1, 24 });
+    try std.testing.expectError(error.EngramInDecoder, decoderStart(&bad));
+}
+
+test "the DSpark hand-off: the decoder pass's rows whole, a longer run's last window" {
+    // replay, n = 1,536: the tail [1408, 1535), 127 rows, one ingest at R0
+    try std.testing.expectEqual(Handoff{ .start = 1408, .row0 = 0, .n = 127 }, handoff(tailOf(1535).r0, tailOf(1535).m, 128).?);
+    // a prompt of 45 tokens: its 44 prefilled rows from 0
+    try std.testing.expectEqual(Handoff{ .start = 0, .row0 = 0, .n = 44 }, handoff(tailOf(44).r0, tailOf(44).m, 128).?);
+    // full mode, a last segment of 2,048 rows at 4,096: its last 128
+    try std.testing.expectEqual(Handoff{ .start = 4096 + 1920, .row0 = 1920, .n = 128 }, handoff(4096, 2048, 128).?);
+    try std.testing.expectEqual(@as(?Handoff, null), handoff(0, 0, 128));
+}
+
+test "the stash: the last rows of every segment, a gap restarts it, two ring runs at most" {
+    var s: Stash = .{};
+    var ids: [300]u32 = undefined;
+    for (&ids, 0..) |*t, i| t.* = @intCast(1000 + i);
+    s.extend(0, ids[0..100]);
+    try std.testing.expect(s.covers(0, 100));
+    s.extend(100, ids[100..300]);
+    try std.testing.expectEqual(@as(u64, 300 - keep), s.lo());
+    try std.testing.expect(s.covers(173, 300));
+    try std.testing.expect(!s.covers(172, 300));
+    try std.testing.expect(!s.covers(173, 299));
+    var got: [keep]u32 = undefined;
+    s.tail(173, 300, &got);
+    try std.testing.expectEqualSlices(u32, ids[173..300], &got);
+    // a segment that does not start at hi: the stash starts over there (a restored slot whose stash ended elsewhere)
+    s.extend(500, ids[0..10]);
+    try std.testing.expectEqual(@as(u64, 500), s.lo());
+    try std.testing.expect(!s.covers(495, 510));
+    var sp: [2]Span = undefined;
+    try std.testing.expectEqualSlices(Span, &.{ .{ .row = 44, .n = 84, .at = 0 }, .{ .row = 0, .n = 43, .at = 84 } }, spans(300, 427, &sp));
+    try std.testing.expectEqualSlices(Span, &.{.{ .row = 0, .n = 127, .at = 0 }}, spans(256, 383, &sp));
+    try std.testing.expectEqual(@as(usize, 0), spans(7, 7, &sp).len);
+}
+
+test "CED compact tail and ring copies match a linear sliding-window oracle across chunk boundaries" {
+    const t = std.testing;
+    const cfg: Config = .{};
+    var ids: [521]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(10000 + 17 * i);
+    // The oracle scans absolute positions; it neither wraps a ring nor calls tailOf to choose visible keys.
+    for ([_]u64{ 0, 65520, (1 << 20) - ids.len }) |origin| {
+        for ([_]usize{ 1, 15, 16, 17, 127, 128, 129, 257, ids.len }) |chunk| {
+            var stash: Stash = .{};
+            var device: [ring]u32 = @splat(0);
+            var used: usize = 0;
+            while (used < ids.len) {
+                const next = @min(used + chunk, ids.len);
+                stash.extend(origin + used, ids[used..next]);
+                // Model the independent device stash, whose compact reads are driven by spans().
+                for (used..next) |i| device[(origin + i) % ring] = ids[i];
+                used = next;
+                const end = origin + used;
+                var expected: [keep]u32 = undefined;
+                var count: usize = 0;
+                for (ids[0..used], 0..) |id, i| {
+                    if (end - (origin + i) < cfg.window) {
+                        expected[count] = id;
+                        count += 1;
+                    }
+                }
+                const from = end - count;
+                try t.expect(stash.covers(from, end));
+                var got: [keep]u32 = undefined;
+                stash.tail(from, end, &got);
+                try t.expectEqualSlices(u32, expected[0..count], got[0..count]);
+                var copied: [keep]u32 = @splat(0);
+                var pieces: [2]Span = undefined;
+                var total: usize = 0;
+                for (spans(from, end, &pieces)) |piece| {
+                    @memcpy(copied[piece.at..][0..piece.n], device[piece.row..][0..piece.n]);
+                    total += piece.n;
+                }
+                try t.expectEqual(count, total);
+                try t.expectEqualSlices(u32, expected[0..count], copied[0..count]);
+                if (origin == 0) {
+                    const tail = tailOf(end);
+                    try t.expectEqual(from, tail.r0);
+                    try t.expectEqual(count, tail.m);
+                }
+                if (from > 0) try t.expect(!stash.covers(from - 1, end));
+                try t.expect(!stash.covers(from, end + 1));
+            }
+        }
+    }
+}
+
+test "CED restore or rewind cannot reuse stale rows before the replacement segment" {
+    const t = std.testing;
+    var old: [300]u32 = undefined;
+    for (&old, 0..) |*id, i| id.* = @intCast(i + 1);
+    const replacement = [_]u32{ 901, 902, 903, 904 };
+    // Both a backward restore and a forward gap invalidate the old contiguous history.
+    for ([_]u64{ 16, 127, 128, 255, 512 }) |restart| {
+        var stash: Stash = .{};
+        stash.extend(0, &old);
+        stash.extend(restart, &replacement);
+        try t.expect(!stash.covers(restart - 1, restart + replacement.len));
+        try t.expect(stash.covers(restart, restart + replacement.len));
+        var got: [replacement.len]u32 = undefined;
+        stash.tail(restart, restart + replacement.len, &got);
+        try t.expectEqualSlices(u32, &replacement, &got);
+    }
+}
+====CODEC
+//! Host tests for Disk.validate: the invariants nothing else maintains, and the checks that stay.
+const std = @import("std");
+const t = std.testing;
+const codec = @import("session_codec.zig");
+const sg = @import("sessions_gpu.zig");
+const ced = @import("ced.zig");
+const eh = @import("engram_host.zig");
+const fwd = @import("forward.zig");
+const config = @import("config.zig");
+const cuda_kv = @import("cuda_kv.zig");
+const Blob = @import("kv").sessions.disk.Blob;
+const Measure = @import("kv").sess.Measure;
+
+const vocab: u32 = 1000;
+const capacity: u64 = 1 << 24;
+const window: u64 = 128;
+const role = "swa_values";
+
+// One arena per image, so the leak checker only ever reports a real leak.
+const Image = struct {
+    arena: *std.heap.ArenaAllocator,
+    slot: []u8,
+    piece: []u8,
+    blobs: []Blob,
+    pieces: []sg.Piece,
+
+    fn write(self: *Image, off: usize, v: u64) void {
+        std.mem.writeInt(u64, self.slot[off..][0..8], v, .little);
+    }
+
+    fn writeId(self: *Image, off: usize, v: u32) void {
+        std.mem.writeInt(u32, self.slot[off..][0..4], v, .little);
+    }
+};
+
+// The stash's ids ride at ced_at + 16, indexed the way the restore reads them back.
+fn idOff(i: usize) usize {
+    return sg.Sessions.ced_at + 16 + 4 * i;
+}
+
+// Only the six fields `validate` reads are assigned; the rest is never touched, so no GPU is needed.
+fn sessions(im: *Image, m: Measure, ds_rings: bool) !sg.Sessions {
+    const a = im.arena.allocator();
+    const cfg = try a.create(config.Config);
+    cfg.* = undefined;
+    cfg.vocab = vocab;
+    const f = try a.create(fwd.Forward);
+    f.* = undefined;
+    f.cfg = cfg;
+    const kx = try a.create(cuda_kv.Kv);
+    kx.* = undefined;
+    kx.opts.capacity = capacity;
+    var s: sg.Sessions = undefined;
+    s.f = f;
+    s.kx = kx;
+    s.pieces = im.pieces;
+    s.measure = m;
+    s.ds_rings = ds_rings;
+    return s;
+}
+
+fn meas(replay: bool, ds_blocks: u64) Measure {
+    return .{ .rings = 1, .window = window, .carries = 0, .head_dim = 1, .hidden = 1, .hc = 1, .ds_blocks = ds_blocks, .replay = replay };
+}
+
+fn image(pos: u64, tail_len: u64, from: u64, hi: u64, ds: u64) !Image {
+    const ar = try t.allocator.create(std.heap.ArenaAllocator);
+    errdefer t.allocator.destroy(ar);
+    ar.* = std.heap.ArenaAllocator.init(t.allocator);
+    const a = ar.allocator();
+    var im = Image{
+        .arena = ar,
+        .slot = try a.alloc(u8, sg.Sessions.slot_bytes),
+        .piece = try a.alloc(u8, 4),
+        .blobs = try a.alloc(Blob, 2),
+        .pieces = try a.alloc(sg.Piece, 1),
+    };
+    errdefer free(&im);
+    im.pieces[0] = .{ .role = role, .len = 4 };
+    @memset(im.slot, 0);
+    @memset(im.piece, 0);
+    im.write(0, pos);
+    im.write(8, tail_len);
+    for (0..eh.max_ngram) |i| im.writeId(16 + 4 * i, 7); // valid tail ids: only stash/ds can fail below
+    im.write(sg.Sessions.ced_at, from);
+    im.write(sg.Sessions.ced_at + 8, hi);
+    im.write(sg.Sessions.ds_at, ds);
+    im.blobs[0] = .{ .name = "slot", .bytes = im.slot };
+    im.blobs[1] = .{ .name = role, .bytes = im.piece };
+    return im;
+}
+
+fn free(im: *Image) void {
+    im.arena.deinit();
+    t.allocator.destroy(im.arena);
+}
+
+// A prompt ingested as one segment: from = 0, hi = the whole prompt, a span far past the 128-slot ids ring.
+test "session_codec: a replay stash spanning far more than the ring is a valid image" {
+    var im = try image(59776, 3, 0, 59776, 128);
+    defer free(&im);
+    const s = try sessions(&im, meas(true, 1), false);
+    const m = try codec.validate(&s, im.blobs);
+    try t.expectEqual(@as(u64, 59776), m.pos);
+    try t.expectEqual(@as(u64, 0), m.stash.from);
+    try t.expectEqual(@as(u64, 59776), m.stash.hi);
+    try t.expectEqual(@as(u64, 128), m.ds);
+}
+
+// Sessions.init gives rings only under `!replay and ds_blocks > 0`; snapshot parks ds for any ds_blocks > 0.
+test "session_codec: a parked drafter offset without drafter rings is a valid image" {
+    var im = try image(9000, 3, 0, 9000, window);
+    defer free(&im);
+    const s = try sessions(&im, meas(true, 1), false);
+    try t.expect(!s.ds_rings);
+    const m = try codec.validate(&s, im.blobs);
+    try t.expectEqual(window, m.ds);
+}
+
+// A false invariant removed must not take a real one with it: the last held position is still checked.
+test "session_codec: an out-of-vocabulary id inside the kept window still fails" {
+    var im = try image(59776, 3, 0, 59776, 128);
+    defer free(&im);
+    im.writeId(idOff((59776 - 1) % ced.ring), vocab); // the last held position
+    const s = try sessions(&im, meas(true, 1), false);
+    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
+}
+
+// Positions below lo() = @max(from, hi -| keep) are recycled rows the window no longer owns, so unvalidated.
+test "session_codec: an id below the held window is not validated" {
+    var im = try image(59776, 3, 0, 59776, 128);
+    defer free(&im);
+    const below: usize = (59776 - ced.keep - 1) % ced.ring; // one row before lo()
+    im.writeId(idOff(below), 0xFFFF_FFFF);
+    const s = try sessions(&im, meas(true, 1), false);
+    const m = try codec.validate(&s, im.blobs);
+    try t.expectEqual(@as(u64, 59776), m.stash.hi);
+}
+
+test "session_codec: a blob count that is not pieces + 1 fails" {
+    var im = try image(9000, 3, 0, 9000, 0);
+    defer free(&im);
+    const s = try sessions(&im, meas(true, 0), false);
+    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs[0..1]));
+}
+
+test "session_codec: a role the pieces do not declare fails" {
+    var im = try image(9000, 3, 0, 9000, 0);
+    defer free(&im);
+    im.blobs[1].name = "not_a_role";
+    const s = try sessions(&im, meas(true, 0), false);
+    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
+}
+
+test "session_codec: a piece of the wrong length fails" {
+    var im = try image(9000, 3, 0, 9000, 0);
+    defer free(&im);
+    im.piece = try im.arena.allocator().alloc(u8, 3); // the piece declares 4
+    @memset(im.piece, 0);
+    im.blobs[1].bytes = im.piece;
+    const s = try sessions(&im, meas(true, 0), false);
+    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
+}
+
+test "session_codec: a slot of the wrong size fails" {
+    var im = try image(9000, 3, 0, 9000, 0);
+    defer free(&im);
+    const short = try im.arena.allocator().alloc(u8, sg.Sessions.slot_bytes - 1);
+    @memcpy(short, im.slot[0..short.len]);
+    im.blobs[0].bytes = short;
+    const s = try sessions(&im, meas(true, 0), false);
+    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
+}
+
+test "session_codec: a position past the pool's capacity fails" {
+    var im = try image(capacity + 1, 3, 0, capacity + 1, 0);
+    defer free(&im);
+    const s = try sessions(&im, meas(true, 0), false);
+    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
+}
+
+test "session_codec: from ahead of hi, and hi ahead of pos, both fail" {
+    var a = try image(9000, 3, 9001, 9000, 0);
+    defer free(&a);
+    var b = try image(9000, 3, 0, 9001, 0);
+    defer free(&b);
+    const s = try sessions(&a, meas(true, 0), false);
+    try t.expectError(error.BadBlob, codec.validate(&s, a.blobs));
+    try t.expectError(error.BadBlob, codec.validate(&s, b.blobs));
+}
+
+test "session_codec: a tail id past the vocabulary fails" {
+    var im = try image(9000, 3, 0, 9000, 0);
+    defer free(&im);
+    im.writeId(16, vocab); // tail position 0, inside tail_len
+    const s = try sessions(&im, meas(true, 0), false);
+    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
+}
+
+test "session_codec: a drafter offset past the window fails" {
+    var im = try image(9000, 3, 0, 9000, window + 1);
+    defer free(&im);
+    const s = try sessions(&im, meas(true, 1), false);
+    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
+}
+
+// The surviving replay guard: dropping the span bound must not have swept this one away with it.
+test "session_codec: a stash outside replay still fails" {
+    var im = try image(9000, 3, 0, 9000, 0);
+    defer free(&im);
+    const s = try sessions(&im, meas(false, 0), true);
+    try t.expectError(error.BadBlob, codec.validate(&s, im.blobs));
+}

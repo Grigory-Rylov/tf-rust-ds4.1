@@ -1,0 +1,1126 @@
+//! Backend implementation of the API routes over a pluggable engine.
+//! Mirrors the handler half of `server.zig` (`openai.zig` chat/completions, token and status routes).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tf_json::{Object, Options, Value};
+
+use crate::api_server::ApiBackend;
+use crate::errors::{self, Cx, Kind};
+use crate::key_store::Matched;
+use crate::openai_plan::{self, ChatInput, PlanConfig};
+use crate::router::Route;
+use crate::status_routes::{self, EngineStatus, ServerConfig, StatsCounters};
+use crate::token_routes::Tokenizer;
+use crate::{json_body, metrics, sse, token_routes, Request, Response};
+
+/// A streamed reply fragment handed to the transport by the engine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delta {
+    Content(Vec<u8>),
+    Reasoning(Vec<u8>),
+}
+
+/// The engine's finished reply, before the HTTP layer shapes it.
+#[derive(Clone, Debug)]
+pub struct Reply {
+    pub content: Vec<u8>,
+    pub reasoning: Vec<u8>,
+    pub finish_reason: String,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub stop_sequence: Option<String>,
+    pub runtime: Option<Value>,
+    pub speculative: Option<Value>,
+}
+
+impl Default for Reply {
+    fn default() -> Self {
+        Self {
+            content: Vec::new(),
+            reasoning: Vec::new(),
+            finish_reason: "stop".to_string(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            reasoning_tokens: 0,
+            stop_sequence: None,
+            runtime: None,
+            speculative: None,
+        }
+    }
+}
+
+/// The engine behind the OpenAI-compatible API.
+pub trait Engine: EngineStatus {
+    fn tokenizer(&self) -> &dyn Tokenizer;
+
+    fn render_messages(
+        &self,
+        messages: &Value,
+        add_generation_prompt: bool,
+    ) -> Result<Vec<u32>, Cx>;
+
+    fn complete(
+        &mut self,
+        input: &ChatInput,
+        stream: bool,
+        emit: &mut dyn FnMut(Delta),
+    ) -> Result<Reply, Cx>;
+}
+
+/// An `ApiBackend` that serves the status, token and completion routes from an [`Engine`].
+pub struct ServerBackend<E: Engine> {
+    pub engine: E,
+    pub config: ServerConfig,
+    pub metrics: metrics::Metrics,
+    pub keys_enabled: bool,
+    pub created: i64,
+    pub logprobs: bool,
+    pub exact_token_bytes: bool,
+    pub prompt_logprobs: bool,
+    pub strict: bool,
+    pub needs_user_after_tool: bool,
+    pub effort_levels: Vec<&'static str>,
+}
+
+impl<E: Engine> ServerBackend<E> {
+    pub fn new(
+        engine: E,
+        config: ServerConfig,
+        metrics: metrics::Metrics,
+        keys_enabled: bool,
+        created: i64,
+    ) -> Self {
+        Self {
+            engine,
+            config,
+            metrics,
+            keys_enabled,
+            created,
+            logprobs: true,
+            exact_token_bytes: true,
+            prompt_logprobs: false,
+            strict: false,
+            needs_user_after_tool: false,
+            effort_levels: Vec::new(),
+        }
+    }
+
+    fn plan_config(&self) -> PlanConfig {
+        PlanConfig {
+            served_name: self.config.served_name.clone(),
+            model_ids: self.config.model_ids.clone(),
+            vocab: self.engine.tokenizer().vocab_size(),
+            needs_user_after_tool: self.needs_user_after_tool,
+            effort_levels: self.effort_levels.clone(),
+            logprobs: self.logprobs,
+            exact_token_bytes: self.exact_token_bytes,
+            prompt_logprobs: self.prompt_logprobs,
+            strict: self.strict,
+            decode_ids: None,
+        }
+    }
+
+    fn handle_chat(
+        &mut self,
+        is_chat: bool,
+        request: &Request,
+        key_label: Option<&str>,
+    ) -> Response {
+        let label = key_label.unwrap_or("");
+        let response = self.chat_response(is_chat, request);
+        self.metrics.http_request(label, response.status);
+        response
+    }
+
+    fn chat_response(&mut self, is_chat: bool, request: &Request) -> Response {
+        let field = if is_chat { "messages" } else { "prompt" };
+        let body = match json_body::read_json(&request.body) {
+            Ok(body) => body,
+            Err(cx) => return errors::error_response(&cx, Some(field)),
+        };
+        let plan_config = self.plan_config();
+        let mut plan = match openai_plan::plan(&body, is_chat, &plan_config) {
+            Ok(plan) => plan,
+            Err(cx) => return errors::error_response(&cx, Some(field)),
+        };
+        let id = make_id(is_chat);
+        plan.input.id = Some(id.as_bytes().to_vec());
+        let created = self.created;
+
+        let mut deltas: Vec<Delta> = Vec::new();
+        let result = self.engine.complete(&plan.input, plan.stream, &mut |delta| {
+            deltas.push(delta);
+        });
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(cx) => {
+                if plan.stream && !deltas.is_empty() {
+                    let mut body = stream_prefix(is_chat, &id, created, &plan.named, &deltas);
+                    body.extend_from_slice(&sse::data_line(&errors::wrap_error(
+                        errors::error_body(&cx, Some(field)),
+                    )));
+                    body.extend_from_slice(sse::done_line());
+                    let mut response = sse::open();
+                    response.body = body;
+                    return response;
+                }
+                return errors::fail_response(&cx, Some(field));
+            }
+        };
+
+        self.metrics.note(
+            reply.prompt_tokens as usize,
+            reply.cached_tokens as usize,
+            reply.completion_tokens as usize,
+            0,
+            0,
+            0,
+            0.0,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        if plan.stream {
+            let mut body = stream_prefix(is_chat, &id, created, &plan.named, &deltas);
+            let finish = if reply.finish_reason.is_empty() {
+                "length"
+            } else {
+                reply.finish_reason.as_str()
+            };
+            let mut last = stream_chunk(
+                &id,
+                is_chat,
+                created,
+                &plan.named,
+                None,
+                Some(finish),
+            );
+            if let Value::Object(o) = &mut last {
+                add_extras(o, &reply);
+                if !plan.separate_usage {
+                    o.insert(b"usage".to_vec(), usage_value(&reply));
+                }
+            }
+            body.extend_from_slice(&sse::data_line(&last));
+            if plan.separate_usage {
+                let mut usage_chunk = stream_chunk(&id, is_chat, created, &plan.named, None, None);
+                if let Value::Object(o) = &mut usage_chunk {
+                    o.insert(b"choices".to_vec(), Value::Array(Vec::new()));
+                    o.insert(b"usage".to_vec(), usage_value(&reply));
+                }
+                body.extend_from_slice(&sse::data_line(&usage_chunk));
+            }
+            body.extend_from_slice(sse::done_line());
+            let mut response = sse::open();
+            response.body = body;
+            return response;
+        }
+
+        let whole = whole_body(is_chat, &id, created, &plan.named, &reply);
+        Response::json(200, tf_json::stringify(&whole, Options::default()))
+    }
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn make_id(is_chat: bool) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{}{:x}{:016x}",
+        if is_chat { "chatcmpl-" } else { "cmpl-" },
+        now.as_millis(),
+        seq
+    )
+}
+
+fn value_int(n: u64) -> Value {
+    Value::Int(n.to_string().into_bytes())
+}
+
+fn usage_value(reply: &Reply) -> Value {
+    let mut cached = Object::new();
+    cached.insert(b"cached_tokens".to_vec(), value_int(reply.cached_tokens));
+    let mut thought = Object::new();
+    thought.insert(
+        b"reasoning_tokens".to_vec(),
+        value_int(reply.reasoning_tokens),
+    );
+    let mut o = Object::new();
+    o.insert(b"prompt_tokens".to_vec(), value_int(reply.prompt_tokens));
+    o.insert(
+        b"completion_tokens".to_vec(),
+        value_int(reply.completion_tokens),
+    );
+    o.insert(
+        b"total_tokens".to_vec(),
+        value_int(reply.prompt_tokens + reply.completion_tokens),
+    );
+    o.insert(
+        b"prompt_tokens_details".to_vec(),
+        Value::Object(cached),
+    );
+    o.insert(
+        b"completion_tokens_details".to_vec(),
+        Value::Object(thought),
+    );
+    Value::Object(o)
+}
+
+fn add_extras(o: &mut Object, reply: &Reply) {
+    o.insert(b"exact_mode".to_vec(), Value::String(b"exact".to_vec()));
+    if let Some(stop) = &reply.stop_sequence {
+        o.insert(
+            b"stop_sequence".to_vec(),
+            Value::String(stop.as_bytes().to_vec()),
+        );
+    }
+    if let Some(runtime) = &reply.runtime {
+        o.insert(b"tensorfold".to_vec(), runtime.clone());
+    }
+    if let Some(speculative) = &reply.speculative {
+        o.insert(b"speculative".to_vec(), speculative.clone());
+    }
+}
+
+fn whole_body(is_chat: bool, id: &str, created: i64, model: &str, reply: &Reply) -> Value {
+    let mut choice = Object::new();
+    choice.insert(b"index".to_vec(), value_int(0));
+    if is_chat {
+        let mut message = Object::new();
+        message.insert(b"role".to_vec(), Value::String(b"assistant".to_vec()));
+        message.insert(b"content".to_vec(), Value::String(reply.content.clone()));
+        if !reply.reasoning.is_empty() {
+            message.insert(
+                b"reasoning_content".to_vec(),
+                Value::String(reply.reasoning.clone()),
+            );
+        }
+        choice.insert(b"message".to_vec(), Value::Object(message));
+        choice.insert(
+            b"finish_reason".to_vec(),
+            Value::String(reply.finish_reason.as_bytes().to_vec()),
+        );
+    } else {
+        choice.insert(b"text".to_vec(), Value::String(reply.content.clone()));
+        choice.insert(
+            b"finish_reason".to_vec(),
+            Value::String(reply.finish_reason.as_bytes().to_vec()),
+        );
+        choice.insert(b"logprobs".to_vec(), Value::Null);
+    }
+    let mut o = Object::new();
+    o.insert(b"id".to_vec(), Value::String(id.as_bytes().to_vec()));
+    o.insert(
+        b"object".to_vec(),
+        Value::String(if is_chat {
+            b"chat.completion".to_vec()
+        } else {
+            b"text_completion".to_vec()
+        }),
+    );
+    o.insert(b"created".to_vec(), Value::Int(created.to_string().into_bytes()));
+    o.insert(b"model".to_vec(), Value::String(model.as_bytes().to_vec()));
+    o.insert(b"choices".to_vec(), Value::Array(vec![Value::Object(choice)]));
+    o.insert(b"usage".to_vec(), usage_value(reply));
+    add_extras(&mut o, reply);
+    Value::Object(o)
+}
+
+fn stream_chunk(
+    id: &str,
+    is_chat: bool,
+    created: i64,
+    model: &str,
+    delta: Option<Value>,
+    finish: Option<&str>,
+) -> Value {
+    let mut choice = Object::new();
+    choice.insert(b"index".to_vec(), value_int(0));
+    if is_chat {
+        let d = match delta {
+            Some(Value::Object(o)) => o,
+            Some(other) => {
+                let mut o = Object::new();
+                o.insert(b"content".to_vec(), other);
+                o
+            }
+            None => Object::new(),
+        };
+        choice.insert(b"delta".to_vec(), Value::Object(d));
+        choice.insert(
+            b"finish_reason".to_vec(),
+            match finish {
+                Some(f) => Value::String(f.as_bytes().to_vec()),
+                None => Value::Null,
+            },
+        );
+    } else {
+        let text = match delta {
+            Some(Value::String(s)) => s,
+            Some(Value::Object(o)) => o
+                .get(b"content")
+                .and_then(Value::as_str)
+                .map(|s| s.to_vec())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        choice.insert(b"text".to_vec(), Value::String(text));
+        choice.insert(
+            b"finish_reason".to_vec(),
+            match finish {
+                Some(f) => Value::String(f.as_bytes().to_vec()),
+                None => Value::Null,
+            },
+        );
+        choice.insert(b"logprobs".to_vec(), Value::Null);
+    }
+    let mut o = Object::new();
+    o.insert(b"id".to_vec(), Value::String(id.as_bytes().to_vec()));
+    o.insert(
+        b"object".to_vec(),
+        Value::String(if is_chat {
+            b"chat.completion.chunk".to_vec()
+        } else {
+            b"text_completion".to_vec()
+        }),
+    );
+    o.insert(b"created".to_vec(), Value::Int(created.to_string().into_bytes()));
+    o.insert(b"model".to_vec(), Value::String(model.as_bytes().to_vec()));
+    o.insert(b"choices".to_vec(), Value::Array(vec![Value::Object(choice)]));
+    Value::Object(o)
+}
+
+fn delta_chunk(
+    is_chat: bool,
+    id: &str,
+    created: i64,
+    model: &str,
+    delta: &Delta,
+) -> Option<Value> {
+    match delta {
+        Delta::Content(bytes) => {
+            if is_chat {
+                let mut o = Object::new();
+                o.insert(b"content".to_vec(), Value::String(bytes.clone()));
+                Some(stream_chunk(
+                    id,
+                    is_chat,
+                    created,
+                    model,
+                    Some(Value::Object(o)),
+                    None,
+                ))
+            } else {
+                Some(stream_chunk(
+                    id,
+                    is_chat,
+                    created,
+                    model,
+                    Some(Value::String(bytes.clone())),
+                    None,
+                ))
+            }
+        }
+        Delta::Reasoning(bytes) => {
+            if !is_chat {
+                return None;
+            }
+            let mut o = Object::new();
+            o.insert(b"reasoning_content".to_vec(), Value::String(bytes.clone()));
+            Some(stream_chunk(
+                id,
+                is_chat,
+                created,
+                model,
+                Some(Value::Object(o)),
+                None,
+            ))
+        }
+    }
+}
+
+fn stream_prefix(
+    is_chat: bool,
+    id: &str,
+    created: i64,
+    model: &str,
+    deltas: &[Delta],
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    if is_chat {
+        let mut role = Object::new();
+        role.insert(b"role".to_vec(), Value::String(b"assistant".to_vec()));
+        let chunk = stream_chunk(id, is_chat, created, model, Some(Value::Object(role)), None);
+        body.extend_from_slice(&sse::data_line(&chunk));
+    }
+    for delta in deltas {
+        if let Some(chunk) = delta_chunk(is_chat, id, created, model, delta) {
+            body.extend_from_slice(&sse::data_line(&chunk));
+        }
+    }
+    body
+}
+
+impl<E: Engine> ApiBackend for ServerBackend<E> {
+    fn handle(&mut self, route: Route, request: &Request, key: Option<&Matched>) -> Response {
+        match route {
+            Route::Health => {
+                let reset_peak = request
+                    .path()
+                    .windows(b"reset_peak=1".len())
+                    .any(|window| window == b"reset_peak=1");
+                status_routes::health_response(
+                    self.keys_enabled,
+                    &self.config,
+                    &self.engine,
+                    reset_peak,
+                )
+            }
+            Route::Models => status_routes::models_response(&self.config, &self.engine, self.created),
+            Route::Metrics => metrics::metrics_response(
+                &self.metrics,
+                &self.engine,
+                self.engine.info().context_window,
+            ),
+            Route::Stats => status_routes::stats_response(
+                &self.config,
+                &self.engine,
+                &StatsCounters {
+                    prompt: self.metrics.prompt,
+                    cached: self.metrics.cached,
+                    generation: self.metrics.generation,
+                    drafted: self.metrics.drafted,
+                    accepted: self.metrics.accepted,
+                    rounds: self.metrics.rounds,
+                },
+            ),
+            Route::Tokenize | Route::Detokenize => {
+                let body = match json_body::read_json(&request.body) {
+                    Ok(body) => body,
+                    Err(cx) => return errors::error_response(&cx, Some("tokens")),
+                };
+                let tok = self.engine.tokenizer();
+                match route {
+                    Route::Tokenize => {
+                        let render = |messages: &Value, generation: bool| {
+                            self.engine.render_messages(messages, generation)
+                        };
+                        token_routes::tokenize_response(
+                            &body,
+                            tok,
+                            Some(&render),
+                            Some(self.engine.info().context_window),
+                        )
+                    }
+                    Route::Detokenize => token_routes::detokenize_response(&body, tok),
+                    _ => unreachable!(),
+                }
+            }
+            Route::ChatCompletions => {
+                let label = key.map(|matched| matched.label.as_str());
+                self.handle_chat(true, request, label)
+            }
+            Route::Completions => {
+                let label = key.map(|matched| matched.label.as_str());
+                self.handle_chat(false, request, label)
+            }
+            Route::Unknown => crate::router::unknown_response(request.path()),
+            Route::UnsupportedMethod => crate::router::unsupported_method_response(request.method()),
+            _ => errors::error_response(
+                &Cx::new(Kind::Unimplemented, "route not implemented by this backend"),
+                None,
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::key_store::Matched;
+    use crate::status_routes::{Info, Memory, Status};
+    use crate::token_routes::TokenizeError;
+    use std::cell::Cell;
+    use tf_engine_host::http_conn::{Header, RequestHead};
+
+    struct FakeTokenizer;
+
+    impl Tokenizer for FakeTokenizer {
+        fn encode(&self, text: &[u8], _special: bool) -> Result<Vec<u32>, TokenizeError> {
+            Ok(text.iter().map(|&b| b as u32 + 1).collect())
+        }
+
+        fn decode(&self, ids: &[u32]) -> Result<Vec<u8>, TokenizeError> {
+            Ok(ids.iter().map(|&id| (id - 1) as u8).collect())
+        }
+
+        fn token_string(&self, id: u32) -> Result<Vec<u8>, TokenizeError> {
+            Ok(vec![(id - 1) as u8])
+        }
+
+        fn vocab_size(&self) -> u32 {
+            256
+        }
+    }
+
+    struct FakeEngine {
+        status: Status,
+        info: Info,
+        memory: Option<Memory>,
+        reset_seen: Cell<bool>,
+        reply: Reply,
+        deltas: Vec<Delta>,
+        fail: Option<Cx>,
+        fail_after: Option<usize>,
+    }
+
+    impl FakeEngine {
+        fn new() -> Self {
+            Self {
+                status: Status::default(),
+                info: Info {
+                    context_window: 4096,
+                    lanes: 2,
+                    policy: "test".to_string(),
+                    vision: false,
+                    prompt_cache: true,
+                },
+                memory: Some(Memory {
+                    active: 1,
+                    cache: 2,
+                    peak: 5,
+                    pinned: 0,
+                    limit: Some(100),
+                }),
+                reset_seen: Cell::new(false),
+                reply: Reply::default(),
+                deltas: Vec::new(),
+                fail: None,
+                fail_after: None,
+            }
+        }
+    }
+
+    impl EngineStatus for FakeEngine {
+        fn status(&self) -> (Status, Vec<u32>) {
+            (self.status.clone(), Vec::new())
+        }
+
+        fn memory(&self, reset_peak: bool) -> Option<Memory> {
+            self.reset_seen.set(reset_peak);
+            self.memory.clone().map(|mut m| {
+                if reset_peak {
+                    m.peak = 0;
+                }
+                m
+            })
+        }
+
+        fn info(&self) -> Info {
+            self.info.clone()
+        }
+    }
+
+    impl Engine for FakeEngine {
+        fn tokenizer(&self) -> &dyn Tokenizer {
+            &FakeTokenizer
+        }
+
+        fn render_messages(
+            &self,
+            _messages: &Value,
+            _add_generation_prompt: bool,
+        ) -> Result<Vec<u32>, Cx> {
+            Ok(vec![7, 8, 9])
+        }
+
+        fn complete(
+            &mut self,
+            _input: &ChatInput,
+            _stream: bool,
+            emit: &mut dyn FnMut(Delta),
+        ) -> Result<Reply, Cx> {
+            if let Some(cx) = &self.fail {
+                if self.fail_after.is_none() {
+                    return Err(cx.clone());
+                }
+            }
+            for (i, delta) in self.deltas.iter().enumerate() {
+                if self.fail_after == Some(i) {
+                    return Err(self
+                        .fail
+                        .clone()
+                        .unwrap_or_else(|| Cx::new(Kind::Server, "stream failed")));
+                }
+                emit(delta.clone());
+            }
+            if let Some(cx) = &self.fail {
+                if self.fail_after.is_some() {
+                    return Err(cx.clone());
+                }
+            }
+            Ok(self.reply.clone())
+        }
+    }
+
+    fn config() -> ServerConfig {
+        ServerConfig {
+            served_name: "served".to_string(),
+            model_ids: vec!["served".to_string()],
+            dashboard: true,
+            ..ServerConfig::default()
+        }
+    }
+
+    fn backend(engine: FakeEngine) -> ServerBackend<FakeEngine> {
+        ServerBackend::new(engine, config(), metrics::Metrics::default(), false, 1234)
+    }
+
+    fn request(method: &str, path: &str, body: &str) -> Request {
+        Request {
+            head: RequestHead {
+                method: method.as_bytes().to_vec(),
+                path: path.as_bytes().to_vec(),
+                version: "HTTP/1.1".to_string(),
+                headers: Vec::<Header>::new(),
+                close: false,
+            },
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn parse(response: &Response) -> Value {
+        tf_json::parse(&response.body).unwrap()
+    }
+
+    fn int(v: &Value) -> i64 {
+        match v {
+            Value::Int(t) => std::str::from_utf8(t).unwrap().parse().unwrap(),
+            _ => panic!("expected int, got {v:?}"),
+        }
+    }
+
+    fn matched(label: &str) -> Matched {
+        Matched {
+            label: label.to_string(),
+            digest: [0u8; 32],
+            scopes: Default::default(),
+        }
+    }
+
+    #[test]
+    fn health_gates_keys_and_passes_reset_peak() {
+        let mut keyed = backend(FakeEngine::new());
+        keyed.keys_enabled = true;
+        let response = keyed.handle(Route::Health, &request("GET", "/health", ""), None);
+        assert_eq!(response.status, 200);
+        assert_eq!(
+            parse(&response).get(b"status").unwrap().as_str().unwrap(),
+            b"ok"
+        );
+        assert!(parse(&response).get(b"model").is_none());
+
+        let mut open = backend(FakeEngine::new());
+        let normal = open.handle(Route::Health, &request("GET", "/health", ""), None);
+        let body = parse(&normal);
+        assert_eq!(body.get(b"model").unwrap().as_str().unwrap(), b"served");
+        assert_eq!(
+            int(body.get(b"memory").unwrap().get(b"peak").unwrap()),
+            5
+        );
+        assert!(!open.engine.reset_seen.get());
+
+        let reset = open.handle(
+            Route::Health,
+            &request("GET", "/health?reset_peak=1", ""),
+            None,
+        );
+        let body = parse(&reset);
+        assert_eq!(
+            int(body.get(b"memory").unwrap().get(b"peak").unwrap()),
+            0
+        );
+        assert!(open.engine.reset_seen.get());
+    }
+
+    #[test]
+    fn models_lists_ids_and_context() {
+        let mut backend = backend(FakeEngine::new());
+        let response = backend.handle(Route::Models, &request("GET", "/v1/models", ""), None);
+        assert_eq!(response.status, 200);
+        let body = parse(&response);
+        assert_eq!(body.get(b"object").unwrap().as_str().unwrap(), b"list");
+        let data = body.get(b"data").unwrap().as_array().unwrap();
+        assert_eq!(data.len(), 1);
+        assert_eq!(data[0].get(b"id").unwrap().as_str().unwrap(), b"served");
+        assert_eq!(int(data[0].get(b"created").unwrap()), 1234);
+        assert_eq!(int(data[0].get(b"context_length").unwrap()), 4096);
+    }
+
+    #[test]
+    fn metrics_and_stats_expose_counters() {
+        let mut backend = backend(FakeEngine::new());
+        backend.metrics.prompt = 10;
+        backend.metrics.generation = 20;
+        backend.metrics.drafted = 3;
+        backend.metrics.accepted = 2;
+        backend.metrics.rounds = 4;
+
+        let metrics_response = backend.handle(Route::Metrics, &request("GET", "/metrics", ""), None);
+        assert_eq!(metrics_response.status, 200);
+        let text = String::from_utf8(metrics_response.body).unwrap();
+        assert!(text.contains("tensorfold:requests_running 0"));
+        assert!(text.contains("tensorfold:prompt_tokens_total 10"));
+        assert!(text.contains("tensorfold:generation_tokens_total 20"));
+
+        let stats = backend.handle(Route::Stats, &request("GET", "/stats", ""), None);
+        assert_eq!(stats.status, 200);
+        let body = parse(&stats);
+        assert_eq!(int(body.get(b"prompt_tokens_total").unwrap()), 10);
+        assert_eq!(int(body.get(b"generation_tokens_total").unwrap()), 20);
+        assert_eq!(int(body.get(b"mtp_drafted_total").unwrap()), 3);
+        assert_eq!(int(body.get(b"mtp_accepted_total").unwrap()), 2);
+        assert_eq!(int(body.get(b"decode_rounds_total").unwrap()), 4);
+    }
+
+    #[test]
+    fn tokenize_prompt_and_detokenize_tokens() {
+        let mut backend = backend(FakeEngine::new());
+        let response = backend.handle(
+            Route::Tokenize,
+            &request("POST", "/tokenize", r#"{"prompt":"hi"}"#),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body = parse(&response);
+        assert_eq!(int(body.get(b"count").unwrap()), 2);
+        let tokens = body.get(b"tokens").unwrap().as_array().unwrap();
+        assert_eq!(int(&tokens[0]), 105);
+        assert_eq!(int(&tokens[1]), 106);
+
+        let detok = backend.handle(
+            Route::Detokenize,
+            &request("POST", "/detokenize", r#"{"tokens":[105,106]}"#),
+            None,
+        );
+        assert_eq!(detok.status, 200);
+        assert_eq!(
+            parse(&detok).get(b"prompt").unwrap().as_str().unwrap(),
+            b"hi"
+        );
+
+        let bad = backend.handle(
+            Route::Tokenize,
+            &request("POST", "/tokenize", "not json"),
+            None,
+        );
+        assert_eq!(bad.status, 400);
+        assert!(parse(&bad).get(b"error").is_some());
+    }
+
+    #[test]
+    fn chat_non_stream_body_matches_the_openai_shape() {
+        let mut engine = FakeEngine::new();
+        engine.reply = Reply {
+            content: b"hello".to_vec(),
+            reasoning: b"thinking".to_vec(),
+            finish_reason: "stop".to_string(),
+            prompt_tokens: 11,
+            completion_tokens: 2,
+            cached_tokens: 3,
+            reasoning_tokens: 1,
+            stop_sequence: Some("END".to_string()),
+            runtime: Some(Value::String(b"runtime".to_vec())),
+            speculative: Some(Value::String(b"spec".to_vec())),
+        };
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"model":"served","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body = parse(&response);
+        assert!(body.get(b"id").unwrap().as_str().unwrap().starts_with(b"chatcmpl-"));
+        assert_eq!(
+            body.get(b"object").unwrap().as_str().unwrap(),
+            b"chat.completion"
+        );
+        assert_eq!(body.get(b"model").unwrap().as_str().unwrap(), b"served");
+        assert_eq!(int(body.get(b"created").unwrap()), 1234);
+        let choice = &body.get(b"choices").unwrap().as_array().unwrap()[0];
+        assert_eq!(int(choice.get(b"index").unwrap()), 0);
+        let message = choice.get(b"message").unwrap();
+        assert_eq!(message.get(b"role").unwrap().as_str().unwrap(), b"assistant");
+        assert_eq!(message.get(b"content").unwrap().as_str().unwrap(), b"hello");
+        assert_eq!(
+            message.get(b"reasoning_content").unwrap().as_str().unwrap(),
+            b"thinking"
+        );
+        assert_eq!(
+            choice.get(b"finish_reason").unwrap().as_str().unwrap(),
+            b"stop"
+        );
+        let usage = body.get(b"usage").unwrap();
+        assert_eq!(int(usage.get(b"prompt_tokens").unwrap()), 11);
+        assert_eq!(int(usage.get(b"completion_tokens").unwrap()), 2);
+        assert_eq!(int(usage.get(b"total_tokens").unwrap()), 13);
+        assert_eq!(
+            int(
+                usage
+                    .get(b"prompt_tokens_details")
+                    .unwrap()
+                    .get(b"cached_tokens")
+                    .unwrap()
+            ),
+            3
+        );
+        assert_eq!(
+            int(
+                usage
+                    .get(b"completion_tokens_details")
+                    .unwrap()
+                    .get(b"reasoning_tokens")
+                    .unwrap()
+            ),
+            1
+        );
+        assert_eq!(body.get(b"exact_mode").unwrap().as_str().unwrap(), b"exact");
+        assert_eq!(
+            body.get(b"stop_sequence").unwrap().as_str().unwrap(),
+            b"END"
+        );
+        assert_eq!(
+            body.get(b"tensorfold").unwrap().as_str().unwrap(),
+            b"runtime"
+        );
+        assert_eq!(body.get(b"speculative").unwrap().as_str().unwrap(), b"spec");
+    }
+
+    #[test]
+    fn completions_non_stream_uses_text_and_null_logprobs() {
+        let mut engine = FakeEngine::new();
+        engine.reply = Reply {
+            content: b"world".to_vec(),
+            finish_reason: "length".to_string(),
+            prompt_tokens: 4,
+            completion_tokens: 1,
+            ..Reply::default()
+        };
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::Completions,
+            &request("POST", "/v1/completions", r#"{"prompt":"hi"}"#),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body = parse(&response);
+        assert!(body.get(b"id").unwrap().as_str().unwrap().starts_with(b"cmpl-"));
+        assert_eq!(
+            body.get(b"object").unwrap().as_str().unwrap(),
+            b"text_completion"
+        );
+        let choice = &body.get(b"choices").unwrap().as_array().unwrap()[0];
+        assert_eq!(choice.get(b"text").unwrap().as_str().unwrap(), b"world");
+        assert_eq!(
+            choice.get(b"finish_reason").unwrap().as_str().unwrap(),
+            b"length"
+        );
+        assert!(choice.get(b"logprobs").unwrap().is_null());
+        assert_eq!(body.get(b"exact_mode").unwrap().as_str().unwrap(), b"exact");
+    }
+
+    #[test]
+    fn stream_sse_emits_role_content_finish_and_done() {
+        let mut engine = FakeEngine::new();
+        engine.deltas = vec![
+            Delta::Reasoning(b"think".to_vec()),
+            Delta::Content(b"hello".to_vec()),
+        ];
+        engine.reply = Reply {
+            content: b"hello".to_vec(),
+            reasoning: b"think".to_vec(),
+            finish_reason: "stop".to_string(),
+            prompt_tokens: 5,
+            completion_tokens: 2,
+            cached_tokens: 1,
+            reasoning_tokens: 1,
+            ..Reply::default()
+        };
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+            ),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        assert_eq!(response.header("Content-Type"), Some("text/event-stream"));
+        let text = String::from_utf8(response.body).unwrap();
+        assert!(text.contains("\"role\": \"assistant\""));
+        assert!(text.contains("\"reasoning_content\": \"think\""));
+        assert!(text.contains("\"content\": \"hello\""));
+        assert!(text.contains("\"finish_reason\": \"stop\""));
+        assert!(text.contains("\"usage\""));
+        assert!(text.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn stream_separate_usage_emits_usage_only_chunk() {
+        let mut engine = FakeEngine::new();
+        engine.deltas = vec![Delta::Content(b"hi".to_vec())];
+        engine.reply = Reply {
+            content: b"hi".to_vec(),
+            prompt_tokens: 3,
+            completion_tokens: 1,
+            ..Reply::default()
+        };
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#,
+            ),
+            None,
+        );
+        let text = String::from_utf8(response.body).unwrap();
+        assert!(text.contains("\"choices\": []"));
+        assert!(text.contains("\"usage\""));
+        assert!(text.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn plan_refusal_returns_400_error_response() {
+        let mut backend = backend(FakeEngine::new());
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"hi"}],"cache_salt":5}"#,
+            ),
+            None,
+        );
+        assert_eq!(response.status, 400);
+        let body = parse(&response);
+        let error = body.get(b"error").unwrap();
+        assert_eq!(
+            error.get(b"type").unwrap().as_str().unwrap(),
+            b"invalid_request_error"
+        );
+        assert!(error.get(b"message").unwrap().as_str().is_some());
+    }
+
+    #[test]
+    fn engine_failure_returns_500_fail_response() {
+        let mut engine = FakeEngine::new();
+        engine.fail = Some(Cx::new(Kind::Server, "the reply failed"));
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            None,
+        );
+        assert_eq!(response.status, 500);
+        let body = parse(&response);
+        assert_eq!(
+            body.get(b"error")
+                .unwrap()
+                .get(b"message")
+                .unwrap()
+                .as_str()
+                .unwrap(),
+            b"the reply failed"
+        );
+    }
+
+    #[test]
+    fn engine_failure_after_deltas_streams_error_frame_and_done() {
+        let mut engine = FakeEngine::new();
+        engine.deltas = vec![Delta::Content(b"hi".to_vec())];
+        engine.fail = Some(Cx::new(Kind::Server, "stream failed"));
+        engine.fail_after = Some(1);
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+            ),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let text = String::from_utf8(response.body).unwrap();
+        assert!(text.contains("\"content\": \"hi\""));
+        assert!(text.contains("\"error\""));
+        assert!(text.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn metrics_request_counter_increments_per_chat_request() {
+        let mut backend = backend(FakeEngine::new());
+        let key = matched("cli-1");
+        let req = request(
+            "POST",
+            "/v1/chat/completions",
+            r#"{"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        assert_eq!(
+            backend
+                .handle(Route::ChatCompletions, &req, Some(&key))
+                .status,
+            200
+        );
+        assert_eq!(
+            backend
+                .handle(Route::ChatCompletions, &req, Some(&key))
+                .status,
+            200
+        );
+        assert!(backend
+            .metrics
+            .requests
+            .contains(&("cli-1".to_string(), 200, 2)));
+    }
+
+    #[test]
+    fn unimplemented_route_returns_501() {
+        let mut backend = backend(FakeEngine::new());
+        let response = backend.handle(Route::Embeddings, &request("POST", "/v1/embeddings", "{}"), None);
+        assert_eq!(response.status, 501);
+        let body = parse(&response);
+        let error = body.get(b"error").unwrap();
+        assert_eq!(
+            error.get(b"message").unwrap().as_str().unwrap(),
+            b"route not implemented by this backend"
+        );
+        assert_eq!(
+            error.get(b"type").unwrap().as_str().unwrap(),
+            b"invalid_request_error"
+        );
+    }
+}

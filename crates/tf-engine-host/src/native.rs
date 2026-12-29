@@ -1,0 +1,882 @@
+//! Native DeepSeek-V4.1 engine host settings, refusal messages and rank-cache sizing.
+//! Mirrors the pure parts of `native.zig`, plus the constants/flags `model.zig` and `lanes.zig` expose.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use tf_lanes::backend::Backend;
+use tf_lanes::config::Model as Facts;
+use tf_lanes::prompt_cache;
+use tf_lanes::stream::LaneVision;
+
+use crate::cuda_driver::Driver;
+use crate::engine::EngineError;
+use crate::lanes::Lanes;
+use crate::model::{self, Model};
+use crate::rank_cache;
+
+pub const MODEL_TYPE: &str = "deepseek_v41";
+pub const FORMATS: &[&str] = &["exl3-mul1"];
+pub const DEFAULT_CONTEXT: i64 = 262144;
+pub const MAX_SEGMENTS: u32 = 1;
+pub const PROMPT_ROWS: u32 = 4096;
+pub const CHUNK_ROWS: usize = 4096;
+pub const WAVE_ROWS: usize = 2048;
+pub const RESUME_ROWS: usize = 2048;
+pub const MAX_STREAMS: usize = 32;
+pub const MAX_STREAMS_DEFAULT: usize = 4;
+pub const RING_BYTES: usize = 4456448;
+pub const ROUND_DEFAULT_ROWS: usize = 16;
+pub const ROUND_MAX_ROWS: usize = 64;
+pub const PASS_FROM_DEFAULT: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeError {
+    NotPortedYet,
+    NoMaster,
+    BadMaster,
+    BadWorld,
+    BadPort,
+    BadArena,
+    BadWindow,
+    NoRankCache,
+    SeveralRankCaches,
+    NoKit,
+    BadRoundRows,
+    BadRoundMs,
+    BadStreams,
+    BadFixK,
+    BadFill,
+    BadPassRows,
+    BadAddress,
+    NoRdmaKernels,
+    NoFreeSlot,
+    SettingsDiffer,
+    ContextFull,
+    PromptTooLong,
+    NoVisionKit,
+}
+
+/// A request or a start the native engine refuses, in words; None when it is not one of its own.
+pub fn explain(err: NativeError) -> Option<&'static str> {
+    Some(match err {
+        NativeError::NotPortedYet => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split: set TF_TP_WORLD=2 or 4",
+        NativeError::NoMaster | NativeError::BadMaster => "set TF_TP_MASTER to rank 0's fabric address (rank 1: tf-dsv41-lanes MODEL CACHE 1 2 MASTER PORT KIT; ranks 1-3 of four: ... G 4 ...)",
+        NativeError::NoRdmaKernels => "TF_RDMA_DEVICES at world 4 needs TF_DS_RDMA_KERNELS (rdma_gather.cu's fatbin) in a build without the kernel images",
+        NativeError::NoRankCache => "set TF_DS_RANK_CACHE to the lane's per-rank weight files",
+        NativeError::NoKit => "set TF_DS_KIT to the kernel kit (cubins/, the RoPE tables, engram.json)",
+        NativeError::NoFreeSlot => "this engine serves TF_DS_STREAMS streams at once (default 4): --parallel at most that",
+        NativeError::BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 64",
+        NativeError::BadStreams => "TF_DS_STREAMS: the pool's streams, 1 .. 32",
+        NativeError::BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
+        NativeError::BadFill => "TF_FILL_CHUNKS, TF_FILL_FIRST and TF_FILL_ROUNDS: whole numbers (a prompt piece's chunks of 2,048 tokens, the first piece's, the other streams' rounds between two pieces)",
+        NativeError::BadWindow => "TF_DS_WINDOW: the streams' shared positions, at least --context",
+        NativeError::SettingsDiffer => "a follower rank runs other settings than this server (the line above says which): give every rank the same TF_DS_STREAMS (the followers: --streams), TF_DS_ROUND_ROWS (--round-rows), RDMA devices, drafter, TF_DS_REPLAY_FLOOR and TF_DS_IDX_SPLIT, and every follower a --pool of at least the window (--context, or TF_DS_WINDOW)",
+        NativeError::ContextFull => "the streams' prompts and budgets fill the context's pool: lower max_tokens, or retry when a stream ends",
+        NativeError::PromptTooLong => "the prompt and its max_tokens do not fit the context window",
+        NativeError::NoVisionKit => "this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors",
+        _ => return None,
+    })
+}
+
+/// TF_DS_WAVES=1: a prompt pass of more than wave_rows rows runs as two waves.
+pub fn waves_on(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("TF_DS_WAVES").as_deref() == Some("1")
+}
+
+/// TF_DS_2D_GU=parity: the 2D split's experts with half the gate / up blocks a pair.
+pub fn parity_gu(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("TF_DS_2D_GU").as_deref() == Some("parity")
+}
+
+/// TF_DS_PAR_ONE=0 disables the parity split's combined decode gate / up launch.
+pub fn par_one(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("TF_DS_PAR_ONE").as_deref() != Some("0")
+}
+
+/// Four decimal bytes separated by dots, as `link.parseIp`.
+pub fn parse_ip(text: &str) -> Result<[u8; 4], NativeError> {
+    let mut out = [0u8; 4];
+    let mut parts = text.split('.');
+    for slot in &mut out {
+        *slot = parts
+            .next()
+            .ok_or(NativeError::BadAddress)?
+            .parse::<u8>()
+            .map_err(|_| NativeError::BadAddress)?;
+    }
+    if parts.next().is_some() {
+        return Err(NativeError::BadAddress);
+    }
+    Ok(out)
+}
+
+/// TF_DS_PASS_ROWS: a multiple of the resume grid, at most the build's pass rows.
+pub fn pass_rows(text: &str) -> Result<usize, NativeError> {
+    let n = text
+        .parse::<usize>()
+        .map_err(|_| NativeError::BadPassRows)?;
+    if n == 0 || n % RESUME_ROWS != 0 || n > CHUNK_ROWS {
+        return Err(NativeError::BadPassRows);
+    }
+    Ok(n)
+}
+
+/// TF_DS_ROUND_MS: comma-separated f64s with spaces trimmed.
+pub fn parse_ms(text: &str) -> Result<Vec<f64>, NativeError> {
+    let mut out = Vec::new();
+    for part in text.split(',') {
+        let part = part.trim_matches(' ');
+        out.push(part.parse::<f64>().map_err(|_| NativeError::BadRoundMs)?);
+    }
+    if out.is_empty() {
+        return Err(NativeError::BadRoundMs);
+    }
+    Ok(out)
+}
+
+/// The served options `native.open` receives from the server (`--context`, drafter, segments, slide).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub context: usize,
+    pub drafts: bool,
+    pub segments: usize,
+    pub slide: bool,
+}
+
+impl Options {
+    pub fn new(context: usize, drafts: bool) -> Self {
+        Self {
+            context,
+            drafts,
+            segments: 1,
+            slide: false,
+        }
+    }
+}
+
+/// `model.Options`: every host-visible setting the CUDA model opens with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelOptions {
+    pub model_dir: String,
+    pub cache_dir: String,
+    pub kit_dir: String,
+    pub aot_dir: Option<String>,
+    pub rank: u32,
+    pub world: u32,
+    pub master: [u8; 4],
+    pub port: u16,
+    pub engram_dir: Option<String>,
+    pub token_map: Option<String>,
+    pub pool: usize,
+    pub context: usize,
+    pub drafts: bool,
+    pub rdma_devices: Option<String>,
+    pub rdma_kernels: Option<String>,
+    pub graphs: bool,
+    pub side: bool,
+    pub prefetch: bool,
+    pub engram_aio: bool,
+    pub arena_bytes: usize,
+    pub round_rows: usize,
+    pub round_ms: Option<Vec<f64>>,
+    pub streams: usize,
+    pub vision_bias: Option<String>,
+}
+
+impl ModelOptions {
+    pub fn new(
+        model_dir: impl Into<String>,
+        cache_dir: impl Into<String>,
+        kit_dir: impl Into<String>,
+        rank: u32,
+        world: u32,
+        master: [u8; 4],
+        port: u16,
+    ) -> Self {
+        Self {
+            model_dir: model_dir.into(),
+            cache_dir: cache_dir.into(),
+            kit_dir: kit_dir.into(),
+            aot_dir: None,
+            rank,
+            world,
+            master,
+            port,
+            engram_dir: None,
+            token_map: None,
+            pool: 1 << 18,
+            context: 0,
+            drafts: true,
+            rdma_devices: None,
+            rdma_kernels: None,
+            graphs: false,
+            side: false,
+            prefetch: false,
+            engram_aio: false,
+            arena_bytes: 0,
+            round_rows: ROUND_DEFAULT_ROWS,
+            round_ms: None,
+            streams: MAX_STREAMS_DEFAULT,
+            vision_bias: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServedK {
+    Off,
+    All,
+    Solo,
+}
+
+/// The lane settings `native.open` reads from TF_* variables after the model opens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaneSettings {
+    pub fix_k: Option<usize>,
+    pub served_k: ServedK,
+    pub fill_chunks: usize,
+    pub fill_first: usize,
+    pub fill_many: bool,
+    pub fill_rounds: u32,
+    pub solo_overhead: bool,
+    pub no_copies: bool,
+    pub pass_rows: usize,
+    pub pass_from: usize,
+}
+
+impl Default for LaneSettings {
+    fn default() -> Self {
+        Self {
+            fix_k: None,
+            served_k: ServedK::Off,
+            fill_chunks: 0,
+            fill_first: 0,
+            fill_many: false,
+            fill_rounds: 4,
+            solo_overhead: false,
+            no_copies: false,
+            pass_rows: CHUNK_ROWS,
+            pass_from: PASS_FROM_DEFAULT,
+        }
+    }
+}
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|s| !s.is_empty())
+}
+
+fn env_flag(get: &impl Fn(&str) -> Option<String>, name: &str) -> bool {
+    get(name).is_some_and(|v| v != "0")
+}
+
+/// Parses the host-side settings `native.open` reads before it calls the CUDA model.
+/// `dir`, `kernels` and `o` mirror `native.open`'s arguments.
+pub fn parse_open_env(
+    dir: &str,
+    kernels: Option<&str>,
+    o: Options,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(ModelOptions, LaneSettings), NativeError> {
+    let world = get("TF_TP_WORLD")
+        .map(|v| v.parse::<u32>().map_err(|_| NativeError::BadWorld))
+        .transpose()?
+        .unwrap_or(2);
+    if world != 2 && world != 4 {
+        return Err(NativeError::NotPortedYet);
+    }
+    let master = parse_ip(get("TF_TP_MASTER").as_deref().ok_or(NativeError::NoMaster)?)
+        .map_err(|_| NativeError::BadMaster)?;
+    let port = get("TF_TP_PORT")
+        .map(|v| v.parse::<u16>().map_err(|_| NativeError::BadPort))
+        .transpose()?
+        .unwrap_or(29620);
+    let arena_gib = get("TF_DS_ARENA_GIB")
+        .map(|v| v.parse::<usize>().map_err(|_| NativeError::BadArena))
+        .transpose()?
+        .unwrap_or(0);
+    let window = get("TF_DS_WINDOW")
+        .map(|v| v.parse::<usize>().map_err(|_| NativeError::BadWindow))
+        .transpose()?
+        .unwrap_or(o.context);
+    if window < o.context {
+        return Err(NativeError::BadWindow);
+    }
+    let rank_cache = get("TF_DS_RANK_CACHE").ok_or(NativeError::NoRankCache)?;
+    let kit = get("TF_DS_KIT").ok_or(NativeError::NoKit)?;
+    let round_rows = get("TF_DS_ROUND_ROWS")
+        .map(|v| v.parse::<usize>().map_err(|_| NativeError::BadRoundRows))
+        .transpose()?
+        .unwrap_or(ROUND_DEFAULT_ROWS);
+    let round_ms = get("TF_DS_ROUND_MS")
+        .map(|v| parse_ms(&v))
+        .transpose()?;
+    let streams = get("TF_DS_STREAMS")
+        .map(|v| v.parse::<usize>().map_err(|_| NativeError::BadStreams))
+        .transpose()?
+        .unwrap_or(MAX_STREAMS_DEFAULT);
+
+    let mut model = ModelOptions {
+        model_dir: dir.to_string(),
+        cache_dir: rank_cache,
+        kit_dir: kit,
+        aot_dir: kernels.map(str::to_string),
+        rank: 0,
+        world,
+        master,
+        port,
+        engram_dir: get("TF_DS_ENGRAM"),
+        token_map: get("TF_DS_TOKEN_MAP"),
+        rdma_devices: non_empty(get("TF_RDMA_DEVICES")),
+        rdma_kernels: get("TF_DS_RDMA_KERNELS"),
+        graphs: env_flag(&get, "TF_DS_GRAPHS"),
+        side: env_flag(&get, "TF_DS_HC_SIDE"),
+        prefetch: env_flag(&get, "TF_DS_L2_PREFETCH"),
+        engram_aio: env_flag(&get, "TF_DS_ENGRAM_AIO"),
+        pool: window,
+        context: o.context,
+        drafts: o.drafts,
+        arena_bytes: arena_gib.wrapping_shl(30),
+        round_rows,
+        round_ms,
+        streams,
+        vision_bias: None,
+    };
+    if model.streams == 0 || model.streams > MAX_STREAMS {
+        return Err(NativeError::BadStreams);
+    }
+    if let Some(ms) = &model.round_ms {
+        if ms.is_empty() {
+            return Err(NativeError::BadRoundMs);
+        }
+    }
+    if model.round_rows < ROUND_DEFAULT_ROWS || model.round_rows > ROUND_MAX_ROWS {
+        return Err(NativeError::BadRoundRows);
+    }
+
+    let mut lane = LaneSettings::default();
+    if let Some(text) = get("TF_DS_FIX_K") {
+        lane.fix_k = Some(
+            text.parse::<usize>()
+                .map_err(|_| NativeError::BadFixK)?,
+        );
+    }
+    if let Some(text) = get("TF_DS_SERVED_K") {
+        lane.served_k = match text.as_str() {
+            "1" | "all" => ServedK::All,
+            "solo" => ServedK::Solo,
+            _ => ServedK::Off,
+        };
+    }
+    if let Some(text) = get("TF_FILL_CHUNKS") {
+        lane.fill_chunks = text
+            .parse::<usize>()
+            .map_err(|_| NativeError::BadFill)?;
+    }
+    if let Some(text) = get("TF_FILL_FIRST") {
+        lane.fill_first = text
+            .parse::<usize>()
+            .map_err(|_| NativeError::BadFill)?;
+    }
+    lane.fill_many = env_flag(&get, "TF_FILL_MANY");
+    if let Some(text) = get("TF_FILL_ROUNDS") {
+        lane.fill_rounds = text
+            .parse::<u32>()
+            .map_err(|_| NativeError::BadFill)?;
+    }
+    lane.solo_overhead = env_flag(&get, "TF_DS_SOLO_OVERHEAD");
+    lane.no_copies = env_flag(&get, "TF_DS_NO_COPIES");
+    if let Some(text) = get("TF_DS_PASS_ROWS") {
+        lane.pass_rows = pass_rows(&text)?;
+    }
+    if let Some(text) = get("TF_DS_PASS_FROM") {
+        lane.pass_from = text
+            .parse::<usize>()
+            .map_err(|_| NativeError::BadPassRows)?;
+    }
+    model.vision_bias = None;
+    Ok((model, lane))
+}
+
+/// Device bytes this rank's weights take: the size of its file under TF_DS_RANK_CACHE.
+pub fn weight_bytes(get: impl Fn(&str) -> Option<String>) -> u64 {
+    let Some(cache) = get("TF_DS_RANK_CACHE") else {
+        return 0;
+    };
+    let world = match get("TF_TP_WORLD") {
+        Some(text) => match text.parse::<u32>() {
+            Ok(world) => world,
+            Err(_) => return 0,
+        },
+        None => 2,
+    };
+    let dir = Path::new(&cache);
+    let Ok(name) = rank_cache::find(dir, 0, world) else {
+        return 0;
+    };
+    fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Why the native engine refused to open.
+#[derive(Debug)]
+pub enum OpenError {
+    Native(NativeError),
+    Cuda(String),
+    Model(EngineError),
+}
+
+impl fmt::Display for OpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            OpenError::Native(e) => write!(f, "{e:?}"),
+            OpenError::Cuda(s) => write!(f, "{s}"),
+            OpenError::Model(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for OpenError {}
+
+impl From<NativeError> for OpenError {
+    fn from(e: NativeError) -> Self {
+        OpenError::Native(e)
+    }
+}
+
+impl From<EngineError> for OpenError {
+    fn from(e: EngineError) -> Self {
+        OpenError::Model(e)
+    }
+}
+
+/// The rank's model and the backend over it (what `open` hands the server, freed by `deinit`).
+///
+/// Field order matters: `m` drops before `_driver`, so the model's `&'static Driver` never outlives its owner.
+pub struct State {
+    _m: Box<Model<'static>>,
+    _driver: Box<Driver>,
+}
+
+/// What the native server drives: the lane backend, the facts its round loop reads, and how to free it.
+pub struct Loaded {
+    pub backend: Option<Box<dyn Backend>>,
+    pub facts: Facts,
+    pub rows: u32,
+    pub stream_bytes: usize,
+    pub free_streams: u32,
+    pub learn_bytes: usize,
+    pub ctx: *mut State,
+    /// Kept prompt states for the host's prompt cache.
+    pub snaps: Option<prompt_cache::Snapshots>,
+    /// Images in requests (the tower runs on this rank): not wired in the Rust port.
+    pub lane_vision: Option<LaneVision>,
+    /// The other streams' rounds between two pieces of a prompt pass (`TF_FILL_ROUNDS`).
+    pub fill_rounds: u32,
+}
+
+impl Loaded {
+    /// Drops the backend (rank 1 hears `done`), then frees the model.
+    pub fn deinit(mut self) {
+        drop(self.backend.take());
+        if !self.ctx.is_null() {
+            // SAFETY: ctx came from Box::into_raw in `open` and is freed once here.
+            drop(unsafe { Box::from_raw(self.ctx) });
+            self.ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+fn to_model_options(o: ModelOptions) -> model::Options {
+    model::Options {
+        model_dir: PathBuf::from(o.model_dir),
+        cache_dir: PathBuf::from(o.cache_dir),
+        kit_dir: PathBuf::from(o.kit_dir),
+        aot_dir: o.aot_dir.map(PathBuf::from),
+        rank: o.rank,
+        world: o.world,
+        master: o.master,
+        port: o.port,
+        engram_dir: o.engram_dir.map(PathBuf::from),
+        token_map: o.token_map.map(PathBuf::from),
+        pool: o.pool,
+        context: o.context,
+        drafts: o.drafts,
+        graphs: o.graphs,
+        side: o.side,
+        prefetch: o.prefetch,
+        engram_aio: o.engram_aio,
+        arena_bytes: o.arena_bytes,
+        round_rows: o.round_rows,
+        streams: o.streams,
+        round_ms: o.round_ms,
+        vision_bias: o.vision_bias.map(PathBuf::from),
+        rdma_devices: o.rdma_devices,
+        rdma_kernels: o.rdma_kernels,
+        device: 0,
+    }
+}
+
+/// Loads rank 0 and links rank 1 (which must start against `TF_TP_MASTER:TF_TP_PORT`); the pool holds
+/// `TF_DS_WINDOW` positions (else `o.context`), a stream at most `o.context`.
+pub fn open(dir: &str, kernels: Option<&str>, o: Options) -> Result<Loaded, OpenError> {
+    open_with(dir, kernels, o, |name| std::env::var(name).ok())
+}
+
+/// `open` with the environment supplied (tests).
+pub fn open_with(
+    dir: &str,
+    kernels: Option<&str>,
+    o: Options,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<Loaded, OpenError> {
+    let (model_opts, lane) = parse_open_env(dir, kernels, o, &get)?;
+    let driver_box = Box::new(Driver::open().map_err(|e| OpenError::Cuda(format!("{e:?}")))?);
+    // SAFETY: `driver_box` is moved into `State` beside `m` and is dropped after `m` (field order), so the
+    // model's `&'static Driver` never dangles while the model lives.
+    let driver: &'static Driver = unsafe { &*(&*driver_box as *const Driver) };
+    let model = Model::open(driver, to_model_options(model_opts))?;
+    let m_ptr: *mut Model<'static> = Box::into_raw(Box::new(model));
+    let mut lanes = Box::new(Lanes::init(m_ptr));
+    lanes.fix_k = lane.fix_k;
+    lanes.served_k = match lane.served_k {
+        ServedK::Off => crate::lanes::ServedK::Off,
+        ServedK::All => crate::lanes::ServedK::All,
+        ServedK::Solo => crate::lanes::ServedK::Solo,
+    };
+    lanes.fill_chunks = lane.fill_chunks;
+    lanes.fill_first = lane.fill_first;
+    lanes.fill_many = lane.fill_many;
+    lanes.solo_overhead = lane.solo_overhead;
+    lanes.no_copies = lane.no_copies;
+    lanes.pass_rows = lane.pass_rows;
+    lanes.pass_from = lane.pass_from;
+    let fill_rounds = if lanes.fill_chunks > 0 {
+        lane.fill_rounds
+    } else {
+        0
+    };
+    let rows = unsafe { (&*m_ptr).round_rows as u32 };
+    let snaps = Some(Lanes::snapshots(&mut *lanes as *mut Lanes));
+    let facts = lanes.facts();
+    if let Some(m) = unsafe { m_ptr.as_mut() } {
+        if let Err(e) = m.watch_peers() {
+            eprintln!("dsv41: rank 0 cannot watch its followers: {e}");
+        }
+    }
+    let state = State {
+        // SAFETY: m_ptr came from Box::into_raw just above and is owned here from now on.
+        _m: unsafe { Box::from_raw(m_ptr) },
+        _driver: driver_box,
+    };
+    Ok(Loaded {
+        backend: Some(lanes),
+        facts,
+        rows,
+        stream_bytes: 0,
+        free_streams: 0,
+        learn_bytes: 0,
+        ctx: Box::into_raw(Box::new(state)),
+        snaps,
+        lane_vision: None,
+        fill_rounds,
+    })
+}
+
+/// Rank 1: run the primitives rank 0 sends until it says done.
+pub fn follow(m: *mut Model<'static>) -> Result<(), crate::lanes_follow::FollowError> {
+    crate::lanes_follow::follow(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn constants_and_flags_match_the_reference() {
+        assert_eq!(MODEL_TYPE, "deepseek_v41");
+        assert_eq!(FORMATS, &["exl3-mul1"]);
+        assert_eq!(DEFAULT_CONTEXT, 262144);
+        assert_eq!(MAX_SEGMENTS, 1);
+        assert_eq!(PROMPT_ROWS, 4096);
+        assert_eq!(CHUNK_ROWS, 4096);
+        assert_eq!(WAVE_ROWS, 2048);
+        assert_eq!(RESUME_ROWS, 2048);
+        assert_eq!(MAX_STREAMS, 32);
+        assert_eq!(MAX_STREAMS_DEFAULT, 4);
+        assert_eq!(RING_BYTES, 4456448);
+        assert!(waves_on(env(&[("TF_DS_WAVES", "1")])));
+        assert!(!waves_on(env(&[("TF_DS_WAVES", "0")])));
+        assert!(parity_gu(env(&[("TF_DS_2D_GU", "parity")])));
+        assert!(!parity_gu(env(&[("TF_DS_2D_GU", "even")])));
+        assert!(par_one(env(&[])));
+        assert!(!par_one(env(&[("TF_DS_PAR_ONE", "0")])));
+    }
+
+    #[test]
+    fn ip_and_row_parsers_match_the_reference() {
+        assert_eq!(parse_ip("192.0.2.7"), Ok([192, 0, 2, 7]));
+        assert_eq!(parse_ip("10.200.30"), Err(NativeError::BadAddress));
+        assert_eq!(parse_ip("10.0.0.1.2"), Err(NativeError::BadAddress));
+        assert_eq!(parse_ip("256.0.0.1"), Err(NativeError::BadAddress));
+
+        assert_eq!(pass_rows("2048"), Ok(2048));
+        assert_eq!(pass_rows("4096"), Ok(4096));
+        assert_eq!(pass_rows("0"), Err(NativeError::BadPassRows));
+        assert_eq!(pass_rows("3000"), Err(NativeError::BadPassRows));
+        assert_eq!(pass_rows("8192"), Err(NativeError::BadPassRows));
+
+        assert_eq!(parse_ms("1, 2.5, -3"), Ok(vec![1.0, 2.5, -3.0]));
+        assert_eq!(parse_ms(""), Err(NativeError::BadRoundMs));
+        assert_eq!(parse_ms("1,,2"), Err(NativeError::BadRoundMs));
+        assert_eq!(parse_ms("x"), Err(NativeError::BadRoundMs));
+    }
+
+    #[test]
+    fn refusals_name_what_to_set() {
+        assert!(explain(NativeError::NoMaster)
+            .unwrap()
+            .contains("TF_TP_MASTER"));
+        assert!(explain(NativeError::NoFreeSlot)
+            .unwrap()
+            .contains("TF_DS_STREAMS"));
+        assert!(explain(NativeError::SettingsDiffer)
+            .unwrap()
+            .contains("--streams"));
+        assert_eq!(explain(NativeError::BadAddress), None);
+        assert_eq!(explain(NativeError::BadWorld), None);
+        for err in [
+            NativeError::NotPortedYet,
+            NativeError::NoRdmaKernels,
+            NativeError::NoRankCache,
+            NativeError::NoKit,
+            NativeError::BadRoundRows,
+            NativeError::BadStreams,
+            NativeError::BadPassRows,
+            NativeError::BadFill,
+            NativeError::BadWindow,
+            NativeError::ContextFull,
+            NativeError::PromptTooLong,
+            NativeError::NoVisionKit,
+        ] {
+            assert!(explain(err).is_some(), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn open_env_defaults_and_overrides_match_the_reference() {
+        let minimal = env(&[
+            ("TF_TP_MASTER", "192.0.2.7"),
+            ("TF_DS_RANK_CACHE", "/cache"),
+            ("TF_DS_KIT", "/kit"),
+        ]);
+        let (model, lane) = parse_open_env("/model", None, Options::new(8192, true), &minimal).unwrap();
+        assert_eq!(model.model_dir, "/model");
+        assert_eq!(model.cache_dir, "/cache");
+        assert_eq!(model.kit_dir, "/kit");
+        assert_eq!(model.aot_dir, None);
+        assert_eq!(model.world, 2);
+        assert_eq!(model.master, [192, 0, 2, 7]);
+        assert_eq!(model.port, 29620);
+        assert_eq!(model.pool, 8192);
+        assert_eq!(model.context, 8192);
+        assert_eq!(model.drafts, true);
+        assert_eq!(model.streams, 4);
+        assert_eq!(model.round_rows, 16);
+        assert_eq!(model.arena_bytes, 0);
+        assert_eq!(model.round_ms, None);
+        assert_eq!(lane, LaneSettings::default());
+
+        let overrides = env(&[
+            ("TF_TP_MASTER", "10.1.2.3"),
+            ("TF_TP_PORT", "1234"),
+            ("TF_TP_WORLD", "4"),
+            ("TF_DS_RANK_CACHE", "/cache"),
+            ("TF_DS_KIT", "/kit"),
+            ("TF_DS_ARENA_GIB", "2"),
+            ("TF_DS_WINDOW", "16384"),
+            ("TF_DS_ENGRAM", "/engram"),
+            ("TF_DS_TOKEN_MAP", "/map"),
+            ("TF_RDMA_DEVICES", ""),
+            ("TF_DS_RDMA_KERNELS", "/rdma"),
+            ("TF_DS_GRAPHS", "1"),
+            ("TF_DS_HC_SIDE", "0"),
+            ("TF_DS_L2_PREFETCH", "yes"),
+            ("TF_DS_ENGRAM_AIO", "1"),
+            ("TF_DS_ROUND_ROWS", "48"),
+            ("TF_DS_ROUND_MS", "1.5, 2"),
+            ("TF_DS_STREAMS", "16"),
+            ("TF_DS_FIX_K", "3"),
+            ("TF_DS_SERVED_K", "solo"),
+            ("TF_FILL_CHUNKS", "2"),
+            ("TF_FILL_FIRST", "5"),
+            ("TF_FILL_MANY", "1"),
+            ("TF_FILL_ROUNDS", "7"),
+            ("TF_DS_SOLO_OVERHEAD", "1"),
+            ("TF_DS_NO_COPIES", "1"),
+            ("TF_DS_PASS_ROWS", "2048"),
+            ("TF_DS_PASS_FROM", "16384"),
+        ]);
+        let (model, lane) = parse_open_env(
+            "/model",
+            Some("/kernels"),
+            Options {
+                context: 4096,
+                drafts: false,
+                segments: 2,
+                slide: true,
+            },
+            &overrides,
+        )
+        .unwrap();
+        assert_eq!(model.world, 4);
+        assert_eq!(model.port, 1234);
+        assert_eq!(model.aot_dir.as_deref(), Some("/kernels"));
+        assert_eq!(model.engram_dir.as_deref(), Some("/engram"));
+        assert_eq!(model.token_map.as_deref(), Some("/map"));
+        assert_eq!(model.rdma_devices, None);
+        assert_eq!(model.rdma_kernels.as_deref(), Some("/rdma"));
+        assert!(model.graphs);
+        assert!(!model.side);
+        assert!(model.prefetch);
+        assert!(model.engram_aio);
+        assert_eq!(model.arena_bytes, 2 << 30);
+        assert_eq!(model.pool, 16384);
+        assert_eq!(model.context, 4096);
+        assert!(!model.drafts);
+        assert_eq!(model.round_rows, 48);
+        assert_eq!(model.round_ms, Some(vec![1.5, 2.0]));
+        assert_eq!(model.streams, 16);
+        assert_eq!(lane.fix_k, Some(3));
+        assert_eq!(lane.served_k, ServedK::Solo);
+        assert_eq!(lane.fill_chunks, 2);
+        assert_eq!(lane.fill_first, 5);
+        assert!(lane.fill_many);
+        assert_eq!(lane.fill_rounds, 7);
+        assert!(lane.solo_overhead);
+        assert!(lane.no_copies);
+        assert_eq!(lane.pass_rows, 2048);
+        assert_eq!(lane.pass_from, 16384);
+    }
+
+    #[test]
+    fn open_env_refuses_bad_values() {
+        let base = |extra: &[(&str, &str)]| {
+            let mut pairs = vec![
+                ("TF_TP_MASTER", "192.0.2.7"),
+                ("TF_DS_RANK_CACHE", "/cache"),
+                ("TF_DS_KIT", "/kit"),
+            ];
+            pairs.extend_from_slice(extra);
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        let opts = Options::new(8192, true);
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(&[("TF_TP_WORLD", "3")])).unwrap_err(),
+            NativeError::NotPortedYet
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(&[("TF_DS_WINDOW", "4096")])).unwrap_err(),
+            NativeError::BadWindow
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(&[("TF_DS_STREAMS", "33")])).unwrap_err(),
+            NativeError::BadStreams
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(&[("TF_DS_PASS_ROWS", "3000")])).unwrap_err(),
+            NativeError::BadPassRows
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(&[("TF_DS_ROUND_MS", "x")])).unwrap_err(),
+            NativeError::BadRoundMs
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(&[("TF_TP_PORT", "70000")])).unwrap_err(),
+            NativeError::BadPort
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(&[("TF_FILL_CHUNKS", "x")])).unwrap_err(),
+            NativeError::BadFill
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(&[("TF_DS_ROUND_ROWS", "5")])).unwrap_err(),
+            NativeError::BadRoundRows
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(&[("TF_DS_ROUND_ROWS", "100")])).unwrap_err(),
+            NativeError::BadRoundRows
+        );
+        assert_eq!(
+            parse_open_env(
+                "/m",
+                None,
+                opts,
+                base(&[("TF_DS_ROUND_ROWS", "100"), ("TF_DS_STREAMS", "0")])
+            )
+            .unwrap_err(),
+            NativeError::BadStreams
+        );
+        let no_master = env(&[("TF_DS_RANK_CACHE", "/c"), ("TF_DS_KIT", "/k")]);
+        assert_eq!(
+            parse_open_env("/m", None, opts, no_master).unwrap_err(),
+            NativeError::NoMaster
+        );
+        let bad_master = env(&[
+            ("TF_TP_MASTER", "10.1.2"),
+            ("TF_DS_RANK_CACHE", "/c"),
+            ("TF_DS_KIT", "/k"),
+        ]);
+        assert_eq!(
+            parse_open_env("/m", None, opts, bad_master).unwrap_err(),
+            NativeError::BadMaster
+        );
+    }
+
+    #[test]
+    fn weight_bytes_reads_the_rank_file_size() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tf-native-{}-{nanos}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rank0of2-abcdef0123456789abcdef.bin");
+        fs::write(&file, vec![0u8; 1234]).unwrap();
+        let dir_text = dir.to_str().unwrap().to_string();
+        assert_eq!(
+            weight_bytes(env(&[
+                ("TF_DS_RANK_CACHE", &dir_text),
+                ("TF_TP_WORLD", "2")
+            ])),
+            1234
+        );
+        assert_eq!(weight_bytes(env(&[("TF_TP_WORLD", "2")])), 0);
+        assert_eq!(
+            weight_bytes(env(&[
+                ("TF_DS_RANK_CACHE", &dir_text),
+                ("TF_TP_WORLD", "4")
+            ])),
+            0
+        );
+        assert_eq!(
+            weight_bytes(env(&[
+                ("TF_DS_RANK_CACHE", &dir_text),
+                ("TF_TP_WORLD", "abc")
+            ])),
+            0
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

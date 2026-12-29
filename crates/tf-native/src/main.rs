@@ -1,0 +1,748 @@
+//! `tensorfold-native`: `serve MODEL [flags]` with no Python — the DeepSeek-V4.1 lane engine behind the
+//! OpenAI-compatible HTTP API. Port of the native server wiring (`native.zig`, `serve.zig`, `server_main.zig`).
+
+use std::ffi::c_void;
+use std::io::Write as _;
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use tf_engine_host::native::{self, Loaded, Options as NativeOptions};
+use tf_lane_host::engine_api as api;
+use tf_lane_host::lane_host::LaneHost;
+use tf_json::Value;
+use tf_lanes::backend::WallClock;
+use tf_lanes::config::{Config as LaneConfig, ConfigError};
+use tf_lanes::engine::Engine as LaneCore;
+use tf_lanes::prompt_cache::{Rules as CacheRules, Store as CacheStore, Warm};
+use tf_server::api_server::ApiServer;
+use tf_server::backend::{Delta, Engine as ServerEngine, Reply, ServerBackend};
+use tf_server::errors::{Cx, Kind};
+use tf_server::identity::Identity;
+use tf_server::key_store::Store as KeyStore;
+use tf_server::metrics::Metrics;
+use tf_server::status_routes::{
+    EngineStatus, Info as StatusInfo, Memory as StatusMemory, ServerConfig,
+    Status as ServerStatus,
+};
+use tf_server::token_routes::{TokenizeError, Tokenizer as TokenizerTrait};
+use tf_server::{serve_connection, Request, Response};
+use tf_template::{self as template, Problem};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Release);
+}
+
+fn install_signals() {
+    let handler: extern "C" fn(libc::c_int) = on_signal;
+    unsafe {
+        libc::signal(libc::SIGTERM, handler as usize);
+        libc::signal(libc::SIGINT, handler as usize);
+        libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+    }
+}
+
+/// The tokenizer behind the server's `Tokenizer` trait.
+struct Tok(tf_tokenizer::Tokenizer);
+
+impl TokenizerTrait for Tok {
+    fn encode(&self, text: &[u8], _special: bool) -> Result<Vec<u32>, TokenizeError> {
+        Ok(self.0.encode_alloc(text))
+    }
+
+    fn decode(&self, ids: &[u32]) -> Result<Vec<u8>, TokenizeError> {
+        Ok(self.0.decode_alloc(ids))
+    }
+
+    fn token_string(&self, id: u32) -> Result<Vec<u8>, TokenizeError> {
+        Ok(self.0.token_string(id).as_bytes().to_vec())
+    }
+
+    fn vocab_size(&self) -> u32 {
+        self.0.vocab_size()
+    }
+}
+
+/// The lane core's Engine with the Config it borrows (declared after the engine so the engine drops first).
+struct Core {
+    engine: LaneCore<'static>,
+    _cfg: Box<LaneConfig>,
+}
+
+struct CollectorState {
+    tokens: Vec<u32>,
+    prefilled: u32,
+    finished: Option<(api::Reason, String, api::Stats)>,
+}
+
+struct Collector {
+    mu: Mutex<CollectorState>,
+    cv: Condvar,
+}
+
+fn sink_event(ctx: *mut c_void, _id: api::Id, ev: *const api::Event<'_>) {
+    // SAFETY: ctx is the Collector passed in Sink; it lives until `complete` returns (after Finished).
+    let c = unsafe { &*(ctx as *const Collector) };
+    // SAFETY: the event is valid for the duration of the call.
+    let ev = unsafe { &*ev };
+    match ev {
+        api::Event::Tokens(tokens) => {
+            let mut st = c.mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.tokens.extend_from_slice(tokens);
+        }
+        api::Event::Prefilled(n) => {
+            let mut st = c.mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.prefilled = *n;
+        }
+        api::Event::Finished {
+            reason,
+            stats,
+            message,
+        } => {
+            let mut st = c.mu.lock().unwrap_or_else(|e| e.into_inner());
+            st.finished = Some((*reason, message.to_string(), stats.clone()));
+            c.cv.notify_all();
+        }
+        _ => {}
+    }
+}
+
+/// The served engine: the lane host's queue, the tokenizer and the template.
+struct LaneEngine {
+    host: Box<LaneHost>,
+    core: Option<Box<Core>>,
+    store: Option<Box<CacheStore>>,
+    loaded: Option<Loaded>,
+    api: api::Engine,
+    tok: Tok,
+    info: api::Info,
+    thinking: bool,
+    max_tokens: u32,
+    temperature: f64,
+    top_p: f64,
+    top_k: u32,
+    min_p: f64,
+    drafts: bool,
+}
+
+// SAFETY: every access to the engine is serialized by the mutex around the `ApiServer`; the lane host's own
+// thread owns the lane core (the `api::Engine` methods are thread-safe by design).
+unsafe impl Send for LaneEngine {}
+
+impl Drop for LaneEngine {
+    fn drop(&mut self) {
+        self.host.stop();
+        drop(self.store.take());
+        drop(self.core.take());
+        if let Some(loaded) = self.loaded.take() {
+            loaded.deinit();
+        }
+    }
+}
+
+impl EngineStatus for LaneEngine {
+    fn status(&self) -> (ServerStatus, Vec<u32>) {
+        let mut st = api::Status::default();
+        let mut stream_tokens = vec![0u32; 64];
+        self.api.status(&mut st, &mut stream_tokens);
+        stream_tokens.truncate(st.streams.min(stream_tokens.len()));
+        let out = ServerStatus {
+            running: st.running as u64,
+            waiting: st.waiting as u64,
+            generation_tokens: st.generation_tokens,
+            decode_tokens_per_second: st.decode_tokens_per_second,
+            prefill_tokens_per_second: st.prefill_tokens_per_second,
+            streams: st.streams as u32,
+            fill_prompt_tokens: st.fill_prompt_tokens.map(|v| v as u64),
+            fill_tokens_left: st.fill_tokens_left.map(|v| v as u64),
+            fill_run: st.fill_run,
+            fill_unknown: st.fill_unknown,
+            preemptions: st.preemptions,
+            warming: st.warming,
+        };
+        (out, stream_tokens)
+    }
+
+    fn memory(&self, reset_peak: bool) -> Option<StatusMemory> {
+        self.api.memory(reset_peak).map(|m| StatusMemory {
+            active: m.active,
+            cache: m.cache,
+            peak: m.peak,
+            pinned: m.pinned,
+            limit: m.limit,
+        })
+    }
+
+    fn info(&self) -> StatusInfo {
+        StatusInfo {
+            context_window: self.info.context_window,
+            lanes: self.info.lanes,
+            policy: self.info.policy.clone(),
+            vision: self.info.vision.is_some(),
+            prompt_cache: self.info.prompt_cache,
+        }
+    }
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn field_f64(fields: &Value, key: &[u8]) -> Option<f64> {
+    match fields.get(key)? {
+        Value::Float(f) => Some(*f),
+        Value::Int(t) | Value::NumberString(t) => std::str::from_utf8(t).ok()?.parse().ok(),
+        _ => None,
+    }
+}
+
+impl ServerEngine for LaneEngine {
+    fn tokenizer(&self) -> &dyn TokenizerTrait {
+        &self.tok
+    }
+
+    fn render_messages(
+        &self,
+        messages: &Value,
+        add_generation_prompt: bool,
+    ) -> Result<Vec<u32>, Cx> {
+        let mut problem = Problem::default();
+        let mut o = template::Options::new();
+        o.thinking = self.thinking;
+        o.add_generation_prompt = add_generation_prompt;
+        let text = template::render(messages, &o, &mut problem)
+            .map_err(|_| Cx::refuse(problem.message))?;
+        Ok(self.tok.0.encode_alloc(&text))
+    }
+
+    fn complete(
+        &mut self,
+        input: &tf_server::openai_plan::ChatInput,
+        _stream: bool,
+        emit: &mut dyn FnMut(Delta),
+    ) -> Result<Reply, Cx> {
+        let prompt: Vec<u32> = match &input.prompt {
+            Some(tf_server::openai_plan::Prompt::Ids(ids)) => ids.clone(),
+            Some(tf_server::openai_plan::Prompt::Text(text)) => self.tok.0.encode_alloc(text),
+            None => self.render_messages(&input.messages, true)?,
+        };
+        if prompt.is_empty() {
+            return Err(Cx::refuse("the prompt is empty"));
+        }
+        let max_tokens = match input.max_tokens {
+            Some(n) if n > 0 => n as u32,
+            Some(_) => return Err(Cx::refuse("max_tokens must be at least 1")),
+            None => self.max_tokens,
+        };
+        let temperature = if input.temperature.is_finite() {
+            input.temperature.max(0.0)
+        } else {
+            self.temperature
+        };
+        let top_p = field_f64(&input.fields, b"top_p").unwrap_or(self.top_p);
+        let top_k = field_f64(&input.fields, b"top_k")
+            .map(|v| v.max(0.0) as u32)
+            .unwrap_or(self.top_k);
+        let min_p = field_f64(&input.fields, b"min_p").unwrap_or(self.min_p);
+        let seed = field_f64(&input.fields, b"seed")
+            .map(|v| v.max(0.0) as u64)
+            .unwrap_or_else(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_nanos() as u64)
+                    .unwrap_or(0)
+            });
+        let sampling = api::Sampling {
+            seed,
+            temperature,
+            top_k,
+            top_p,
+            min_p,
+        };
+        let eos_id = std::str::from_utf8(template::constants::EOS)
+            .ok()
+            .and_then(|s| self.tok.0.token_id(s))
+            .unwrap_or(0);
+        let think_close = std::str::from_utf8(template::constants::THINK_END)
+            .ok()
+            .and_then(|s| self.tok.0.token_id(s))
+            .into_iter()
+            .collect::<Vec<u32>>();
+        let eos = [eos_id];
+        let request = api::Request {
+            prompt: &prompt,
+            max_tokens,
+            sampling: Some(sampling),
+            eos: &eos,
+            drafts: self.drafts,
+            born: prompt.len() as u32,
+            history_len: prompt.len() as u32,
+            think_close: &think_close,
+            think_end: think_close.first().copied(),
+            ..api::Request::default()
+        };
+        let collector = Arc::new(Collector {
+            mu: Mutex::new(CollectorState {
+                tokens: Vec::new(),
+                prefilled: 0,
+                finished: None,
+            }),
+            cv: Condvar::new(),
+        });
+        let sink = api::Sink {
+            ctx: Arc::as_ptr(&collector) as *mut c_void,
+            event: sink_event,
+        };
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        self.api
+            .submit(id, &request as *const api::Request<'_>, sink)
+            .map_err(|e| Cx::new(Kind::Capacity, e.to_string()))?;
+        let (reason, message, _stats, tokens, prefilled) = {
+            let mut st = collector.mu.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some((reason, message, stats)) = st.finished.take() {
+                    break (
+                        reason,
+                        message,
+                        stats,
+                        std::mem::take(&mut st.tokens),
+                        st.prefilled,
+                    );
+                }
+                let (guard, timeout) = collector
+                    .cv
+                    .wait_timeout(st, Duration::from_secs(600))
+                    .unwrap_or_else(|e| e.into_inner());
+                st = guard;
+                if timeout.timed_out() {
+                    self.api.cancel(id);
+                    return Err(Cx::new(Kind::Server, "the request timed out"));
+                }
+            }
+        };
+        if reason == api::Reason::Failed {
+            let message = if message.is_empty() {
+                "the reply failed".to_string()
+            } else {
+                message
+            };
+            return Err(Cx::new(Kind::Server, message));
+        }
+        let bytes = self.tok.0.decode_alloc(&tokens);
+        let (content, reasoning) = if self.thinking {
+            match find_subslice(&bytes, template::constants::THINK_END) {
+                Some(pos) => {
+                    let mut content = bytes[pos + template::constants::THINK_END.len()..].to_vec();
+                    if content.first() == Some(&b'\n') {
+                        content.remove(0);
+                    }
+                    (content, bytes[..pos].to_vec())
+                }
+                None => (Vec::new(), bytes),
+            }
+        } else {
+            (bytes, Vec::new())
+        };
+        if !reasoning.is_empty() {
+            emit(Delta::Reasoning(reasoning.clone()));
+        }
+        if !content.is_empty() {
+            emit(Delta::Content(content.clone()));
+        }
+        let finish_reason = match reason {
+            api::Reason::Length => "length",
+            _ => "stop",
+        }
+        .to_string();
+        Ok(Reply {
+            content,
+            reasoning,
+            finish_reason,
+            prompt_tokens: prompt.len() as u64,
+            completion_tokens: tokens.len() as u64,
+            cached_tokens: prefilled as u64,
+            reasoning_tokens: 0,
+            stop_sequence: None,
+            runtime: None,
+            speculative: None,
+        })
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "usage: tensorfold-native serve MODEL [--host HOST] [--port PORT] [--name NAME]\n\
+         \x20 [--api-key KEY]... [--api-key-file FILE] [--context N] [--max-tokens N]\n\
+         \x20 [--temperature F] [--top-p F] [--top-k N] [--min-p F] [--no-thinking]\n\
+         \x20 [--no-drafts] [--parallel N] [--keep-warm SECONDS] [--prompt-cache-gib G] [--device N]\n\
+         tensorfold-native --version"
+    );
+}
+
+struct Args {
+    model: String,
+    host: String,
+    port: u16,
+    name: String,
+    api_keys: Vec<String>,
+    api_key_file: Option<String>,
+    context: usize,
+    max_tokens: u32,
+    temperature: f64,
+    top_p: f64,
+    top_k: u32,
+    min_p: f64,
+    thinking: bool,
+    drafts: bool,
+    parallel: usize,
+    keep_warm: u64,
+    prompt_cache_gib: u64,
+    device: i32,
+}
+
+fn parse_args(args: &[String]) -> Result<Args, String> {
+    let model = args
+        .first()
+        .cloned()
+        .ok_or_else(|| "serve: MODEL required".to_string())?;
+    let mut out = Args {
+        model,
+        host: "127.0.0.1".to_string(),
+        port: 8000,
+        name: "deepseek-v41".to_string(),
+        api_keys: Vec::new(),
+        api_key_file: None,
+        context: native::DEFAULT_CONTEXT as usize,
+        max_tokens: 4096,
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 20,
+        min_p: 0.0,
+        thinking: true,
+        drafts: true,
+        parallel: native::MAX_STREAMS_DEFAULT,
+        keep_warm: 0,
+        prompt_cache_gib: 8,
+        device: 0,
+    };
+    let mut i = 1;
+    let next = |i: &mut usize, args: &[String], flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} needs a value"))
+    };
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--host" => out.host = next(&mut i, args, flag)?,
+            "--port" => out.port = next(&mut i, args, flag)?.parse().map_err(|_| "bad --port")?,
+            "--name" => out.name = next(&mut i, args, flag)?,
+            "--api-key" => out.api_keys.push(next(&mut i, args, flag)?),
+            "--api-key-file" => out.api_key_file = Some(next(&mut i, args, flag)?),
+            "--context" => out.context = next(&mut i, args, flag)?.parse().map_err(|_| "bad --context")?,
+            "--max-tokens" => out.max_tokens = next(&mut i, args, flag)?.parse().map_err(|_| "bad --max-tokens")?,
+            "--temperature" => out.temperature = next(&mut i, args, flag)?.parse().map_err(|_| "bad --temperature")?,
+            "--top-p" => out.top_p = next(&mut i, args, flag)?.parse().map_err(|_| "bad --top-p")?,
+            "--top-k" => out.top_k = next(&mut i, args, flag)?.parse().map_err(|_| "bad --top-k")?,
+            "--min-p" => out.min_p = next(&mut i, args, flag)?.parse().map_err(|_| "bad --min-p")?,
+            "--thinking" => out.thinking = true,
+            "--no-thinking" => out.thinking = false,
+            "--no-drafts" => out.drafts = false,
+            "--parallel" => out.parallel = next(&mut i, args, flag)?.parse().map_err(|_| "bad --parallel")?,
+            "--keep-warm" => out.keep_warm = next(&mut i, args, flag)?.parse().map_err(|_| "bad --keep-warm")?,
+            "--prompt-cache-gib" => out.prompt_cache_gib = next(&mut i, args, flag)?.parse().map_err(|_| "bad --prompt-cache-gib")?,
+            "--device" => out.device = next(&mut i, args, flag)?.parse().map_err(|_| "bad --device")?,
+            "-h" | "--help" => {
+                usage();
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown flag {other}")),
+        }
+        i += 1;
+    }
+    if out.parallel == 0 || out.parallel > native::MAX_STREAMS {
+        return Err(format!("--parallel must be 1..{}", native::MAX_STREAMS));
+    }
+    Ok(out)
+}
+
+fn run(args: Args) -> Result<(), String> {
+    let loaded = native::open(
+        &args.model,
+        None,
+        NativeOptions::new(args.context, args.drafts),
+    )
+    .map_err(|e| format!("open: {e}"))?;
+    let facts = loaded.facts.clone();
+    let rows = loaded.rows.max(1);
+    let cfg_box = Box::new(
+        LaneConfig::init(facts.clone(), rows, facts.drafts.max(1))
+            .map_err(|e: ConfigError| format!("config: {e}"))?,
+    );
+    // SAFETY: `cfg_box` is stored beside the engine in `Core` and dropped after it (field order).
+    let cfg_ref: &'static LaneConfig = unsafe { &*(&*cfg_box as *const LaneConfig) };
+    let backend = loaded
+        .backend
+        .as_ref()
+        .ok_or_else(|| "open: no backend".to_string())?;
+    let _ = backend;
+    let mut loaded = loaded;
+    let backend = loaded.backend.take().expect("backend");
+    let core = Core {
+        engine: LaneCore::init(cfg_ref, backend, Box::new(WallClock::new())),
+        _cfg: cfg_box,
+    };
+    let mut core = Box::new(core);
+    let info = api::Info {
+        name: "lanes".to_string(),
+        lanes: args.parallel as u32,
+        context_window: args.context as u32,
+        context_fitted: false,
+        call_gates: false,
+        loop_guard: true,
+        thinking_budget: true,
+        structures: false,
+        logprobs: false,
+        prompt_logprobs: false,
+        prefill_step: 0,
+        fill_rounds: loaded.fill_rounds,
+        prompt_cache: true,
+        policy: format!(
+            "lanes; rounds {} rows; {} stream(s)",
+            rows, args.parallel
+        ),
+        startup: String::new(),
+        efforts: Vec::new(),
+        lane_vision: None,
+        warm_turns: false,
+        plain_only: !facts.mtp,
+        prompt_cache_plan: None,
+        decides: false,
+        pictures: false,
+        vision: None,
+        greedy_only: false,
+        admit: None,
+    };
+    let mut host = Box::new(LaneHost::init(&mut core.engine, info.clone()));
+    let mut store = loaded.snaps.map(|snaps| {
+        Box::new(CacheStore::init(
+            snaps,
+            CacheRules {
+                lookahead: 0,
+                planned: false,
+                grid: 0,
+                min_gap: 256,
+                min_prompt: 4096,
+                chunk: native::RESUME_ROWS as u32,
+                warm: Warm::Off,
+                page: 0,
+                tail: false,
+            },
+            args.prompt_cache_gib << 30,
+        ))
+    });
+    if let Some(s) = store.as_mut() {
+        host.cache = Some(&mut **s as *mut CacheStore);
+    }
+    host.start().map_err(|e| format!("start: {e}"))?;
+    let engine_api = host.engine();
+    let tok_path = Path::new(&args.model).join("tokenizer.json");
+    let tokenizer = tf_tokenizer::Tokenizer::load(&tok_path)
+        .map_err(|e| format!("tokenizer {}: {e:?}", tok_path.display()))?;
+    let engine = LaneEngine {
+        host,
+        core: Some(core),
+        store,
+        loaded: Some(loaded),
+        api: engine_api,
+        tok: Tok(tokenizer),
+        info,
+        thinking: args.thinking,
+        max_tokens: args.max_tokens,
+        temperature: args.temperature,
+        top_p: args.top_p,
+        top_k: args.top_k,
+        min_p: args.min_p,
+        drafts: args.drafts,
+    };
+    let server_config = ServerConfig {
+        served_name: args.name.clone(),
+        model_ids: vec![args.name.clone()],
+        identity: Identity {
+            version: "0.1.0".to_string(),
+            backend: "cuda".to_string(),
+            device: args.device.to_string(),
+        },
+        enable_thinking: args.thinking,
+        thinking_switch: true,
+        effort_levels: Vec::new(),
+        think_close: Vec::new(),
+        dashboard: false,
+        default_effort: None,
+    };
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut problem = String::new();
+    let env_key = std::env::var("TENSORFOLD_API_KEY").unwrap_or_default();
+    let keys = KeyStore::init(
+        &args.api_keys,
+        &env_key,
+        args.api_key_file.as_deref(),
+        false,
+        &mut problem,
+    )
+    .map_err(|e| format!("api keys: {e:?} {problem}"))?;
+    let keys_enabled = keys.enabled();
+    let backend = ServerBackend::new(
+        engine,
+        server_config,
+        Metrics::default(),
+        keys_enabled,
+        created,
+    );
+    let api_server = Arc::new(Mutex::new(ApiServer::new(
+        backend,
+        if keys_enabled { Some(keys) } else { None },
+        false,
+    )));
+    let listener = TcpListener::bind((args.host.as_str(), args.port))
+        .map_err(|e| format!("bind {}:{}: {e}", args.host, args.port))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("listener: {e}"))?;
+    install_signals();
+    let mut out = std::io::stdout();
+    let _ = writeln!(
+        out,
+        "tensorfold-native: listening on http://{}:{} ({})",
+        args.host, args.port, args.name
+    );
+    let _ = out.flush();
+    while !STOP.load(Ordering::Acquire) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_nodelay(true);
+                let server = Arc::clone(&api_server);
+                std::thread::spawn(move || {
+                    let mut stream = stream;
+                    let mut handler = |req: Request| -> Response {
+                        let mut srv = server.lock().unwrap_or_else(|e| e.into_inner());
+                        srv.handle(req)
+                    };
+                    if let Err(e) = serve_connection(&mut stream, &mut handler) {
+                        eprintln!("tensorfold-native: connection error: {e}");
+                    }
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                eprintln!("tensorfold-native: accept error: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_serve_flags() {
+        let a = parse_args(&argv(&[
+            "model", "--host", "0.0.0.0", "--port", "9000", "--name", "m", "--context", "8192",
+            "--max-tokens", "128", "--temperature", "0.5", "--top-p", "0.9", "--top-k", "40",
+            "--min-p", "0.05", "--no-thinking", "--no-drafts", "--parallel", "2", "--keep-warm",
+            "30", "--prompt-cache-gib", "4", "--api-key", "k1", "--api-key", "k2",
+        ]))
+        .unwrap();
+        assert_eq!(a.model, "model");
+        assert_eq!(a.host, "0.0.0.0");
+        assert_eq!(a.port, 9000);
+        assert_eq!(a.name, "m");
+        assert_eq!(a.context, 8192);
+        assert_eq!(a.max_tokens, 128);
+        assert_eq!(a.temperature, 0.5);
+        assert_eq!(a.top_p, 0.9);
+        assert_eq!(a.top_k, 40);
+        assert_eq!(a.min_p, 0.05);
+        assert!(!a.thinking);
+        assert!(!a.drafts);
+        assert_eq!(a.parallel, 2);
+        assert_eq!(a.keep_warm, 30);
+        assert_eq!(a.prompt_cache_gib, 4);
+        assert_eq!(a.api_keys, vec!["k1".to_string(), "k2".to_string()]);
+    }
+
+    #[test]
+    fn rejects_bad_flags_and_parallel_out_of_range() {
+        assert!(parse_args(&argv(&["m", "--bogus"])).is_err());
+        assert!(parse_args(&argv(&["m", "--port"])).is_err());
+        assert!(parse_args(&argv(&["m", "--parallel", "0"])).is_err());
+        assert!(parse_args(&argv(&["m", "--parallel", "33"])).is_err());
+        assert!(parse_args(&[]).is_err());
+    }
+
+    #[test]
+    fn finds_think_end_and_reads_fields() {
+        let mut bytes = b"reasoning".to_vec();
+        bytes.extend_from_slice(template::constants::THINK_END);
+        bytes.extend_from_slice(b"answer");
+        let pos = find_subslice(&bytes, template::constants::THINK_END).unwrap();
+        assert_eq!(&bytes[..pos], b"reasoning");
+        let fields: Value = tf_json::parse(br#"{"top_p": 0.8, "top_k": 7, "seed": 3}"#).unwrap();
+        assert_eq!(field_f64(&fields, b"top_p"), Some(0.8));
+        assert_eq!(field_f64(&fields, b"top_k"), Some(7.0));
+        assert_eq!(field_f64(&fields, b"seed"), Some(3.0));
+        assert_eq!(field_f64(&fields, b"missing"), None);
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        usage();
+        std::process::exit(if args.is_empty() { 2 } else { 0 });
+    }
+    if args[0] == "--version" {
+        println!("tensorfold-native 0.1.0");
+        return;
+    }
+    if args[0] != "serve" {
+        usage();
+        std::process::exit(2);
+    }
+    let parsed = match parse_args(&args[1..]) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("tensorfold-native: {e}");
+            usage();
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = run(parsed) {
+        eprintln!("tensorfold-native: {e}");
+        std::process::exit(1);
+    }
+}

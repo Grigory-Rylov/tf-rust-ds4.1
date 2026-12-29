@@ -1,0 +1,201 @@
+            codebook_marker = has;
+            p.* = g.form.exl3.part;
+            pre.* = g.prefix;
+        }
+        return .{ .proj = proj, .form = .{ .exl3 = .{ .parts = parts, .prefixes = prefixes, .layout = try exl3.Layout.of(b.a, parts) } } };
+    }
+
+    /// Whether the pack stores `prefix` as a float `.weight` alone: no trellis, and no rotation scales to apply.
+    fn plainOnly(b: *Builder, prefix: []const u8) !bool {
+        inline for (.{ "trellis", "suh", "svh", "su", "sv" }) |part|
+            if (b.pack.has(try std.fmt.bufPrint(&b.buf, "{s}." ++ part, .{prefix}))) return false;
+        return b.pack.has(try std.fmt.bufPrint(&b.buf, "{s}.weight", .{prefix}));
+    }
+
+    /// The float matrix `s` is kept as instead of its EXL3 group; null when the setting is off or the group stands.
+    fn plainSpec(b: *Builder, s: names.GroupSpec, index: u32, name: []const u8) !?names.NativeSpec {
+        if (!b.o.float_linear or !b.c.isBackbone(index)) return null;
+        const spec = names.plainOf(s) orelse return null;
+        return if (try b.plainOnly(name)) spec else null;
+    }
+
+    fn layer(b: *Builder, index: u32) !LayerPlan {
+        if (b.c.format == .release_fp8) return release.layer(b, index);
+        var pb: [32]u8 = undefined;
+        const block = try b.dupe(try names.blockPrefix(b.c, index, &pb));
+        const has_shared = b.pack.has(try std.fmt.bufPrint(&b.buf, "{s}.ffn.shared_experts.w1.trellis", .{block}));
+        const specs = try names.blockGroups(b.c, index, b.o.rank, b.o.world, has_shared);
+        var nspecs = try names.blockNativesWithBias(b.c, index, b.o.image_bias);
+        var kept: std.ArrayList(GroupPlan) = try .initCapacity(b.a, specs.len);
+        for (specs.items()) |s| {
+            var nb: [128]u8 = undefined;
+            const name = try names.groupName(s, block, &nb);
+            if (try b.plainSpec(s, index, name)) |spec| {
+                try nspecs.push(spec);
+                continue;
+            }
+            var g = try b.group(s.proj, name, s.split, s.k, s.n);
+            g.slice = s.slice;
+            kept.appendAssumeCapacity(g);
+        }
+        const groups = kept.items;
+        const natives = try b.a.alloc(NativePlan, nspecs.len);
+        for (nspecs.items(), natives) |s, *v| {
+            var nb: [128]u8 = undefined;
+            v.* = try b.native(try std.fmt.bufPrint(&nb, "{s}.{s}", .{ block, s.suffix }), s);
+        }
+        // the other ranks' wo_a groups are theirs to read: mark them so coverage holds on every rank
+        var g: u32 = 0;
+        while (g < b.c.o_groups) : (g += 1) {
+            var nb: [128]u8 = undefined;
+            const pre = try std.fmt.bufPrint(&nb, "{s}.attn.wo_a.slice.{d}", .{ block, g });
+            inline for (.{ "trellis", "suh", "svh" }) |part| try b.mark(try std.fmt.bufPrint(&b.buf, "{s}." ++ part, .{pre}));
+            if (try b.pack.marker(pre, &b.buf)) |m| try b.mark(m);
+        }
+        var out: LayerPlan = .{ .index = index, .prefix = block, .mode = b.c.mode(index), .groups = groups, .natives = natives, .experts = undefined, .gate_up_mismatch = 0 };
+        inline for (.{ .w1, .w2, .w3 }, 0..) |p, i| out.experts[i] = try b.experts(block, index, p);
+        for (out.experts[0].form.exl3.layout.words, out.experts[2].form.exl3.layout.words) |w1, w3| out.gate_up_mismatch += @intFromBool(w1 != w3);
+        return out;
+    }
+
+    /// The latest mtp.i holding `suffix` (as a tensor, a group or a .weight).
+    fn findDspark(b: *Builder, suffix: []const u8, buf: []u8) !?[]const u8 {
+        var i = b.c.mtp_layers;
+        while (i > 0) {
+            i -= 1;
+            const base = try std.fmt.bufPrint(buf, "mtp.{d}.{s}", .{ i, suffix });
+            for ([_][]const u8{ "", ".trellis", ".weight" }) |ext| {
+                var nb: [160]u8 = undefined;
+                if (b.pack.has(try std.fmt.bufPrint(&nb, "{s}{s}", .{ base, ext }))) return base;
+            }
+        }
+        return null;
+    }
+
+    fn dspark(b: *Builder) !?Dspark {
+        if (b.c.mtp_layers == 0) return null;
+        var fb: [160]u8 = undefined;
+        const mp = (try b.findDspark(names.dspark_main_proj, &fb)) orelse return null;
+        const main_proj = if (b.c.format == .release_fp8) try release.group(b, .wq_a, mp, .whole, null, null, .{ b.c.hidden, 3 * b.c.hidden }) else try b.group(.wq_a, mp, .whole, 3 * b.c.hidden, b.c.hidden);
+        const specs = try names.dsparkNatives(b.c);
+        const natives = try b.a.alloc(NativePlan, specs.len);
+        for (specs.items(), natives) |s, *v| {
+            const stem = s.suffix[0 .. s.suffix.len - ".weight".len];
+            const alt: ?[]const u8 = if (std.mem.eql(u8, stem, "markov_head.embed"))
+                "markov_head.markov_w1"
+            else if (std.mem.eql(u8, stem, "markov_head.head"))
+                "markov_head.markov_w2"
+            else
+                null;
+            const base = (try b.findDspark(stem, &fb)) orelse
+                (if (alt) |a| try b.findDspark(a, &fb) else null) orelse
+                return error.MissingTensor;
+            var nb: [160]u8 = undefined;
+            v.* = try b.native(try std.fmt.bufPrint(&nb, "{s}.weight", .{base}), s);
+        }
+        var confidence: ?NativePlan = null;
+        if (try b.findDspark("confidence_head.proj", &fb)) |base| {
+            var nb: [160]u8 = undefined;
+            const name = try std.fmt.bufPrint(&nb, "{s}.weight", .{base});
+            const info = try b.pack.need(name);
+            var n: u64 = 1;
+            for (info.dims()) |d| n *= d;
+            if (info.dtype != .f32 and info.dtype != .bf16 and info.dtype != .f16 or n != b.c.hidden + b.c.dspark_markov_rank)
+                return error.UnexpectedTensor;
+            try b.mark(name);
+            confidence = .{ .name = try b.dupe(name), .info = info, .slice = .whole, .bytes = info.nbytes };
+        }
+        return .{ .main_proj = main_proj, .natives = natives, .confidence = confidence };
+    }
+};
+
+/// Heads split by whole output groups; expert and vocabulary slices keep whole 128-column blocks.
+pub fn build(gpa: std.mem.Allocator, c: *const Config, pack: *const Pack, o: Options) !Plan {
+    if (o.world == 0 or o.rank >= o.world) return error.BadWorld;
+    if (o.world != 3 and (c.heads % o.world != 0 or c.o_groups % o.world != 0)) return error.BadWorld;
+    _ = partition.outputGroups(c.o_groups, o.rank, o.world) catch return error.BadWorld;
+    _ = partition.share(c.vocab, o.rank, o.world) catch return error.BadWorld;
+    _ = partition.expertShare(c, o.rank, o.world) catch return error.BadWorld;
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    errdefer arena.deinit();
+    var b: Builder = .{ .a = arena.allocator(), .c = c, .pack = pack, .o = o };
+    const full = o.blocks == null;
+    if (o.embed_only and (full or o.top or o.dspark)) return error.BadStagePlan;
+    const layers = try b.a.alloc(LayerPlan, if (o.blocks) |bl| bl.len else c.allLayers());
+    for (layers, 0..) |*l, i| {
+        const index: u32 = if (o.blocks) |bl| bl[i] else @intCast(i);
+        if (index >= c.allLayers()) return error.LayerOutOfBounds;
+        l.* = try b.layer(index);
+    }
+    var top: []NativePlan = &.{};
+    var head: ?GroupPlan = null;
+    var ds: ?Dspark = null;
+    if (full or o.top) {
+        const tspecs = try names.topNatives(c);
+        top = try b.a.alloc(NativePlan, tspecs.len);
+        for (tspecs.items(), top) |s, *v| v.* = try b.native(s.suffix, s);
+        head = if (c.format == .release_fp8) try release.head(&b) else try b.group(.wq_a, names.head.suffix, .col, c.hidden, c.vocab);
+        if (full or o.dspark) ds = try b.dspark();
+    } else if (o.embed_only) {
+        const embed = names.embedding(c);
+        top = try b.a.alloc(NativePlan, 1);
+        top[0] = try b.native(embed.suffix, embed);
+    }
+    // coverage: every stored name was planned or is knowingly left (vision, image routing, bf16 copies of groups)
+    var left: std.ArrayList([]const u8) = .empty;
+    if (full) for (pack.names.keys()) |k| {
+        if (b.used.contains(k) or names.ignored(k, pack)) continue;
+        try left.append(b.a, try b.dupe(k));
+    };
+    return .{ .arena = arena, .rank = o.rank, .world = o.world, .layers = layers, .top = top, .head = head, .dspark = ds, .leftovers = left.items };
+}
+
+const stage = @import("stage_range.zig");
+
+/// A CUDA stage holds its complete layer range. The first owns the embedding and neither owns the output head.
+pub fn buildStage(a: std.mem.Allocator, c: *const Config, local: *const Pack, rank: stage.Rank) !Plan {
+    if (rank == .studio) return error.UnsupportedCudaStage;
+    try stage.validate(c);
+    const range = stage.ranges[@backingInt(rank)];
+    var buf: [stage.front_end]u32 = undefined;
+    const layers = buf[0 .. range.end - range.first];
+    for (layers, range.first..) |*l, i| l.* = @intCast(i);
+    return build(a, c, local, .{ .rank = 0, .world = 1, .blocks = layers, .embed_only = rank == .spark_a });
+}
+
+/// TP=2 (or TP=1) front stage: layers 0..31 with embedding, no final norm, head, or DSpark.
+pub fn buildFrontTp(a: std.mem.Allocator, c: *const Config, local: *const Pack, rank: u32, world: u32, float_linear: bool) !Plan {
+    try stage.validate(c);
+    var layers: [stage.front_end]u32 = undefined;
+    for (&layers, 0..) |*l, i| l.* = @intCast(i);
+    return build(a, c, local, .{ .rank = rank, .world = world, .blocks = &layers, .embed_only = true, .float_linear = float_linear });
+}
+
+/// Shared storage owners borrow the Pack; the plan owns its list and prefixes. Backends check capabilities explicitly.
+pub const CheckpointPlan = struct {
+    arena: std.heap.ArenaAllocator,
+    projections: []const Item,
+    pub const Item = struct { prefix: []const u8, storage: Pack.Projection };
+    pub fn init(a: std.mem.Allocator, pack: *const Pack, prefixes: []const []const u8) !CheckpointPlan {
+        var arena = std.heap.ArenaAllocator.init(a);
+        errdefer arena.deinit();
+        const items = try arena.allocator().alloc(Item, prefixes.len);
+        for (items, prefixes) |*item, prefix| item.* = .{ .prefix = try arena.allocator().dupe(u8, prefix), .storage = try pack.projection(prefix) };
+        return .{ .arena = arena, .projections = items };
+    }
+    pub fn deinit(p: *CheckpointPlan) void {
+        p.arena.deinit();
+        p.* = undefined;
+    }
+};
+
+test "an F16 router bias plans as its stored slice; an F16 sink is still refused" {
+    const a = testing.allocator;
+    const c: Config = .{};
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const count = c.expertsOf(42).count;
+    const data = try @import("pack.zig").image(a, &.{
+        .{ .name = "mtp.0.ffn.gate.bias", .dtype = "F16", .shape = &.{count} },
+        .{ .name = "mtp.0.attn.attn_sink", .dtype = "F16", .shape = &.{c.heads} },
+    });

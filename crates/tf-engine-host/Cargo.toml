@@ -1,0 +1,17 @@
+[package]
+name = "tf-engine-host"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Rust port of TensorFold DeepSeek-V4.1 pure engine-host helpers (startup line, prepared JSON bounds, row table, environment registry, served knobs, Engram table spans)"
+
+[dependencies]
+libc = "0.2"
+miniz_oxide = "0.9"
+sha2 = "0.10"
+tf-config = { path = "../tf-config" }
+tf-engram = { path = "../tf-engram" }
+tf-json = { path = "../tf-json" }
+tf-kernels = { path = "../tf-kernels" }
+tf-lanes = { path = "../tf-lanes" }
+tf-safetensors = { path = "../tf-safetensors" }

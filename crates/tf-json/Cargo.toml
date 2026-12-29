@@ -1,0 +1,8 @@
+[package]
+name = "tf-json"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Rust port of TensorFold's Python-compatible JSON (Zig: server/json.zig, json_parse.zig, json_write.zig)"
+
+[dependencies]

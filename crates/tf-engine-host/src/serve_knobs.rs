@@ -1,0 +1,383 @@
+//! The served engine knobs the Zig engine reads under their shared names; every rank reads the same environment.
+//! Mirrors `serve_knobs.zig`.
+
+use tf_config::{Config, Mode};
+
+use crate::environment::{self, Env, EnvError};
+use crate::knob_types::{KnobError, PfDense};
+use crate::longpf;
+
+pub type Result<T, E = KnobError> = std::result::Result<T, E>;
+
+fn env<T>(r: std::result::Result<T, EnvError>) -> Result<T> {
+    r.map_err(|_| KnobError::InvalidEnvironment)
+}
+
+fn raw<E: Env + ?Sized>(get: &E, name: &str) -> Option<String> {
+    get.get(name)
+}
+
+/// TF_DSV41_PF_DENSE (off | fused; 0 / no / false = off): the fused path's settings, None when off.
+pub fn pf_dense<E: Env + ?Sized>(get: &E) -> Result<Option<PfDense>> {
+    if !env(environment::value_bool(
+        "TF_DSV41_PF_DENSE",
+        raw(get, "TF_DSV41_PF_DENSE").as_deref(),
+        false,
+    ))? {
+        return Ok(None);
+    }
+    let override_cfg = match raw(get, "TF_DSV41_PF_DENSE_CFG") {
+        Some(v) => Some(PfDense::parse_override(&v)?),
+        None => None,
+    };
+    let mut p = PfDense {
+        entries: Vec::new(),
+        override_cfg: override_cfg,
+    };
+    if let Some(path) = env(environment::path(
+        "TF_DSV41_PF_DENSE_TABLE",
+        raw(get, "TF_DSV41_PF_DENSE_TABLE").as_deref(),
+    ))? {
+        let bytes = std::fs::read(&path).map_err(|_| KnobError::Io)?;
+        p.entries = PfDense::parse_table(&bytes)?;
+    }
+    Ok(Some(p))
+}
+
+/// pf4k.TARGET: the only prefill segment above 2,048 rows.
+pub const PF4K_ROWS: u32 = 4096;
+
+/// TF_DSV41_PF_4K ("0" or "1"): 4,096-row prefill segments, refused without TF_DSV41_PF_4K_MEMORY_OK=1.
+pub fn pf4k<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    if !env(environment::value_bool(
+        "TF_DSV41_PF_4K",
+        raw(get, "TF_DSV41_PF_4K").as_deref(),
+        false,
+    ))? {
+        return Ok(false);
+    }
+    if !env(environment::value_bool(
+        "TF_DSV41_PF_4K_MEMORY_OK",
+        raw(get, "TF_DSV41_PF_4K_MEMORY_OK").as_deref(),
+        false,
+    ))? {
+        return Err(KnobError::InvalidEnvironment);
+    }
+    Ok(true)
+}
+
+/// A prompt segment's rows: min(TF_DSV41_PREFILL_CHUNK, _ROWS) on the 16-row grid, 32-2,048; 4,096 under PF_4K.
+pub fn prefill_rows<E: Env + ?Sized>(get: &E) -> Result<Option<u32>> {
+    let big = pf4k(get)?;
+    let mut rows: Option<u32> = None;
+    for name in ["TF_DSV41_PREFILL_CHUNK", "TF_DSV41_PREFILL_ROWS"] {
+        let v = match env(environment::parse(name, raw(get, name).as_deref()))? {
+            Some(v) => v,
+            None => continue,
+        };
+        if (big && v != PF4K_ROWS as u64)
+            || v < 32
+            || (v > 2048 && !big)
+            || v % 16 != 0
+        {
+            return Err(KnobError::InvalidEnvironment);
+        }
+        rows = Some(match rows {
+            Some(r) => r.min(v as u32),
+            None => v as u32,
+        });
+    }
+    Ok(if big { Some(PF4K_ROWS) } else { rows })
+}
+
+/// TF_DSV41_PF_OVERLAP (unset / 0 / 1: off): a prefill segment's two exchanges a layer in this many row pieces (2-8).
+pub fn pf_overlap<E: Env + ?Sized>(get: &E) -> Result<i64> {
+    let v = env(environment::value_i64(
+        "TF_DSV41_PF_OVERLAP",
+        raw(get, "TF_DSV41_PF_OVERLAP").as_deref(),
+        0,
+    ))?;
+    Ok(if v < 2 { 0 } else { v })
+}
+
+/// TF_DSV41_MHC_SITE_ROWS (unset / 0 off, else 256-4,096, a multiple of 16).
+pub fn mhc_site_rows<E: Env + ?Sized>(get: &E) -> Result<i64> {
+    env(environment::value_i64(
+        "TF_DSV41_MHC_SITE_ROWS",
+        raw(get, "TF_DSV41_MHC_SITE_ROWS").as_deref(),
+        0,
+    ))
+}
+
+/// TF_DSV41_GM_GU2 (0 / 1, with TF_DSV41_GM_V2=1).
+pub fn gm_gu2<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_GM_GU2",
+        raw(get, "TF_DSV41_GM_GU2").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_PF_OVERLAP_SITE (0 / 1, with PF_OVERLAP >= 2).
+pub fn pf_overlap_site<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_PF_OVERLAP_SITE",
+        raw(get, "TF_DSV41_PF_OVERLAP_SITE").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_PF_TBO (0 / 1, default 0).
+pub fn pf_tbo<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_PF_TBO",
+        raw(get, "TF_DSV41_PF_TBO").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_PF_TBO_GM_SMS: the SMs x3gm's persistent grid covers at most, 8-48; 0: every SM.
+pub const TBO_GM_SMS: u32 = 0;
+pub fn pf_tbo_gm_sms<E: Env + ?Sized>(get: &E) -> Result<u32> {
+    env(environment::value_u32(
+        "TF_DSV41_PF_TBO_GM_SMS",
+        raw(get, "TF_DSV41_PF_TBO_GM_SMS").as_deref(),
+        TBO_GM_SMS,
+    ))
+}
+
+/// TF_DSV41_STREAM_RB (unset / 0 off, 1, 2 or 4).
+pub fn stream_rb<E: Env + ?Sized>(get: &E) -> Result<i64> {
+    env(environment::value_i64(
+        "TF_DSV41_STREAM_RB",
+        raw(get, "TF_DSV41_STREAM_RB").as_deref(),
+        0,
+    ))
+}
+
+/// TF_DSV41_INDEX_BOUND (0 by default).
+pub fn index_bound<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_INDEX_BOUND",
+        raw(get, "TF_DSV41_INDEX_BOUND").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_SHORT_IDX_SKIP (1 by default).
+pub fn short_idx_skip<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_SHORT_IDX_SKIP",
+        raw(get, "TF_DSV41_SHORT_IDX_SKIP").as_deref(),
+        true,
+    ))
+}
+
+/// TF_DSV41_PREFETCH_AHEAD (0 by default).
+pub fn prefetch_ahead<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_PREFETCH_AHEAD",
+        raw(get, "TF_DSV41_PREFETCH_AHEAD").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_KV_NORM_STORE=1, default off.
+pub fn kv_norm_store<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_KV_NORM_STORE",
+        raw(get, "TF_DSV41_KV_NORM_STORE").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_FLOAT_LINEAR=1, default off.
+pub fn float_linear<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_FLOAT_LINEAR",
+        raw(get, "TF_DSV41_FLOAT_LINEAR").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_ROUTER_GROUP_ROT=1, default off.
+pub fn router_group_rot<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_ROUTER_GROUP_ROT",
+        raw(get, "TF_DSV41_ROUTER_GROUP_ROT").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_X3LD_EPI (unset / 0 off, 1 on, else refused).
+pub fn x3ld_epi<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_X3LD_EPI",
+        raw(get, "TF_DSV41_X3LD_EPI").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_CUDA_FUSE_DEC (0 off, unset / 1 on).
+pub fn cuda_fuse_dec<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_CUDA_FUSE_DEC",
+        raw(get, "TF_DSV41_CUDA_FUSE_DEC").as_deref(),
+        true,
+    ))
+}
+
+/// TF_DSV41_ENGRAM_WKV_FP8 (unset / 0 off, 1 on).
+pub fn engram_wkv_fp8<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_ENGRAM_WKV_FP8",
+        raw(get, "TF_DSV41_ENGRAM_WKV_FP8").as_deref(),
+        false,
+    ))
+}
+
+/// The decode R1 set (ATTN_SPLIT=4 and seven switches at 1), or TF_DSV41_R1 (wins): R1 runs whole or not at all.
+pub fn r1<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    if let Some(v) = raw(get, "TF_DSV41_R1") {
+        return env(environment::value_bool("TF_DSV41_R1", Some(&v), false));
+    }
+    let names = [
+        "TF_DSV41_ATTN_SPLIT",
+        "TF_DSV41_ATTN_ROPE",
+        "TF_DSV41_MHC_TAIL",
+        "TF_DSV41_MHC_DEFER",
+        "TF_DSV41_MOE_BF16",
+        "TF_DSV41_PRUNE_KIT",
+        "TF_DSV41_RG_PRUNE",
+        "TF_DSV41_RMS_FOLD",
+    ];
+    let mut set = 0usize;
+    let mut served = 0usize;
+    for (i, n) in names.iter().enumerate() {
+        if let Some(v) = raw(get, n) {
+            set += 1;
+            if v.trim_matches(' ') == if i == 0 { "4" } else { "1" } {
+                served += 1;
+            }
+        }
+    }
+    let _ = set;
+    Ok(served == names.len())
+}
+
+/// TF_DSV41_MHC_PFDEC: unset / 0 off, else the fewest rows (1-64) a window's mixing mHC sites take mhc_pf at.
+pub fn mhc_pf_rows<E: Env + ?Sized>(get: &E) -> Result<i64> {
+    env(environment::value_i64(
+        "TF_DSV41_MHC_PFDEC",
+        raw(get, "TF_DSV41_MHC_PFDEC").as_deref(),
+        0,
+    ))
+}
+
+/// TF_DSV41_INDEX_BUDGET_MIB (1-4,096): the indexer's scores and sort keys a launch.
+pub fn index_budget<E: Env + ?Sized>(get: &E) -> Result<Option<i64>> {
+    let Some(v) = env(environment::parse(
+        "TF_DSV41_INDEX_BUDGET_MIB",
+        raw(get, "TF_DSV41_INDEX_BUDGET_MIB").as_deref(),
+    ))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((v as i64) << 20))
+}
+
+/// block_prefill's stream threshold (TF_DSV41_INDEX_STREAM_MIN, 4,096 visible keys).
+pub const STREAM_MIN: i64 = 4096;
+
+/// The long-prompt stream top-k's scratch the buffer plan holds for `limit` positions and `rows`-row segments.
+pub fn stream_scratch(cfg: &Config, limit: i64, rows: i64) -> u64 {
+    let k = cfg.index_topk as i64;
+    if rows <= 16 || k.count_ones() != 1 {
+        return 0;
+    }
+    let mut most: i64 = 0;
+    for i in 0..cfg.layers {
+        if cfg.mode(i) != Mode::Full || !cfg.is_index_source(i) || cfg.is_candidate_source(i) {
+            continue;
+        }
+        let ratio = cfg.compress_ratio(i) as i64;
+        if ratio == 0 {
+            continue;
+        }
+        let keys = limit / ratio;
+        if keys < STREAM_MIN {
+            continue;
+        }
+        most = most.max(
+            longpf::plan(rows, keys, k) * longpf::splits(keys) * 2 * k * 8,
+        );
+    }
+    most as u64
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefillMode {
+    Full,
+    Replay,
+}
+
+/// TF_DSV41_PREFILL: the prompt's prefill mode (full | replay); unset is `full`.
+pub fn prefill_mode<E: Env + ?Sized>(get: &E) -> Result<PrefillMode> {
+    match env(environment::parse(
+        "TF_DSV41_PREFILL",
+        raw(get, "TF_DSV41_PREFILL").as_deref(),
+    ))? {
+        None | Some(0) => Ok(PrefillMode::Full),
+        Some(1) => Ok(PrefillMode::Replay),
+        _ => Err(KnobError::InvalidEnvironment),
+    }
+}
+
+/// Where a served prompt's last token runs (TF_DSV41_PROMPT_TAIL): `verify` as a decode row (default),
+/// or `prefill`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptTail {
+    Verify,
+    Prefill,
+}
+
+pub fn prompt_tail<E: Env + ?Sized>(get: &E) -> Result<PromptTail> {
+    match env(environment::parse(
+        "TF_DSV41_PROMPT_TAIL",
+        raw(get, "TF_DSV41_PROMPT_TAIL").as_deref(),
+    ))? {
+        None | Some(0) => Ok(PromptTail::Verify),
+        Some(1) => Ok(PromptTail::Prefill),
+        _ => Err(KnobError::InvalidEnvironment),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptSplit {
+    pub prefill: usize,
+    pub window: usize,
+}
+
+/// A prompt of `n` rows in `tail`'s shape: the rows through the prefill, then the rows of one decode window.
+pub fn prompt_split(n: usize, tail: PromptTail) -> PromptSplit {
+    match tail {
+        PromptTail::Prefill => PromptSplit {
+            prefill: n,
+            window: 0,
+        },
+        PromptTail::Verify => PromptSplit {
+            prefill: n.saturating_sub(1),
+            window: n.min(1),
+        },
+    }
+}
+
+/// A named process environment variable, None when unset or whitespace-only.
+pub fn env_var(name: &str) -> Option<String> {
+    let v = std::env::var(name).ok()?;
+    if v.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n')).is_empty() {
+        None
+    } else {
+        Some(v)
+    }
+}

@@ -1,0 +1,9 @@
+[package]
+name = "tf-safetensors"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Rust port of TensorFold's safetensors header index (core/safetensors.zig): dtypes, shapes, byte ranges, overlap refusal"
+
+[dependencies]
+tf-json = { path = "../tf-json" }

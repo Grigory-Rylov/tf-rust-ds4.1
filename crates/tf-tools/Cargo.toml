@@ -1,0 +1,12 @@
+[package]
+name = "tf-tools"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Rust port of TensorFold's DeepSeek-V4.1 DSML tool-call parser and streamer (Zig: families/deepseek_v41/serve/tool_*.zig, tools.zig)"
+
+[dependencies]
+tf-json = { path = "../tf-json" }
+
+[dev-dependencies]
+serde_json = "1"

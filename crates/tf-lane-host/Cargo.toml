@@ -1,0 +1,8 @@
+[package]
+name = "tf-lane-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+tf-lanes = { path = "../tf-lanes" }
+tf-sampling = { path = "../tf-sampling" }

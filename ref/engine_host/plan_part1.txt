@@ -1,0 +1,260 @@
+//! A rank's weights planned from the pack's headers alone: group TP parts, routed layouts, byte totals, coverage.
+
+const std = @import("std");
+const quiet = @import("builtin").is_test; // a test's stderr is the build runner's channel
+const log = std.log.scoped(.dsv41);
+const Config = @import("config.zig").Config;
+const exl3 = @import("core").exl3_layout;
+const names = @import("names.zig");
+const Pack = @import("pack.zig").Pack;
+const Info = @import("pack.zig").Info;
+const partition = @import("partition.zig");
+const testing = std.testing;
+const release = @import("plan_release.zig");
+
+/// An EXL3 group as stored and the rank's part of it.
+pub const Exl3Form = struct {
+    full: exl3.Group,
+    part: exl3.Part,
+    /// marker tensor (mul1 / mcg) whose value picks the codebook at load; null: the 3-instruction default
+    marker: ?[]const u8,
+};
+
+/// The release's FP8 matrix [N][K] (E4M3, one E8M0 scale a 32x32 block) and the rank's rows and columns of it.
+pub const Fp8Form = struct { weight: Info, scale: Info, n: u32, k: u32, rows: partition.Share, cols: partition.Share };
+
+/// The release's BF16 matrix [N][K] as stored and the rank's rows and columns of it.
+pub const Bf16Form = struct { weight: Info, n: u32, k: u32, rows: partition.Share, cols: partition.Share };
+
+/// How a planned projection stores its weights.
+pub const Form = union(enum) { exl3: Exl3Form, fp8_block: Fp8Form, bf16: Bf16Form };
+
+/// One projection of the rank: its stored name, split and form.
+pub const GroupPlan = struct {
+    proj: names.Proj,
+    prefix: []const u8,
+    split: exl3.Split,
+    form: Form,
+    /// wo_a: the global group index this slice is
+    slice: u32 = 0,
+
+    /// The rank's bytes of this projection as stored.
+    pub fn bytes(g: *const GroupPlan) u64 {
+        return switch (g.form) {
+            .exl3 => |f| f.part.bytes(),
+            .fp8_block => |f| @as(u64, f.rows.len) * f.cols.len + @as(u64, f.rows.len / 32) * (f.cols.len / 32),
+            .bf16 => |f| 2 * @as(u64, f.rows.len) * f.cols.len,
+        };
+    }
+};
+
+pub const NativePlan = struct {
+    name: []const u8,
+    info: Info,
+    slice: names.Slice,
+    /// bytes of the rank's slice as stored
+    bytes: u64,
+};
+
+/// Routed EXL3 experts: each expert's group part, their layout on the device, and the stored prefixes.
+pub const Exl3Experts = struct {
+    parts: []exl3.Part,
+    prefixes: [][]const u8,
+    layout: exl3.Layout,
+};
+
+/// The release's routed experts [E][N][K/2] (E2M1 pairs, one E8M0 scale per 32 of K) and the rank's rows and columns.
+pub const Mx4Experts = struct {
+    /// the layer's experts in all
+    count: u32,
+    /// the expert ids this rank holds, in local slot order (all of them at expert degree 1)
+    ids: partition.Share,
+    n: u32,
+    k: u32,
+    rows: partition.Share,
+    cols: partition.Share,
+
+    /// The rank's bytes of every expert: codes, then one scale per 32 of its columns.
+    pub fn bytes(x: Mx4Experts) u64 {
+        const one = @as(u64, x.rows.len) * x.cols.len;
+        return @as(u64, x.ids.len) * (one / 2 + one / 32);
+    }
+};
+
+/// How a routed projection's experts are stored.
+pub const ExpertsForm = union(enum) { exl3: Exl3Experts, mxfp4: Mx4Experts };
+
+/// One routed projection of the rank.
+pub const ExpertsPlan = struct {
+    proj: names.ExpertProj,
+    form: ExpertsForm,
+};
+
+pub const LayerPlan = struct {
+    index: u32,
+    prefix: []const u8,
+    mode: @import("config.zig").Mode,
+    groups: []GroupPlan,
+    natives: []NativePlan,
+    experts: [3]ExpertsPlan,
+    /// experts whose gate (w1) and up (w3) widths differ: x3gm cannot fuse them, the block goes to x3pf / grouped
+    gate_up_mismatch: u32,
+
+    /// Routed trellis bytes plus the shared expert's: the quant repo's `rank_bytes`.
+    pub fn expertBytes(l: *const LayerPlan) u64 {
+        var n: u64 = 0;
+        for (l.experts) |e| n += switch (e.form) {
+            .exl3 => |x| x.layout.trellisBytes(),
+            .mxfp4 => |x| x.bytes(),
+        };
+        for (l.groups) |*g| switch (g.proj) {
+            .shared_w1, .shared_w2, .shared_w3 => n += switch (g.form) {
+                .exl3 => |f| f.part.trellis.bytes(),
+                else => g.bytes(),
+            },
+            else => {},
+        };
+        return n;
+    }
+
+    /// Everything the rank holds for the block as stored: trellises, suh/svh, natives.
+    pub fn bytes(l: *const LayerPlan) u64 {
+        var n: u64 = 0;
+        for (l.groups) |*g| n += g.bytes();
+        for (l.natives) |v| n += v.bytes;
+        for (l.experts) |e| switch (e.form) {
+            .exl3 => |x| {
+                n += x.layout.trellisBytes();
+                for (x.parts) |p| n += p.suh.bytes() + p.svh.bytes();
+            },
+            .mxfp4 => |x| n += x.bytes(),
+        };
+        return n;
+    }
+};
+
+pub const Dspark = struct {
+    main_proj: GroupPlan,
+    natives: []NativePlan,
+    confidence: ?NativePlan,
+};
+
+pub const Plan = struct {
+    arena: std.heap.ArenaAllocator,
+    rank: u32,
+    world: u32,
+    layers: []LayerPlan,
+    top: []NativePlan,
+    /// null when only some blocks were planned
+    head: ?GroupPlan,
+    dspark: ?Dspark,
+    /// stored names neither planned nor on the ignore list (the loader refuses a pack with any)
+    leftovers: [][]const u8,
+
+    pub fn deinit(p: *Plan) void {
+        p.arena.deinit();
+        p.* = undefined;
+    }
+
+    pub fn bytes(p: *const Plan) u64 {
+        var n: u64 = if (p.head) |*h| h.bytes() else 0;
+        for (p.top) |v| n += v.bytes;
+        for (p.layers) |*l| n += l.bytes();
+        if (p.dspark) |d| {
+            n += d.main_proj.bytes();
+            for (d.natives) |v| n += v.bytes;
+            if (d.confidence) |c| n += c.bytes;
+        }
+        return n;
+    }
+};
+
+pub const Options = struct {
+    rank: u32,
+    world: u32,
+    /// plan only these blocks (single-layer runs, header dumps): no top tensors, head, DSpark or coverage; null: all
+    blocks: ?[]const u32 = null,
+    /// with `blocks`: also the vocabulary rows, the final norm and the head (a window's finish)
+    top: bool = false,
+    /// with `blocks`: only the vocabulary embedding rows (no final norm, head, or DSpark; used by front stages)
+    embed_only: bool = false,
+    /// with `blocks` and `top`: also DSpark's heads (main_proj, its norms, the Markov and confidence heads)
+    dspark: bool = false,
+    /// TF_DSV41_FLOAT_LINEAR: a backbone projection the pack keeps as a float matrix alone is a native, not a group
+    float_linear: bool = false,
+    /// Native image prefill routes backbone rows with a separate, replicated router bias.
+    image_bias: bool = false,
+};
+
+pub const Builder = struct {
+    a: std.mem.Allocator,
+    c: *const Config,
+    pack: *const Pack,
+    o: Options,
+    used: std.StringHashMapUnmanaged(void) = .empty,
+    buf: [256]u8 = undefined,
+
+    pub fn mark(b: *Builder, name: []const u8) !void {
+        try b.used.put(b.a, b.pack.names.getKey(name) orelse return error.MissingTensor, {});
+    }
+
+    pub fn dupe(b: *Builder, s: []const u8) ![]const u8 {
+        return b.a.dupe(u8, s);
+    }
+
+    fn group(b: *Builder, proj: names.Proj, prefix: []const u8, split: exl3.Split, k: u32, n: u32) !GroupPlan {
+        const g = try b.pack.group(prefix, &b.buf);
+        if ((k != 0 and g.k() != k) or (n != 0 and g.n() != n)) {
+            if (!quiet) log.warn("{s}: K={d} N={d}, expected K={d} N={d}", .{ prefix, g.k(), g.n(), k, n });
+            return error.UnexpectedShape;
+        }
+        inline for (.{ "trellis", "suh", "svh" }) |part| try b.mark(try std.fmt.bufPrint(&b.buf, "{s}." ++ part, .{prefix}));
+        const marker = try b.pack.marker(prefix, &b.buf);
+        if (marker) |m| try b.mark(m);
+        const form: Exl3Form = .{ .full = g, .part = try b.partOf(proj, g, split), .marker = if (marker) |m| try b.dupe(m) else null };
+        return .{ .proj = proj, .prefix = try b.dupe(prefix), .split = split, .form = .{ .exl3 = form } };
+    }
+
+    /// The rank's part of a group: `wq_b` and `wo_b` follow the output groups, everything else whole blocks.
+    fn partOf(b: *const Builder, proj: names.Proj, g: exl3.Group, split: exl3.Split) !exl3.Part {
+        if (proj == .wq_b or proj == .wo_b) return partition.outputGroup(g, split, b.c.o_groups, b.o.rank, b.o.world);
+        return partition.group(g, split, b.o.rank, b.o.world);
+    }
+
+    pub fn native(b: *Builder, name: []const u8, spec: names.NativeSpec) !NativePlan {
+        const info = try b.pack.need(name);
+        const want = spec.dims();
+        var ok = spec.store.accepts(info.dtype) and info.rank == want.len;
+        if (ok) for (want, info.dims()) |w, d| {
+            ok = ok and w == d;
+        };
+        if (!ok) {
+            if (!quiet) log.warn("{s}: {t} {any}, expected {t} storage of {any}", .{ name, info.dtype, info.dims(), spec.store, want });
+            return error.UnexpectedTensor;
+        }
+        try b.mark(name);
+        const bytes = switch (spec.slice) {
+            .whole => info.nbytes,
+            .vocab_rows => info.nbytes / info.shape[0] * (try partition.share(@intCast(info.shape[0]), b.o.rank, b.o.world)).len,
+            .heads => blk: {
+                const s = partition.outputShare(@intCast(info.shape[0]), b.c.o_groups, b.o.rank, b.o.world) catch return error.SplitNotEven;
+                break :blk info.nbytes / info.shape[0] * s.len;
+            },
+        };
+        return .{ .name = try b.dupe(name), .info = info, .slice = spec.slice, .bytes = bytes };
+    }
+
+    fn experts(b: *Builder, block: []const u8, index: u32, proj: names.ExpertProj) !ExpertsPlan {
+        const count = b.c.expertsOf(index).count;
+        const parts = try b.a.alloc(exl3.Part, count);
+        const prefixes = try b.a.alloc([]const u8, count);
+        const kn = proj.kn(b.c);
+        var codebook_marker: ?bool = null;
+        for (parts, prefixes, 0..) |*p, *pre, e| {
+            var nb: [128]u8 = undefined;
+            const name = try names.expertName(block, @intCast(e), proj, &nb);
+            const g = try b.group(.wq_a, name, proj.split(), kn[0], kn[1]);
+            // the codebook is one a projection; here the marker's presence, its value at load
+            const has = g.form.exl3.marker != null;
+            if (codebook_marker) |m| if (m != has) return error.CodebooksDiffer;
+            codebook_marker = has;

@@ -1,0 +1,53 @@
+//! The CUDA kernel fatbins of the DeepSeek-V4.1 engine, built by `build.rs` with nvcc and embedded as the Zig build
+//! embeds them (`cuda/kernels.zig`'s `Blob`).
+//!
+//! Each image is a CUDA fatbin for the SASS targets `TF_KERNEL_SMS` names (default `121`, the GB10).
+
+pub static TORCH_POINTWISE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/torch_pointwise.fatbin"));
+pub static TORCH_MOVEMENT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/torch_movement.fatbin"));
+pub static DSV41_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsv41_ops.fatbin"));
+pub static DSV41_TORCH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsv41_torch.fatbin"));
+pub static DSV41_RDMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsv41_rdma.fatbin"));
+pub static DSV41_EXPERTS_PAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsv41_experts_par.fatbin"));
+
+/// The images the prompt engine's modules load, by the names `ops::Ops::load`, `exact::Exact::load` and the model use.
+#[derive(Clone, Copy, Debug)]
+pub struct KernelImages<'a> {
+    pub torch_pointwise: &'a [u8],
+    pub torch_movement: &'a [u8],
+    pub dsv41_ops: &'a [u8],
+    pub dsv41_torch: &'a [u8],
+}
+
+impl<'a> KernelImages<'a> {
+    /// The images this build embeds.
+    pub const fn embedded() -> Self {
+        Self {
+            torch_pointwise: TORCH_POINTWISE,
+            torch_movement: TORCH_MOVEMENT,
+            dsv41_ops: DSV41_OPS,
+            dsv41_torch: DSV41_TORCH,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_images_are_cuda_fatbins() {
+        // CUDA fatbin magic 0xba55ed50, little endian, at the start of every image
+        for (name, image) in [
+            ("torch_pointwise", TORCH_POINTWISE),
+            ("torch_movement", TORCH_MOVEMENT),
+            ("dsv41_ops", DSV41_OPS),
+            ("dsv41_torch", DSV41_TORCH),
+            ("dsv41_rdma", DSV41_RDMA),
+            ("dsv41_experts_par", DSV41_EXPERTS_PAR),
+        ] {
+            assert!(image.len() > 16, "{name} is empty");
+            assert_eq!(&image[..4], &[0x50, 0xed, 0x55, 0xba], "{name} is not a CUDA fatbin");
+        }
+    }
+}
