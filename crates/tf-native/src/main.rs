@@ -188,6 +188,16 @@ impl EngineStatus for LaneEngine {
     }
 }
 
+/// The reply's text is decoded without its closing end-of-sequence tokens (the model's eos ends the reply but is
+/// not part of it); the usage count still counts them, as the engine's tokens do.
+fn strip_trailing_eos(tokens: &[u32], eos: u32) -> &[u32] {
+    let mut end = tokens.len();
+    while end > 0 && tokens[end - 1] == eos {
+        end -= 1;
+    }
+    &tokens[..end]
+}
+
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0);
@@ -338,7 +348,7 @@ impl ServerEngine for LaneEngine {
             };
             return Err(Cx::new(Kind::Server, message));
         }
-        let bytes = self.tok.0.decode_alloc(&tokens);
+        let bytes = self.tok.0.decode_alloc(strip_trailing_eos(&tokens, eos_id));
         let (content, reasoning) = if self.thinking {
             match find_subslice(&bytes, template::constants::THINK_END) {
                 Some(pos) => {
@@ -1017,6 +1027,15 @@ mod tests {
         assert_eq!(field_f64(&fields, b"top_k"), Some(7.0));
         assert_eq!(field_f64(&fields, b"seed"), Some(3.0));
         assert_eq!(field_f64(&fields, b"missing"), None);
+    }
+
+    #[test]
+    fn strips_only_the_closing_eos_tokens_before_decoding() {
+        assert_eq!(strip_trailing_eos(&[5, 4, 1], 1), &[5, 4]);
+        assert_eq!(strip_trailing_eos(&[5, 1, 1], 1), &[5]);
+        assert_eq!(strip_trailing_eos(&[1], 1), &[] as &[u32]);
+        assert_eq!(strip_trailing_eos(&[5, 1, 7], 1), &[5, 1, 7]);
+        assert_eq!(strip_trailing_eos(&[], 1), &[] as &[u32]);
     }
 }
 
