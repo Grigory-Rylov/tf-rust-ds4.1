@@ -219,7 +219,10 @@ pub fn build_rank_cache(
         }
         buf.resize(s.bytes, 0);
         let bytes = if cached { Some(&whole[..]) } else { None };
-        checkpoint::read_from(&shards, &x.key, bytes, &mut buf)?;
+        checkpoint::read_from(&shards, &x.key, bytes, &mut buf).map_err(|e| PrepareError::Mismatch {
+            key: x.key.clone(),
+            what: format!("read: {e:?}"),
+        })?;
         file.write_all(&buf)?;
         at += s.bytes as u64;
         if at >= report {

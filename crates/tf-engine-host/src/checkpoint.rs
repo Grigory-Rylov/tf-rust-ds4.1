@@ -477,6 +477,15 @@ fn half_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// Exact bf16 -> f32 widening (a bf16 is the top 16 bits of its f32).
+pub fn widen_bfloat(src: &[u8], out: &mut [u8]) {
+    assert_eq!(out.len(), src.len() * 2);
+    for (i, chunk) in src.chunks_exact(2).enumerate() {
+        let bits = u32::from_le_bytes([0, 0, chunk[0], chunk[1]]);
+        out[4 * i..4 * i + 4].copy_from_slice(&bits.to_le_bytes());
+    }
+}
+
 fn emit(
     src: DType,
     dst: DType,
@@ -491,6 +500,9 @@ fn emit(
         Ok(())
     } else if src == DType::F16 && dst == DType::F32 {
         widen_half(input, out);
+        Ok(())
+    } else if src == DType::Bf16 && dst == DType::F32 {
+        widen_bfloat(input, out);
         Ok(())
     } else {
         Err(CheckpointError::UnsupportedConversion)
@@ -874,5 +886,25 @@ mod tests {
         assert_eq!(vals[5].to_bits(), 0x8000_0000);
         assert!(vals[6].is_infinite() && vals[6] > 0.0);
         assert!(vals[7].is_nan());
+    }
+
+    #[test]
+    fn widen_bfloat_is_the_top_half_of_f32() {
+        // 1.0, -2.0, 0.5, 0.0, -0.0, inf, NaN
+        let bits = [0x3f80u16, 0xc000, 0x3f00, 0x0000, 0x8000, 0x7f80, 0x7fc0];
+        let src = u16_le(&bits);
+        let mut out = vec![0u8; 28];
+        widen_bfloat(&src, &mut out);
+        let vals: Vec<f32> = out
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(vals[0], 1.0);
+        assert_eq!(vals[1], -2.0);
+        assert_eq!(vals[2], 0.5);
+        assert_eq!(vals[3], 0.0);
+        assert_eq!(vals[4].to_bits(), 0x8000_0000);
+        assert!(vals[5].is_infinite() && vals[5] > 0.0);
+        assert!(vals[6].is_nan());
     }
 }
