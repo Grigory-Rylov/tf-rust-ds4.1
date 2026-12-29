@@ -200,12 +200,17 @@ impl Default for Settings {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsError {
+    #[error("BadSlots")]
     BadSlots,
+    #[error("BadMaxBytes")]
     BadMaxBytes,
+    #[error("BadDevices")]
     BadDevices,
+    #[error("BadWorld")]
     BadWorld,
+    #[error("BadRank")]
     BadRank,
 }
 

@@ -1,6 +1,5 @@
 //! Recall's record on disk: one tokenizer's ids in chunk files of a 0700 directory, the oldest dropped past the cap.
 use std::ffi::c_int;
-use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -35,28 +34,20 @@ pub const BANDS: [u32; 3] = recall::BANDS;
 /// A full chunk file's bytes: what the cap counts.
 pub const CHUNK_BYTES: u64 = HEAD_BYTES as u64 + 4 * rr::CHUNK_TOKENS as u64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StoreError {
+    #[error("recall store is read only")]
     ReadOnly,
+    #[error("a chunk file could not be removed")]
     Unlinked,
+    #[error("recall directory")]
     RecallDir,
+    #[error("recall read failed")]
     RecallRead,
+    #[error("recall write failed")]
     RecallWrite,
 }
 
-impl fmt::Display for StoreError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StoreError::ReadOnly => f.write_str("recall store is read only"),
-            StoreError::Unlinked => f.write_str("a chunk file could not be removed"),
-            StoreError::RecallDir => f.write_str("recall directory"),
-            StoreError::RecallRead => f.write_str("recall read failed"),
-            StoreError::RecallWrite => f.write_str("recall write failed"),
-        }
-    }
-}
-
-impl std::error::Error for StoreError {}
 
 /// What a record's ids mean: the tokenizer's identity and vocabulary size, and the model whose server first wrote it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

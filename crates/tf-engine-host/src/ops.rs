@@ -7,7 +7,6 @@
 //! Mirrors `ops.zig`.
 
 use std::ffi::c_int;
-use std::fmt;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::cuda_abi::Dim3;
@@ -61,33 +60,18 @@ impl Default for Prefetch {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum OpsError {
+    #[error("top-k size out of range")]
     BadTopK,
+    #[error("rows overlap")]
     Overlap,
+    #[error("unsupported shape")]
     UnsupportedShape,
+    #[error("missing kernel symbol {name}")]
     MissingFunction { name: String },
-    Cuda(CudaError),
-}
-
-impl fmt::Display for OpsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            OpsError::BadTopK => write!(f, "top-k size out of range"),
-            OpsError::Overlap => write!(f, "rows overlap"),
-            OpsError::UnsupportedShape => write!(f, "unsupported shape"),
-            OpsError::MissingFunction { name } => write!(f, "missing kernel symbol {name}"),
-            OpsError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-        }
-    }
-}
-
-impl std::error::Error for OpsError {}
-
-impl From<CudaError> for OpsError {
-    fn from(value: CudaError) -> Self {
-        OpsError::Cuda(value)
-    }
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
 }
 
 pub const TO_F32_FN: &str = "tf_bf16_to_f32_kernel";

@@ -3,7 +3,6 @@
 //! A target backend with an external drafter in front; deinit releases no stream, so callers release first.
 
 use std::collections::HashMap;
-use std::fmt;
 
 use crate::backend::{
     Backend, BackendResult, DraftRequest, Feed, Verified, Window,
@@ -13,28 +12,20 @@ use crate::drafter::{Absorb, Drafter, Hold};
 use crate::stream::Stream;
 
 /// Errors the wrapper raises around the drafter's contract (Zig's ad-hoc error tags).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftedError {
+    #[error("mixed drafts")]
     MixedDrafts,
+    #[error("stream is not drafting")]
     NotDrafting,
+    #[error("window mismatch")]
     WindowMismatch,
+    #[error("trees not built")]
     TreesNotBuilt,
+    #[error("no first token")]
     NoFirstToken,
 }
 
-impl fmt::Display for DraftedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DraftedError::MixedDrafts => f.write_str("mixed drafts"),
-            DraftedError::NotDrafting => f.write_str("stream is not drafting"),
-            DraftedError::WindowMismatch => f.write_str("window mismatch"),
-            DraftedError::TreesNotBuilt => f.write_str("trees not built"),
-            DraftedError::NoFirstToken => f.write_str("no first token"),
-        }
-    }
-}
-
-impl std::error::Error for DraftedError {}
 
 /// What the wrapper knows of a drafting stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -18,31 +18,55 @@ use crate::prepared::{self, Cache, Key, PreparedError, VERSION};
 use crate::prepared_geometry::{self as geometry, File as GeometryFile, GeometryError};
 use crate::prepared_json::{self as json, PreparedJsonError};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum PreparedOnlyError {
+    #[error("{0}")]
     Io(String),
+    #[error("FileNotFound")]
     FileNotFound,
+    #[error("StreamTooLong")]
     StreamTooLong,
+    #[error("PreparedJsonTooLarge")]
     PreparedJsonTooLarge,
+    #[error("PreparedJsonTooDeep")]
     PreparedJsonTooDeep,
+    #[error("BadPreparedManifest")]
     BadPreparedManifest,
+    #[error("InvalidPreparedKey")]
     InvalidPreparedKey,
+    #[error("NoPreparedKey")]
     NoPreparedKey,
+    #[error("AmbiguousPreparedKeys")]
     AmbiguousPreparedKeys,
+    #[error("PreparedSettingsMismatch")]
     PreparedSettingsMismatch,
+    #[error("PreparedSourcesMismatch")]
     PreparedSourcesMismatch,
+    #[error("PreparedKeyMismatch")]
     PreparedKeyMismatch,
+    #[error("PreparedEntryVerificationFailed")]
     PreparedEntryVerificationFailed,
+    #[error("PreparedStageUnsupported")]
     PreparedStageUnsupported,
+    #[error("PreparedDirectoryRequired")]
     PreparedDirectoryRequired,
+    #[error("PreparedMarkerSnapshotFailed")]
     PreparedMarkerSnapshotFailed,
+    #[error("PreparedPlatformUnsupported")]
     PreparedPlatformUnsupported,
+    #[error("CheckpointIndexMismatch")]
     CheckpointIndexMismatch,
+    #[error("HeaderOnlyPack")]
     HeaderOnlyPack,
+    #[error("BadMarker")]
     BadMarker,
+    #[error("InvalidEnvironment")]
     InvalidEnvironment,
-    Config(ConfigError),
-    Pack(PackError),
+    #[error("{0}")]
+    Config(#[from] ConfigError),
+    #[error("{0}")]
+    Pack(#[from] PackError),
+    #[error("{0}")]
     Prepared(PreparedError),
 }
 
@@ -71,21 +95,7 @@ impl From<GeometryError> for PreparedOnlyError {
     fn from(_: GeometryError) -> Self {
         PreparedOnlyError::BadPreparedManifest
     }
-}
-
-impl From<ConfigError> for PreparedOnlyError {
-    fn from(e: ConfigError) -> Self {
-        PreparedOnlyError::Config(e)
-    }
-}
-
-impl From<PackError> for PreparedOnlyError {
-    fn from(e: PackError) -> Self {
-        PreparedOnlyError::Pack(e)
-    }
-}
-
-impl From<SafetensorsError> for PreparedOnlyError {
+}impl From<SafetensorsError> for PreparedOnlyError {
     fn from(e: SafetensorsError) -> Self {
         PreparedOnlyError::Pack(PackError::from(e))
     }

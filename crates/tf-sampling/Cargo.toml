@@ -6,6 +6,7 @@ license = "Apache-2.0"
 description = "Rust port of TensorFold's keyed host sampler (Zig: core/lanes/sampling.zig, families/deepseek_v41/serve/sampling.zig)"
 
 [dependencies]
+thiserror = "2"
 sha2 = "0.10"
 
 [dev-dependencies]

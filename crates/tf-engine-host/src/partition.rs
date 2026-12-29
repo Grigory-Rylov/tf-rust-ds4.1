@@ -12,9 +12,11 @@ pub struct Share {
     pub len: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionError {
+    #[error("SplitNotOnBlocks")]
     SplitNotOnBlocks,
+    #[error("SplitNotOnGroups")]
     SplitNotOnGroups,
 }
 

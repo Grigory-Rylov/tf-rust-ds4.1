@@ -17,8 +17,9 @@ pub const ROUND_MS: [f64; 24] = [
 ];
 pub const DRAFT_MS: f64 = 3.5;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftPlanError {
+    #[error("DrafterTooLarge")]
     DrafterTooLarge,
 }
 

@@ -1,7 +1,6 @@
 //! Several live slots on the GPU path: the pure operation constants, env count and stacked-role sizing.
 //! Mirrors the pure parts of `slots.zig`.
 
-use std::fmt;
 
 use crate::buffers::Plan;
 use crate::environment::{self, Env, EnvError};
@@ -13,10 +12,13 @@ pub const OP_ROWS: i64 = 17;
 pub const OP_ROWS_KEEP: i64 = 18;
 pub const OP_ROWS_DROP: i64 = 19;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SlotError {
+    #[error("rows need a pool")]
     RowsNeedPool,
+    #[error("slot out of range")]
     SlotRange,
+    #[error("role not bound")]
     NotBound,
 }
 
@@ -26,17 +28,6 @@ impl From<EnvError> for SlotError {
     }
 }
 
-impl fmt::Display for SlotError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            SlotError::RowsNeedPool => "rows need a pool",
-            SlotError::SlotRange => "slot out of range",
-            SlotError::NotBound => "role not bound",
-        })
-    }
-}
-
-impl std::error::Error for SlotError {}
 
 /// `TF_DSV41_SLOTS`: live slots (1: today's one-slot path, nothing stacked). Every rank must set the same.
 pub fn count_from_env<E: Env + ?Sized>(get: &E) -> Result<u32, EnvError> {

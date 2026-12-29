@@ -7,10 +7,13 @@ use crate::errors::{Cx, Kind};
 use crate::Response;
 
 /// A tokenizer failure, classified as the Zig tokenizer's error set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenizeError {
+    #[error("Template")]
     Template,
+    #[error("OutOfMemory")]
     OutOfMemory,
+    #[error("Unknown")]
     Unknown,
 }
 

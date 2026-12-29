@@ -2,8 +2,8 @@
 //! Mirrors `families/dsv41/model.zig` (TP2, `world = 2`).
 //!
 //! TP2 only: the four-node 2D split (`world = 4`, `prompt2d.zig`), the RDMA ring (`rdma.zig`),
-//! `TF_DS_WAVES` and `watchPeers` (no `link::Watch` in the port) are not ported and return
-//! `EngineError::NotPortedYet` or are omitted.
+//! `TF_DS_WAVES` and `watchPeers` (no `link::Watch` in the port) are not in this build and are
+//! refused with `EngineError::UnsupportedTopology`, `UnsupportedRdma` and `UnsupportedWaves`.
 
 use std::ffi::c_void;
 use std::fs::File;
@@ -201,7 +201,7 @@ impl Fan {
     /// Rank 0 listens on `master`:`port`; rank 1 connects, retrying while rank 0 loads.
     pub fn open(master: [u8; 4], port: u16, rank: u32, world: u32) -> Result<Fan, EngineError> {
         if world != 2 || rank > 1 {
-            return Err(EngineError::NotPortedYet);
+            return Err(EngineError::UnsupportedTopology);
         }
         let link = if rank == 0 {
             Link::listen(master, port)?
@@ -226,7 +226,7 @@ impl Fan {
         settings: Settings,
     ) -> Result<Comm, EngineError> {
         if world != 2 {
-            return Err(EngineError::NotPortedYet);
+            return Err(EngineError::UnsupportedTopology);
         }
         let lib = Library::open()?;
         if rank == 0 {
@@ -252,7 +252,7 @@ impl Fan {
                 .links
                 .first()
                 .and_then(|l| l.as_ref())
-                .ok_or(EngineError::NotPortedYet)?;
+                .ok_or(EngineError::UnsupportedRdma)?;
             let mut buf = [0u8; 1024];
             let frame = link.recv(&mut buf)?;
             let (id, lead) = decode_fan_frame(frame)
@@ -290,7 +290,6 @@ fn plan_err(e: ModelPlanError) -> EngineError {
         ModelPlanError::BadSlot => EngineError::BadSlot,
         ModelPlanError::BadChunk => EngineError::BadChunk,
         ModelPlanError::BadView => EngineError::BadView,
-        ModelPlanError::BadClockRatio => EngineError::NotPortedYet,
     }
 }
 
@@ -415,13 +414,13 @@ impl<'a> Model<'a> {
     /// opens NCCL and sets up every buffer. Creates and makes current the CUDA context on `o.device`.
     pub fn open(driver: &'a Driver, o: Options) -> Result<Model<'a>, EngineError> {
         if o.world != 2 {
-            return Err(EngineError::NotPortedYet);
+            return Err(EngineError::UnsupportedTopology);
         }
         if model_plan::waves_on(&o.config) {
-            return Err(EngineError::NotPortedYet);
+            return Err(EngineError::UnsupportedWaves);
         }
         if o.rdma_devices.is_some() {
-            return Err(EngineError::NotPortedYet);
+            return Err(EngineError::UnsupportedRdma);
         }
         if o.config.neighbor_rdma {
             return Err(EngineError::NotFourNodes);
@@ -1061,7 +1060,7 @@ impl<'a> Model<'a> {
     ) -> Result<bool, EngineError> {
         match model_plan::fill_chunk_kind(seq.len(), start, n, false) {
             Ok(model_plan::FillKind::Single) => {}
-            Ok(model_plan::FillKind::Pair) => return Err(EngineError::NotPortedYet),
+            Ok(model_plan::FillKind::Pair) => return Err(EngineError::UnsupportedFillPair),
             Err(e) => return Err(plan_err(e)),
         }
         let eng = self.engine();
@@ -1402,9 +1401,9 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// TP2's RDMA ring for the decode gathers is not ported.
+    /// TP2's RDMA ring for the decode gathers is not in this build.
     pub fn open_ring(&self) -> Result<(), EngineError> {
-        Err(EngineError::NotPortedYet)
+        Err(EngineError::UnsupportedRdma)
     }
 }
 
@@ -1525,10 +1524,6 @@ mod tests {
         assert!(matches!(plan_err(ModelPlanError::BadSlot), EngineError::BadSlot));
         assert!(matches!(plan_err(ModelPlanError::BadChunk), EngineError::BadChunk));
         assert!(matches!(plan_err(ModelPlanError::BadView), EngineError::BadView));
-        assert!(matches!(
-            plan_err(ModelPlanError::BadClockRatio),
-            EngineError::NotPortedYet
-        ));
     }
 
     #[test]

@@ -216,6 +216,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tf-json",
+ "thiserror",
 ]
 
 [[package]]
@@ -231,6 +232,7 @@ dependencies = [
  "tf-kernels",
  "tf-lanes",
  "tf-safetensors",
+ "thiserror",
 ]
 
 [[package]]
@@ -238,6 +240,7 @@ name = "tf-engram"
 version = "0.1.0"
 dependencies = [
  "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -254,6 +257,7 @@ version = "0.1.0"
 dependencies = [
  "tf-lanes",
  "tf-sampling",
+ "thiserror",
 ]
 
 [[package]]
@@ -261,6 +265,7 @@ name = "tf-lanes"
 version = "0.1.0"
 dependencies = [
  "tf-sampling",
+ "thiserror",
 ]
 
 [[package]]
@@ -276,6 +281,7 @@ dependencies = [
  "tf-server",
  "tf-template",
  "tf-tokenizer",
+ "thiserror",
 ]
 
 [[package]]
@@ -283,6 +289,7 @@ name = "tf-safetensors"
 version = "0.1.0"
 dependencies = [
  "tf-json",
+ "thiserror",
 ]
 
 [[package]]
@@ -292,6 +299,7 @@ dependencies = [
  "base64",
  "serde_json",
  "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -303,6 +311,7 @@ dependencies = [
  "tf-engine-host",
  "tf-json",
  "tf-sampling",
+ "thiserror",
 ]
 
 [[package]]
@@ -311,6 +320,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tf-json",
+ "thiserror",
 ]
 
 [[package]]
@@ -318,6 +328,7 @@ name = "tf-tokenizer"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
@@ -326,6 +337,26 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tf-json",
+]
+
+[[package]]
+name = "thiserror"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+dependencies = [
+ "thiserror-impl",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "2.0.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn",
 ]
 
 [[package]]

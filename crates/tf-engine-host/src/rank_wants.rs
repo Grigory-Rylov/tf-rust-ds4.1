@@ -5,9 +5,11 @@ use tf_config::Config;
 
 use crate::rank_cache::DType;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WantError {
+    #[error("UnsupportedDType")]
     UnsupportedDType,
+    #[error("BadDraftLayers")]
     BadDraftLayers,
 }
 

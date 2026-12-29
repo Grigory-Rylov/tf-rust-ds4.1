@@ -4,8 +4,9 @@
 /// Heads per simdgroup in the Metal CSA2 prompt kernel.
 pub const HEADS_PER_GROUP: u32 = 2;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AttnShapeError {
+    #[error("UnsupportedAttentionHeadCount")]
     UnsupportedAttentionHeadCount,
 }
 

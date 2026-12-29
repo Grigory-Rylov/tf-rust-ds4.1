@@ -64,98 +64,87 @@ pub struct Profile {
 }
 
 /// The backend's error: control-flow stops are returned as `tf_lanes::backend::Stop`; the rest here.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum LanesError {
     /// A model/kernel error, in words.
+        #[error("{0}")]
     Model(String),
+    #[error("no draft head")]
     NoDraftHead,
+    #[error("not pipelined")]
     NotPipelined,
+    #[error("trees not built")]
     TreesNotBuilt,
+    #[error("unknown stream")]
     UnknownStream,
+    #[error("position mismatch")]
     PositionMismatch,
+    #[error("window too wide")]
     WindowTooWide,
+    #[error("held mismatch")]
     HeldMismatch,
+    #[error("bad masks")]
     BadMasks,
+    #[error("no prompt row")]
     NoPromptRow,
+    #[error("no prompt logits")]
     NoPromptLogits,
+    #[error("fill busy")]
     FillBusy,
+    #[error("fill unfinished")]
     FillUnfinished,
+    #[error("empty prompt")]
     EmptyPrompt,
+    #[error("prompt too long")]
     PromptTooLong,
+    #[error("no free slot")]
     NoFreeSlot,
+    #[error("no vision")]
     NoVision,
+    #[error("no vision tower")]
     NoVisionTower,
+    #[error("bad image span")]
     BadImageSpan,
+    #[error("bad image rows")]
     BadImageRows,
+    #[error("bad slot")]
     BadSlot,
+    #[error("bad frame")]
     BadFrame,
+    #[error("out of step")]
     OutOfStep,
+    #[error("bad chunk")]
     BadChunk,
+    #[error("no such token")]
     NoSuchToken,
+    #[error("not a chunk end")]
     NotAChunkEnd,
+    #[error("backend restores")]
     BackendRestores,
+    #[error("empty path")]
     EmptyPath,
+    #[error("too many streams")]
     TooManyStreams,
+    #[error("no follow token")]
     NoFollowToken,
+    #[error("no first token")]
     NoFirstToken,
+    #[error("bad round")]
     BadRound,
+    #[error("sequence gap")]
     SequenceGap,
+    #[error("no stream")]
     NoStream,
+    #[error("link: {0}")]
     Link(String),
+    #[error("vision: {0}")]
     Vision(String),
+    #[error("cuda: {0}")]
     Cuda(String),
+    #[error("sha: {0}")]
     Sha(String),
 }
 
-impl fmt::Display for LanesError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LanesError::Model(s) => write!(f, "{s}"),
-            LanesError::Link(s) => write!(f, "link: {s}"),
-            LanesError::Vision(s) => write!(f, "vision: {s}"),
-            LanesError::Cuda(s) => write!(f, "cuda: {s}"),
-            LanesError::Sha(s) => write!(f, "sha: {s}"),
-            other => f.write_str(match other {
-                LanesError::NoDraftHead => "no draft head",
-                LanesError::NotPipelined => "not pipelined",
-                LanesError::TreesNotBuilt => "trees not built",
-                LanesError::UnknownStream => "unknown stream",
-                LanesError::PositionMismatch => "position mismatch",
-                LanesError::WindowTooWide => "window too wide",
-                LanesError::HeldMismatch => "held mismatch",
-                LanesError::BadMasks => "bad masks",
-                LanesError::NoPromptRow => "no prompt row",
-                LanesError::NoPromptLogits => "no prompt logits",
-                LanesError::FillBusy => "fill busy",
-                LanesError::FillUnfinished => "fill unfinished",
-                LanesError::EmptyPrompt => "empty prompt",
-                LanesError::PromptTooLong => "prompt too long",
-                LanesError::NoFreeSlot => "no free slot",
-                LanesError::NoVision => "no vision",
-                LanesError::NoVisionTower => "no vision tower",
-                LanesError::BadImageSpan => "bad image span",
-                LanesError::BadImageRows => "bad image rows",
-                LanesError::BadSlot => "bad slot",
-                LanesError::BadFrame => "bad frame",
-                LanesError::OutOfStep => "out of step",
-                LanesError::BadChunk => "bad chunk",
-                LanesError::NoSuchToken => "no such token",
-                LanesError::NotAChunkEnd => "not a chunk end",
-                LanesError::BackendRestores => "backend restores",
-                LanesError::EmptyPath => "empty path",
-                LanesError::TooManyStreams => "too many streams",
-                LanesError::NoFollowToken => "no follow token",
-                LanesError::NoFirstToken => "no first token",
-                LanesError::BadRound => "bad round",
-                LanesError::SequenceGap => "sequence gap",
-                LanesError::NoStream => "no stream",
-                _ => "lane error",
-            }),
-        }
-    }
-}
-
-impl std::error::Error for LanesError {}
 
 impl From<PlanError> for LanesError {
     fn from(e: PlanError) -> Self {

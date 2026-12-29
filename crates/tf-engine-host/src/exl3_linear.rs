@@ -5,7 +5,6 @@
 //! Mirrors `exl3_linear.zig`.
 
 use std::ffi::c_int;
-use std::fmt;
 
 use crate::cuda_abi::Dim3;
 use crate::cuda_driver::{CudaError, Driver};
@@ -166,33 +165,18 @@ const _: () = {
     assert!(std::mem::size_of::<RArgs>() == 392);
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum Exl3LinearError {
+    #[error("not a cubin with symbols")]
     BadCubin,
+    #[error("linear_grouped cubin lacks a required kernel")]
     MissingKernel,
+    /// `GMAX` layers at most in one launch.
+    #[error("more than 8 layers in one launch")]
     TooManyLayers,
-    Cuda(CudaError),
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
 }
-
-impl fmt::Display for Exl3LinearError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Exl3LinearError::BadCubin => write!(f, "not a cubin with symbols"),
-            Exl3LinearError::MissingKernel => write!(f, "linear_grouped cubin lacks a required kernel"),
-            Exl3LinearError::TooManyLayers => write!(f, "more than {GMAX} layers in one launch"),
-            Exl3LinearError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-        }
-    }
-}
-
-impl std::error::Error for Exl3LinearError {}
-
-impl From<CudaError> for Exl3LinearError {
-    fn from(value: CudaError) -> Self {
-        Exl3LinearError::Cuda(value)
-    }
-}
-
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())

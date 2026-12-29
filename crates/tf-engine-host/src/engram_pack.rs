@@ -14,29 +14,21 @@ use crate::pack::{Pack, PackError, Span as ByteSpan};
 pub const DEFAULT_CHUNK: u64 = 1 << 16;
 const WEIGHT_SUFFIX: &str = ".engram.embed.weight";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum EngramPackError {
-    Pack(PackError),
-    Engram(EngramError),
+    #[error("{0}")]
+    Pack(#[from] PackError),
+    #[error("{0}")]
+    Engram(#[from] EngramError),
+    #[error("InvalidChunk")]
     InvalidChunk,
+    #[error("InvalidEngramSpan")]
     InvalidEngramSpan,
+    #[error("NoEngramTableRows")]
     NoEngramTableRows,
+    #[error("{0}")]
     Io(String),
-}
-
-impl From<PackError> for EngramPackError {
-    fn from(e: PackError) -> Self {
-        EngramPackError::Pack(e)
-    }
-}
-
-impl From<EngramError> for EngramPackError {
-    fn from(e: EngramError) -> Self {
-        EngramPackError::Engram(e)
-    }
-}
-
-/// The shard's file name for one rank of one world (`engram_rows` opens exactly this name).
+}/// The shard's file name for one rank of one world (`engram_rows` opens exactly this name).
 pub fn shard_name(layer: u32, span: Span) -> String {
     format!("engram-l{}-r{}of{}.bin", layer, span.rank, span.world)
 }

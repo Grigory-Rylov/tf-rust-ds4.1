@@ -2,7 +2,6 @@
 //! Port of `ref/lanes/stream.zig`.
 
 use std::ffi::c_void;
-use std::fmt;
 use std::sync::atomic::AtomicU32;
 
 use crate::depth::State;
@@ -193,22 +192,14 @@ pub struct Prepared {
 }
 
 /// Why `LaneVision.prepare` refused an image.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrepareError {
+    #[error("bad image")]
     BadImage,
+    #[error("out of memory")]
     OutOfMemory,
 }
 
-impl fmt::Display for PrepareError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PrepareError::BadImage => f.write_str("bad image"),
-            PrepareError::OutOfMemory => f.write_str("out of memory"),
-        }
-    }
-}
-
-impl std::error::Error for PrepareError {}
 
 /// A lane-vision family's image input as a server renders it (engine_api.Info.lane_vision): each image part becomes
 /// `placeholder` (one token: `token`) in the template's text, and `prepare` turns the image's bytes into its span's
@@ -311,27 +302,12 @@ pub struct Priced {
 }
 
 /// Why a stream's `commit` refused its batch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StreamError {
+    #[error("logprob rows mismatch")]
     LogprobRowsMismatch,
-    Grammar(grammar::GrammarError),
-}
-
-impl fmt::Display for StreamError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            StreamError::LogprobRowsMismatch => f.write_str("logprob rows mismatch"),
-            StreamError::Grammar(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl std::error::Error for StreamError {}
-
-impl From<grammar::GrammarError> for StreamError {
-    fn from(e: grammar::GrammarError) -> Self {
-        StreamError::Grammar(e)
-    }
+    #[error("{0}")]
+    Grammar(#[from] grammar::GrammarError),
 }
 
 pub struct Stream {

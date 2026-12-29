@@ -3,18 +3,13 @@
 use crate::pack::{Pack, PackError};
 use crate::projection::{self, Projection, ProjectionError};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum LoadError {
-    Pack(PackError),
+    #[error("{0}")]
+    Pack(#[from] PackError),
+    #[error("CheckpointIndexMismatch")]
     CheckpointIndexMismatch,
 }
-
-impl From<PackError> for LoadError {
-    fn from(e: PackError) -> Self {
-        LoadError::Pack(e)
-    }
-}
-
 /// Strict production checkpoint admission. Pack itself also supports partial header inspection.
 pub fn open(dir: &str) -> Result<Pack, LoadError> {
     let p = Pack::open(dir)?;

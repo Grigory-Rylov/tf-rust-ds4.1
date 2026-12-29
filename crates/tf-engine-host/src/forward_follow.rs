@@ -1,7 +1,6 @@
 //! The forward's plan link: the leader's operation messages and pure follower decoding.
 //! Mirrors the host-only parts of `forward_follow.zig`.
 
-use std::fmt;
 
 use crate::forward_types::MultiSeg;
 use crate::slots::OP_ROWS;
@@ -35,22 +34,14 @@ pub const OP_ROWS_KEEP: i64 = crate::slots::OP_ROWS_KEEP;
 pub const OP_ROWS_DROP: i64 = crate::slots::OP_ROWS_DROP;
 pub const OP_SELECT: i64 = crate::slots::OP_SELECT;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FollowError {
+    #[error("bad follow plan")]
     BadPlan,
+    #[error("bad window")]
     BadWindow,
 }
 
-impl fmt::Display for FollowError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            FollowError::BadPlan => "bad follow plan",
-            FollowError::BadWindow => "bad window",
-        })
-    }
-}
-
-impl std::error::Error for FollowError {}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessOp {

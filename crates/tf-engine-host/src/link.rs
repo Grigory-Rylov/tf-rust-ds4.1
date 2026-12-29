@@ -7,34 +7,26 @@ use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkError {
+    #[error("bad link address")]
     BadAddress,
+    #[error("socket failed")]
     SocketFailed,
+    #[error("bind failed")]
     BindFailed,
+    #[error("listen failed")]
     ListenFailed,
+    #[error("accept failed")]
     AcceptFailed,
+    #[error("connect failed")]
     ConnectFailed,
+    #[error("peer rank went down")]
     PeerDown,
+    #[error("link frame too long")]
     FrameTooLong,
 }
 
-impl std::fmt::Display for LinkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            LinkError::BadAddress => "bad link address",
-            LinkError::SocketFailed => "socket failed",
-            LinkError::BindFailed => "bind failed",
-            LinkError::ListenFailed => "listen failed",
-            LinkError::AcceptFailed => "accept failed",
-            LinkError::ConnectFailed => "connect failed",
-            LinkError::PeerDown => "peer rank went down",
-            LinkError::FrameTooLong => "link frame too long",
-        })
-    }
-}
-
-impl std::error::Error for LinkError {}
 
 pub struct Link {
     stream: TcpStream,

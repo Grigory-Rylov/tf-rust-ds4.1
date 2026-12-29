@@ -23,11 +23,15 @@ pub struct Fn {
 
 pub type Sigs = HashMap<String, Vec<Fn>>;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum AotError {
+    #[error("NoKernel")]
     NoKernel,
+    #[error("AmbiguousKernel")]
     AmbiguousKernel,
+    #[error("UnknownParam")]
     UnknownParam,
+    #[error("UnsupportedArg")]
     UnsupportedArg,
 }
 
@@ -243,19 +247,15 @@ pub struct KvOptions {
     pub union_cap: u64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum PoolError {
-    Env(EnvError),
+    #[error("{0}")]
+    Env(#[from] EnvError),
+    #[error("SplitNeedsTp")]
     SplitNeedsTp,
+    #[error("BadPoolLimit")]
     BadPoolLimit,
 }
-
-impl From<EnvError> for PoolError {
-    fn from(e: EnvError) -> Self {
-        PoolError::Env(e)
-    }
-}
-
 /// cuda_kv.optionsFromEnv: null when TF_DSV41_POOL_TOKENS is unset.
 pub fn options_from_env<E: Env + ?Sized>(
     capacity: u64,

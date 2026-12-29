@@ -687,27 +687,18 @@ pub struct Status {
 #[allow(non_upper_case_globals)]
 pub const stale_message: &str = "a Living Weights delete could not be put back on the device: send the delete again to retry it, or restart the server";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SubmitError {
+    #[error("engine closed")]
     Closed,
+    #[error("engine busy")]
     Busy,
+    #[error("invalid decoded spans")]
     InvalidSpans,
     /// A learner's put-back has not reached the device.
+    #[error("{stale_message}")]
     Stale,
 }
-
-impl std::fmt::Display for SubmitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            SubmitError::Closed => "engine closed",
-            SubmitError::Busy => "engine busy",
-            SubmitError::InvalidSpans => "invalid decoded spans",
-            SubmitError::Stale => stale_message,
-        })
-    }
-}
-
-impl std::error::Error for SubmitError {}
 
 /// A worked example for the learner: token ids, the answer from `start`; `decide`: its assistant header's last row.
 ///
@@ -841,24 +832,16 @@ pub struct LearnSink {
     pub event: fn(*mut c_void, *const LearnEvent),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LearnError {
+    #[error("engine closed")]
     Closed,
+    #[error("engine busy")]
     Busy,
+    #[error("learning unsupported")]
     Unsupported,
 }
 
-impl std::fmt::Display for LearnError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            LearnError::Closed => "engine closed",
-            LearnError::Busy => "engine busy",
-            LearnError::Unsupported => "learning unsupported",
-        })
-    }
-}
-
-impl std::error::Error for LearnError {}
 
 /// One learner step's outcome.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -889,41 +872,25 @@ pub struct Engine {
     pub vtable: &'static VTable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScoreError {
+    #[error("score failed")]
     Failed,
+    #[error("scoring unsupported")]
     Unsupported,
 }
 
-impl std::fmt::Display for ScoreError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            ScoreError::Failed => "score failed",
-            ScoreError::Unsupported => "scoring unsupported",
-        })
-    }
-}
 
-impl std::error::Error for ScoreError {}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecideError {
+    #[error("decision failed")]
     Failed,
+    #[error("decision refused")]
     Refused,
+    #[error("decisions unsupported")]
     Unsupported,
 }
 
-impl std::fmt::Display for DecideError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            DecideError::Failed => "decision failed",
-            DecideError::Refused => "decision refused",
-            DecideError::Unsupported => "decisions unsupported",
-        })
-    }
-}
-
-impl std::error::Error for DecideError {}
 
 impl Engine {
     pub fn info(self) -> Info {

@@ -175,26 +175,18 @@ pub fn plan(width0: usize, height0: usize, cfg: Config) -> Grid {
 
 // ---------------------------------------------------------------------------------------------------- PNG
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    #[error("not a PNG")]
     NotPng,
+    #[error("bad PNG")]
     BadPng,
+    #[error("unsupported PNG")]
     UnsupportedPng,
+    #[error("PNG too large")]
     TooLarge,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Error::NotPng => "not a PNG",
-            Error::BadPng => "bad PNG",
-            Error::UnsupportedPng => "unsupported PNG",
-            Error::TooLarge => "PNG too large",
-        })
-    }
-}
-
-impl std::error::Error for Error {}
 
 const SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 

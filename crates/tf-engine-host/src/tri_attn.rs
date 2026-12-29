@@ -10,22 +10,14 @@ pub const DECODE_ROWS: usize = 16;
 /// kernels.ATTN_SPLITS: the key splits of a decode / verify window's rows.
 pub const ATTN_SPLITS: usize = 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriAttnError {
+    #[error("per-row bases need a ring")]
     BasesNeedRing,
+    #[error("launch parameter overflows its integer type")]
     Overflow,
 }
 
-impl std::fmt::Display for TriAttnError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TriAttnError::BasesNeedRing => write!(f, "per-row bases need a ring"),
-            TriAttnError::Overflow => write!(f, "launch parameter overflows its integer type"),
-        }
-    }
-}
-
-impl std::error::Error for TriAttnError {}
 
 fn ci(name: &str, v: usize) -> Const {
     aot_key::ci(name, v as i64)

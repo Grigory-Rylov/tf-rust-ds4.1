@@ -817,3 +817,15 @@ pub mod structural_tag;
 pub mod thinking;
 pub mod gguf_refusal;
 pub mod grammar_budget;
+
+/// The crate's single error type: every module error converts into it.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    ScopeParse(#[from] auth::ScopeParseError),
+    #[error(transparent)]
+    KeyStore(#[from] key_store::KeyStoreError),
+    #[error(transparent)]
+    Tokenize(#[from] token_routes::TokenizeError),
+}
+

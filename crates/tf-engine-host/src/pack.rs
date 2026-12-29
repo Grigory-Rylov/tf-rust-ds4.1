@@ -12,23 +12,39 @@ use tf_safetensors::{header_size, parse_header, DType, Header, SafetensorsError,
 
 use crate::exl3_layout::{from_marker, Codebook, Group};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum PackError {
+    #[error("BadSafetensors")]
     BadSafetensors,
+    #[error("OverlappingTensors")]
     OverlappingTensors,
+    #[error("UnsupportedDType")]
     UnsupportedDType,
+    #[error("RankTooHigh")]
     RankTooHigh,
+    #[error("NoSafetensors")]
     NoSafetensors,
+    #[error("BadIndex")]
     BadIndex,
+    #[error("DuplicateTensor")]
     DuplicateTensor,
+    #[error("MissingTensor")]
     MissingTensor,
+    #[error("BadMarker")]
     BadMarker,
+    #[error("BadTrellis")]
     BadTrellis,
+    #[error("UnknownCodebookMarker")]
     UnknownCodebookMarker,
+    #[error("InvalidEngramTable")]
     InvalidEngramTable,
+    #[error("BadSpan")]
     BadSpan,
+    #[error("HeaderOnlyPack")]
     HeaderOnlyPack,
+    #[error("{0}")]
     Json(String),
+    #[error("{0}")]
     Io(String),
 }
 

@@ -3,10 +3,13 @@
 
 use crate::lanes_plan::{Kind, LanesError, Reader, Wire};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireError {
+    #[error("ShortFrame")]
     ShortFrame,
+    #[error("BadFrame")]
     BadFrame,
+    #[error("BadSlot")]
     BadSlot,
 }
 

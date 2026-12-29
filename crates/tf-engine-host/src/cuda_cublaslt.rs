@@ -74,12 +74,17 @@ impl Epilogue {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CublasError {
+    #[error("LibraryUnavailable")]
     LibraryUnavailable,
+    #[error("MissingSymbol")]
     MissingSymbol,
+    #[error("CublasFailed")]
     CublasFailed,
+    #[error("NoAlgorithm")]
     NoAlgorithm,
+    #[error("Invalid")]
     Invalid,
 }
 

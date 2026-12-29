@@ -7,10 +7,13 @@ use crate::partition;
 
 pub const BMQ: u32 = 32;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockAdmissionError {
+    #[error("BadWorld")]
     BadWorld,
+    #[error("UnsupportedPrefillHeads")]
     UnsupportedPrefillHeads,
+    #[error("InvalidBlock")]
     InvalidBlock,
 }
 

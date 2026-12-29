@@ -1,7 +1,6 @@
 //! A captured set of Triton cubins (`aot.json` + `cubins/`): each launch picks the variant Triton itself would have picked.
 //! Mirrors `cuda/aot.zig`'s `Set` and `cuda/triton.zig`'s `Kernel` load/launch.
 
-use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,43 +17,22 @@ const JSON_LIMIT: u64 = 1 << 24;
 const CUBIN_LIMIT: u64 = 1 << 26;
 const OPTIN_THRESHOLD: i32 = 49152;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum AotError {
+    #[error("I/O error: {0}")]
     Io(String),
+    #[error("aot.json error: {0}")]
     Json(String),
+    #[error("captured Triton variant needs scratch memory")]
     ScratchUnsupported,
+    #[error("no captured Triton variant of {function} for this launch")]
     MissingTritonVariant { function: String },
+    #[error("launch of {function} has no argument {param}")]
     MissingArgument { function: String, param: String },
+    #[error("invalid Triton launch")]
     Invalid,
-    Cuda(CudaError),
-}
-
-impl fmt::Display for AotError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AotError::Io(e) => write!(f, "I/O error: {e}"),
-            AotError::Json(e) => write!(f, "aot.json error: {e}"),
-            AotError::ScratchUnsupported => {
-                write!(f, "captured Triton variant needs scratch memory")
-            }
-            AotError::MissingTritonVariant { function } => {
-                write!(f, "no captured Triton variant of {function} for this launch")
-            }
-            AotError::MissingArgument { function, param } => {
-                write!(f, "launch of {function} has no argument {param}")
-            }
-            AotError::Invalid => write!(f, "invalid Triton launch"),
-            AotError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-        }
-    }
-}
-
-impl std::error::Error for AotError {}
-
-impl From<CudaError> for AotError {
-    fn from(value: CudaError) -> Self {
-        AotError::Cuda(value)
-    }
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
 }
 
 /// The launch metadata Triton's loader reads for a captured variant; scratch sizes are zero and aligns one because

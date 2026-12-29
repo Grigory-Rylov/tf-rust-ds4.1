@@ -9,8 +9,9 @@ pub enum ReleaseForm {
     Bf16,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WidthError {
+    #[error("NoWidth")]
     NoWidth,
 }
 

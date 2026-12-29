@@ -14,33 +14,58 @@ use crate::partition::{self, PartitionError, Share};
 use crate::projection::{self, Projection, ProjectionError};
 use crate::stage_range::{self, Rank as StageRank, StageError};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum PlanError {
+    #[error("BadWorld")]
     BadWorld,
+    #[error("BadStagePlan")]
     BadStagePlan,
+    #[error("LayerOutOfBounds")]
     LayerOutOfBounds,
+    #[error("UnexpectedShape")]
     UnexpectedShape,
+    #[error("UnexpectedTensor")]
     UnexpectedTensor,
+    #[error("SplitNotOnBlocks")]
     SplitNotOnBlocks,
+    #[error("SplitNotEven")]
     SplitNotEven,
+    #[error("CodebooksDiffer")]
     CodebooksDiffer,
+    #[error("MissingTensor")]
     MissingTensor,
+    #[error("UnsupportedCudaStage")]
     UnsupportedCudaStage,
+    #[error("NotEngram")]
     NotEngram,
+    #[error("UnsupportedDenseProjection")]
     UnsupportedDenseProjection,
+    #[error("UnsupportedPackedScales")]
     UnsupportedPackedScales,
+    #[error("UnsupportedProjection")]
     UnsupportedProjection,
+    #[error("BadTrellis")]
     BadTrellis,
+    #[error("BadMarker")]
     BadMarker,
+    #[error("UnsupportedBias")]
     UnsupportedBias,
+    #[error("AmbiguousScales")]
     AmbiguousScales,
+    #[error("BadScales")]
     BadScales,
+    #[error("{0}")]
     Pack(PackError),
+    #[error("{0}")]
     Projection(ProjectionError),
+    #[error("{0}")]
     Layout(Exl3LayoutError),
+    #[error("{0}")]
     Partition(PartitionError),
+    #[error("{0}")]
     Shard(ShardError),
-    Stage(StageError),
+    #[error("{0}")]
+    Stage(#[from] StageError),
 }
 
 impl From<PackError> for PlanError {
@@ -98,13 +123,6 @@ impl From<ShardError> for PlanError {
         }
     }
 }
-
-impl From<StageError> for PlanError {
-    fn from(e: StageError) -> Self {
-        PlanError::Stage(e)
-    }
-}
-
 /// An EXL3 group as stored and the rank's part of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Exl3Form {

@@ -56,31 +56,23 @@ pub enum PilReply {
     Refused(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum PilError {
+    #[error("bad Pillow greeting")]
     BadGreeting,
+    #[error("bad Pillow reply")]
     BadReply,
     /// No python3, or a child that never greeted with Pillow.
+        #[error("no python3 with Pillow")]
     NoPillow,
     /// The child's protocol reply was malformed.
+        #[error("bad Pillow reply")]
     BadPillowReply,
     /// The child's pipes failed (the caller restarts it once).
+        #[error("Pillow child I/O: {0}")]
     Io(String),
 }
 
-impl std::fmt::Display for PilError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PilError::BadGreeting => f.write_str("bad Pillow greeting"),
-            PilError::BadReply => f.write_str("bad Pillow reply"),
-            PilError::NoPillow => f.write_str("no python3 with Pillow"),
-            PilError::BadPillowReply => f.write_str("bad Pillow reply"),
-            PilError::Io(e) => write!(f, "Pillow child I/O: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for PilError {}
 
 /// Check the child's 16-byte greeting ("PIL" then its 13-byte version) and return the version.
 pub fn parse_greeting(hello: &[u8; GREETING_BYTES]) -> Result<[u8; VERSION_BYTES], PilError> {

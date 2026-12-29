@@ -1,7 +1,6 @@
 //! The error type of the prompt engine (`prompt.rs`): every failure a prompt chunk's forward can produce, wrapped by
 //! its source, plus the engine's own conditions. Mirrors the error set of `families/dsv41/prompt.zig`.
 
-use std::fmt;
 
 use crate::aot::AotError;
 use crate::comm::CommError;
@@ -29,313 +28,180 @@ use crate::weights::WeightsError;
 
 /// Every failure of the prompt path. The wrapped variants carry their source's error; the rest are the conditions
 /// prompt.zig names directly (`error.ChunkTooLong`, `error.ArenaFull`, ...).
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum EngineError {
-    Cuda(CudaError),
-    Ops(OpsError),
-    Exact(ExactError),
-    Markov(MarkovError),
-    Prefill(PrefillError),
-    Exl3Linear(Exl3LinearError),
-    Exl3Experts(ExpertsError),
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
+    #[error("{0}")]
+    Ops(#[from] OpsError),
+    #[error("{0}")]
+    Exact(#[from] ExactError),
+    #[error("{0}")]
+    Markov(#[from] MarkovError),
+    #[error("{0}")]
+    Prefill(#[from] PrefillError),
+    #[error("{0}")]
+    Exl3Linear(#[from] Exl3LinearError),
+    #[error("{0}")]
+    Exl3Experts(#[from] ExpertsError),
     /// The indexer's top-k callback (tri_index's functions return `TopKError`; there is no separate TriIndexError).
-    TopK(TopKError),
+        #[error("top-k: {0}")]
+    TopK(#[from] TopKError),
     /// The sparse attention planner's error (tri_attn::sparse_attn).
-    Attn(TriAttnError),
+        #[error("attention: {0}")]
+    Attn(#[from] TriAttnError),
     /// The mHC prompt planner's error (tri_hc::hc_pre_pf).
-    Hc(TriHcError),
-    Split(SplitError),
-    Cublas(CublasError),
-    Comm(CommError),
-    EngramIo(EngramIoError),
-    Aot(AotError),
-    Io(std::io::Error),
+        #[error("mHC: {0}")]
+    Hc(#[from] TriHcError),
+    #[error("indexer split: {0}")]
+    Split(#[from] SplitError),
+    #[error("{0}")]
+    Cublas(#[from] CublasError),
+    #[error("{0}")]
+    Comm(#[from] CommError),
+    #[error("{0}")]
+    EngramIo(#[from] EngramIoError),
+    #[error("{0}")]
+    Aot(#[from] AotError),
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("chunk exceeds its capacity or a host table")]
     ChunkTooLong,
+    #[error("missing Engram table")]
     MissingEngramTable,
-    NotPortedYet,
+    #[error("not a decode window")]
     NotADecodeWindow,
+    #[error("no kv source layer")]
     NoKvSource,
+    #[error("bad cache view")]
     BadView,
+    #[error("window too long")]
     WindowTooLong,
+    #[error("too many drafter stages")]
     TooManyStages,
+    #[error("too many rows in one AIO gather")]
     TooManyRows,
+    #[error("too many grouped linears")]
     TooManyLinears,
+    #[error("not an Engram layer")]
     NotAnEngramLayer,
+    #[error("no indexer selection")]
     NoIndexerSelection,
+    #[error("no image routing bias")]
     NoImageRoutingBias,
+    #[error("no split-K counters for the linear")]
     NoCounters,
+    #[error("no candidate pool")]
     NoCandidatePool,
+    #[error("Engram rows do not match the projection")]
     EngramShape,
+    #[error("bad TF_DS_IDX_SPLIT")]
     BadIdxSplit,
+    #[error("arena block limit reached")]
     ArenaFull,
+    /// TF_TP_WORLD other than 2: this build runs tensor parallel over two GPUs.
+    #[error("TF_TP_WORLD: this build runs tensor parallel over two GPUs (world 2, ranks 0-1)")]
+    UnsupportedTopology,
+    /// TF_DS_WAVES: the wave-pipelined path is not in this build.
+    #[error("TF_DS_WAVES is not supported by this build")]
+    UnsupportedWaves,
+    /// TF_RDMA_DEVICES: the RDMA ring is not in this build.
+    #[error("TF_RDMA_DEVICES: the RDMA ring is not supported by this build; use the TP2 TCP link")]
+    UnsupportedRdma,
+    /// A fill chunk that pairs two chunks.
+    #[error("paired fill chunks are not supported by this build")]
+    UnsupportedFillPair,
+    /// A layer compression ratio other than 1 or 2.
+    #[error("layer compression ratio other than 1 or 2 is not supported by this build")]
+    UnsupportedCompressionRatio,
+    /// A window that does not start on the layer's compression-ratio grid.
+    #[error("window start is not a multiple of the layer's compression ratio")]
+    UnalignedWindow,
+    /// Indexed attention over more than 512 key blocks.
+    #[error("indexed attention over more than 512 key blocks is not supported by this build")]
+    UnsupportedIndexBlocks,
+    /// Candidate buckets that are not whole blocks.
+    #[error("candidate buckets that are not whole blocks are not supported by this build")]
+    UnsupportedPaddedCandidates,
+    /// Top-k of a non-power-of-two width.
+    #[error("top-k of a non-power-of-two width is not supported by this build")]
+    UnsupportedTopK,
+    /// Absorbing more than 128 rows.
+    #[error("absorbing more than 128 rows is not supported by this build")]
+    UnsupportedAbsorbRows,
     /// tri_norm's planner refused a shape (draft/round).
-    TriNorm(TriNormError),
+        #[error("norm: {0}")]
+    TriNorm(#[from] TriNormError),
     /// The drafter is not loaded (a checkpoint without DSpark blocks, or `drafts = false`).
+        #[error("no drafter")]
     NoDrafter,
+    #[error("drafter geometry exceeds its fixed tables")]
     DrafterTooLarge,
+    #[error("bad drafter absorb")]
     BadAbsorb,
+    #[error("bad drafter pass")]
     BadDraftPass,
+    #[error("bad stream slot")]
     BadSlot,
+    #[error("draft mismatch")]
     DraftMismatch,
     /// A round's rows or row tables are malformed.
+        #[error("bad round")]
     BadRound,
+    #[error("bad round rows")]
     BadRoundRows,
+    #[error("round mismatch")]
     RoundMismatch,
+    #[error("sequence shorter than the chunk")]
     ShortSequence,
     /// A RoPE table in the kit has fewer rows than the stream's context.
+        #[error("short rope table")]
     ShortRopeTable,
     /// TF_DS_NEIGHBOR_RDMA set to something other than 0 or 1.
+        #[error("bad TF_DS_NEIGHBOR_RDMA mode")]
     BadNeighborMode,
     /// TF_DS_NEIGHBOR_RDMA is for the four-node split only.
+        #[error("TF_DS_NEIGHBOR_RDMA needs four nodes")]
     NotFourNodes,
     /// TF_DS_NEIGHBOR_RDMA does not combine with the stock RDMA devices.
+        #[error("TF_DS_NEIGHBOR_RDMA disallows stock RDMA devices")]
     NeighborDisallowsStockRdma,
     /// A layer needs Engram but no Engram tables are loaded.
+        #[error("no Engram tables")]
     NoEngramTables,
     /// A captured graph was replayed with a different carry state.
+        #[error("graph state mismatch")]
     GraphStateMismatch,
+    #[error("bad prompt chunk")]
     BadChunk,
+    #[error("bad round costs")]
     BadRoundMs,
+    #[error("no compressed token map")]
     NoTokenMap,
+    #[error("bad stream count")]
     BadStreams,
+    #[error("the ranks' settings differ: {0}")]
     SettingsDiffer(String),
+    #[error("no CUDA kernel images")]
     NoKernelImages,
+    #[error("missing vision routing bias")]
     MissingVisionBias,
+    #[error("bad vision routing bias")]
     BadVisionBias,
-    Config(tf_config::ConfigError),
-    Weights(WeightsError),
-    Checkpoint(CheckpointError),
-    RankCache(RankCacheError),
-    Link(LinkError),
-    Vit(VitError),
-    Vision(VisionError),
-    Nccl(cuda_nccl::NcclError),
-}
-
-impl fmt::Display for EngineError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            EngineError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-            EngineError::Ops(e) => write!(f, "{e}"),
-            EngineError::Exact(e) => write!(f, "{e}"),
-            EngineError::Markov(e) => write!(f, "{e}"),
-            EngineError::Prefill(e) => write!(f, "{e}"),
-            EngineError::Exl3Linear(e) => write!(f, "{e}"),
-            EngineError::Exl3Experts(e) => write!(f, "{e}"),
-            EngineError::TopK(e) => write!(f, "top-k: {e}"),
-            EngineError::Attn(e) => write!(f, "attention: {e}"),
-            EngineError::Hc(e) => write!(f, "mHC: {e}"),
-            EngineError::Split(e) => write!(f, "indexer split: {e}"),
-            EngineError::Cublas(e) => write!(f, "{e}"),
-            EngineError::Comm(e) => write!(f, "{e}"),
-            EngineError::EngramIo(e) => write!(f, "{e}"),
-            EngineError::Aot(e) => write!(f, "{e}"),
-            EngineError::Io(e) => write!(f, "I/O error: {e}"),
-            EngineError::ChunkTooLong => write!(f, "chunk exceeds its capacity or a host table"),
-            EngineError::MissingEngramTable => write!(f, "missing Engram table"),
-            EngineError::NotPortedYet => write!(f, "not ported yet"),
-            EngineError::NotADecodeWindow => write!(f, "not a decode window"),
-            EngineError::NoKvSource => write!(f, "no kv source layer"),
-            EngineError::BadView => write!(f, "bad cache view"),
-            EngineError::WindowTooLong => write!(f, "window too long"),
-            EngineError::TooManyStages => write!(f, "too many drafter stages"),
-            EngineError::TooManyRows => write!(f, "too many rows in one AIO gather"),
-            EngineError::TooManyLinears => write!(f, "too many grouped linears"),
-            EngineError::NotAnEngramLayer => write!(f, "not an Engram layer"),
-            EngineError::NoIndexerSelection => write!(f, "no indexer selection"),
-            EngineError::NoImageRoutingBias => write!(f, "no image routing bias"),
-            EngineError::NoCounters => write!(f, "no split-K counters for the linear"),
-            EngineError::NoCandidatePool => write!(f, "no candidate pool"),
-            EngineError::EngramShape => write!(f, "Engram rows do not match the projection"),
-            EngineError::BadIdxSplit => write!(f, "bad TF_DS_IDX_SPLIT"),
-            EngineError::ArenaFull => write!(f, "arena block limit reached"),
-            EngineError::TriNorm(e) => write!(f, "norm: {e}"),
-            EngineError::NoDrafter => write!(f, "no drafter"),
-            EngineError::DrafterTooLarge => write!(f, "drafter geometry exceeds its fixed tables"),
-            EngineError::BadAbsorb => write!(f, "bad drafter absorb"),
-            EngineError::BadDraftPass => write!(f, "bad drafter pass"),
-            EngineError::BadSlot => write!(f, "bad stream slot"),
-            EngineError::DraftMismatch => write!(f, "draft mismatch"),
-            EngineError::BadRound => write!(f, "bad round"),
-            EngineError::BadRoundRows => write!(f, "bad round rows"),
-            EngineError::RoundMismatch => write!(f, "round mismatch"),
-            EngineError::ShortSequence => write!(f, "sequence shorter than the chunk"),
-            EngineError::ShortRopeTable => write!(f, "short rope table"),
-            EngineError::BadNeighborMode => write!(f, "bad TF_DS_NEIGHBOR_RDMA mode"),
-            EngineError::NotFourNodes => write!(f, "TF_DS_NEIGHBOR_RDMA needs four nodes"),
-            EngineError::NeighborDisallowsStockRdma => {
-                write!(f, "TF_DS_NEIGHBOR_RDMA disallows stock RDMA devices")
-            }
-            EngineError::NoEngramTables => write!(f, "no Engram tables"),
-            EngineError::GraphStateMismatch => write!(f, "graph state mismatch"),
-            EngineError::BadChunk => write!(f, "bad prompt chunk"),
-            EngineError::BadRoundMs => write!(f, "bad round costs"),
-            EngineError::NoTokenMap => write!(f, "no compressed token map"),
-            EngineError::BadStreams => write!(f, "bad stream count"),
-            EngineError::SettingsDiffer(m) => write!(f, "the ranks' settings differ: {m}"),
-            EngineError::NoKernelImages => write!(f, "no CUDA kernel images"),
-            EngineError::MissingVisionBias => write!(f, "missing vision routing bias"),
-            EngineError::BadVisionBias => write!(f, "bad vision routing bias"),
-            EngineError::Config(e) => write!(f, "config: {e}"),
-            EngineError::Weights(e) => write!(f, "weights: {e}"),
-            EngineError::Checkpoint(e) => write!(f, "checkpoint: {e}"),
-            EngineError::RankCache(e) => write!(f, "rank cache: {e}"),
-            EngineError::Link(e) => write!(f, "link: {e}"),
-            EngineError::Vit(e) => write!(f, "vision tower: {e}"),
-            EngineError::Vision(e) => write!(f, "vision: {e}"),
-            EngineError::Nccl(e) => write!(f, "NCCL: {e:?}"),
-        }
-    }
-}
-
-impl std::error::Error for EngineError {}
-
-impl From<CudaError> for EngineError {
-    fn from(e: CudaError) -> Self {
-        EngineError::Cuda(e)
-    }
-}
-
-impl From<OpsError> for EngineError {
-    fn from(e: OpsError) -> Self {
-        EngineError::Ops(e)
-    }
-}
-
-impl From<ExactError> for EngineError {
-    fn from(e: ExactError) -> Self {
-        EngineError::Exact(e)
-    }
-}
-
-impl From<MarkovError> for EngineError {
-    fn from(e: MarkovError) -> Self {
-        EngineError::Markov(e)
-    }
-}
-
-impl From<PrefillError> for EngineError {
-    fn from(e: PrefillError) -> Self {
-        EngineError::Prefill(e)
-    }
-}
-
-impl From<Exl3LinearError> for EngineError {
-    fn from(e: Exl3LinearError) -> Self {
-        EngineError::Exl3Linear(e)
-    }
-}
-
-impl From<ExpertsError> for EngineError {
-    fn from(e: ExpertsError) -> Self {
-        EngineError::Exl3Experts(e)
-    }
-}
-
-impl From<TopKError> for EngineError {
-    fn from(e: TopKError) -> Self {
-        EngineError::TopK(e)
-    }
-}
-
-impl From<TriAttnError> for EngineError {
-    fn from(e: TriAttnError) -> Self {
-        EngineError::Attn(e)
-    }
-}
-
-impl From<TriHcError> for EngineError {
-    fn from(e: TriHcError) -> Self {
-        EngineError::Hc(e)
-    }
-}
-
-impl From<SplitError> for EngineError {
-    fn from(e: SplitError) -> Self {
-        EngineError::Split(e)
-    }
-}
-
-impl From<CublasError> for EngineError {
-    fn from(e: CublasError) -> Self {
-        EngineError::Cublas(e)
-    }
-}
-
-impl From<CommError> for EngineError {
-    fn from(e: CommError) -> Self {
-        EngineError::Comm(e)
-    }
-}
-
-impl From<EngramIoError> for EngineError {
-    fn from(e: EngramIoError) -> Self {
-        EngineError::EngramIo(e)
-    }
-}
-
-impl From<AotError> for EngineError {
-    fn from(e: AotError) -> Self {
-        EngineError::Aot(e)
-    }
-}
-
-impl From<std::io::Error> for EngineError {
-    fn from(e: std::io::Error) -> Self {
-        EngineError::Io(e)
-    }
-}
-
-impl From<TriNormError> for EngineError {
-    fn from(e: TriNormError) -> Self {
-        EngineError::TriNorm(e)
-    }
-}
-
-impl From<tf_config::ConfigError> for EngineError {
-    fn from(e: tf_config::ConfigError) -> Self {
-        EngineError::Config(e)
-    }
-}
-
-impl From<WeightsError> for EngineError {
-    fn from(e: WeightsError) -> Self {
-        EngineError::Weights(e)
-    }
-}
-
-impl From<CheckpointError> for EngineError {
-    fn from(e: CheckpointError) -> Self {
-        EngineError::Checkpoint(e)
-    }
-}
-
-impl From<RankCacheError> for EngineError {
-    fn from(e: RankCacheError) -> Self {
-        EngineError::RankCache(e)
-    }
-}
-
-impl From<LinkError> for EngineError {
-    fn from(e: LinkError) -> Self {
-        EngineError::Link(e)
-    }
-}
-
-impl From<VitError> for EngineError {
-    fn from(e: VitError) -> Self {
-        EngineError::Vit(e)
-    }
-}
-
-impl From<VisionError> for EngineError {
-    fn from(e: VisionError) -> Self {
-        EngineError::Vision(e)
-    }
-}
-
-impl From<cuda_nccl::NcclError> for EngineError {
-    fn from(e: cuda_nccl::NcclError) -> Self {
-        EngineError::Nccl(e)
-    }
+    #[error("config: {0}")]
+    Config(#[from] tf_config::ConfigError),
+    #[error("weights: {0}")]
+    Weights(#[from] WeightsError),
+    #[error("checkpoint: {0}")]
+    Checkpoint(#[from] CheckpointError),
+    #[error("rank cache: {0}")]
+    RankCache(#[from] RankCacheError),
+    #[error("link: {0}")]
+    Link(#[from] LinkError),
+    #[error("vision tower: {0}")]
+    Vit(#[from] VitError),
+    #[error("vision: {0}")]
+    Vision(#[from] VisionError),
+    #[error("NCCL: {0:?}")]
+    Nccl(#[from] cuda_nccl::NcclError),
 }

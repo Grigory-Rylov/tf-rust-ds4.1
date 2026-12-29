@@ -101,8 +101,9 @@ pub struct Scratch {
     pub profile: DevicePtr,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TritonError {
+    #[error("Invalid")]
     Invalid,
 }
 

@@ -16,16 +16,10 @@ pub fn validate(spans: &[Span]) -> Result<(), InvalidSpans> {
 }
 
 /// The validation failure returned by [`validate`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
+#[error("invalid decoded spans")]
 pub struct InvalidSpans;
 
-impl std::fmt::Display for InvalidSpans {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid decoded spans")
-    }
-}
-
-impl std::error::Error for InvalidSpans {}
 
 /// Compare canonical interval lists in linear time, clipped to consumed rows before at.
 pub fn equal(a: &[Span], b: &[Span], at: u32) -> bool {

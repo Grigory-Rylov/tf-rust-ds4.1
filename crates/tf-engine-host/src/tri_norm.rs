@@ -14,22 +14,14 @@ pub const ROWMM_RB: usize = 16;
 /// kernels.ROWMM_PARTS_MIN: rowmm_gate's chunk sums from this many rows.
 pub const ROWMM_PARTS_MIN: usize = 1;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriNormError {
+    #[error("at most two rotations are supported")]
     TooManyRotations,
+    #[error("row width exceeds 2048")]
     RowTooWide,
 }
 
-impl std::fmt::Display for TriNormError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TriNormError::TooManyRotations => write!(f, "at most two rotations are supported"),
-            TriNormError::RowTooWide => write!(f, "row width exceeds 2048"),
-        }
-    }
-}
-
-impl std::error::Error for TriNormError {}
 
 fn ci(name: &str, v: usize) -> Const {
     aot_key::ci(name, v as i64)

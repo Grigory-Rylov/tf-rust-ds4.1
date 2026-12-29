@@ -12,10 +12,13 @@ pub struct Lane {
     pub clusters: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaneError {
+    #[error("FormatMismatch")]
     FormatMismatch,
+    #[error("EpilogueNotBuilt")]
     EpilogueNotBuilt,
+    #[error("Invalid")]
     Invalid,
 }
 

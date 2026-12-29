@@ -6,6 +6,7 @@ license = "Apache-2.0"
 description = "Rust port of TensorFold's DeepSeek-V4.1-Flash config and CSA2 topology (Zig: families/deepseek_v41/config.zig)"
 
 [dependencies]
+thiserror = "2"
 tf-json = { path = "../tf-json" }
 serde = { version = "1", features = ["derive"] }
 

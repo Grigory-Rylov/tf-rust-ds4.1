@@ -6,6 +6,7 @@ license = "Apache-2.0"
 description = "Rust port of TensorFold's DeepSeek-V4.1 tokenizer (Zig: core/tokenizer + families/deepseek_v41/serve/tokenizer.zig)"
 
 [dependencies]
+thiserror = "2"
 serde_json = { version = "1", features = ["preserve_order"] }
 
 [dev-dependencies]

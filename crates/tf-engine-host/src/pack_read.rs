@@ -27,13 +27,19 @@ pub fn fits(bytes: usize) -> usize {
     bytes - 2 * ALIGNMENT
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum PackReadError {
+    #[error("ShortRead")]
     ShortRead,
+    #[error("EndOfFile")]
     EndOfFile,
+    #[error("ReadFailed")]
     ReadFailed,
+    #[error("BufferTooSmall")]
     BufferTooSmall,
+    #[error("FileNotFound")]
     FileNotFound,
+    #[error("{0}")]
     Io(String),
 }
 

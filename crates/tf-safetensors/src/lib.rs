@@ -128,13 +128,19 @@ impl DType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum SafetensorsError {
+    #[error("BadSafetensors")]
     BadSafetensors,
+    #[error("UnsupportedDType")]
     UnsupportedDType,
+    #[error("RankTooHigh")]
     RankTooHigh,
+    #[error("OverlappingTensors")]
     OverlappingTensors,
+    #[error("{0}")]
     Json(String),
+    #[error("{0}")]
     Io(String),
 }
 
@@ -440,3 +446,6 @@ impl Metadata {
         })
     }
 }
+/// The crate's single error type.
+pub type EngineError = SafetensorsError;
+

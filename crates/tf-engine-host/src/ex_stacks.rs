@@ -5,18 +5,13 @@ use std::collections::HashMap;
 
 use crate::environment::{self, Env, EnvError};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum ExStacksError {
-    Environment(EnvError),
+    #[error("{0}")]
+    Environment(#[from] EnvError),
+    #[error("LengthMismatch")]
     LengthMismatch,
 }
-
-impl From<EnvError> for ExStacksError {
-    fn from(e: EnvError) -> Self {
-        ExStacksError::Environment(e)
-    }
-}
-
 pub type Result<T> = std::result::Result<T, ExStacksError>;
 
 pub fn enabled<E: Env + ?Sized>(get: &E) -> Result<bool> {

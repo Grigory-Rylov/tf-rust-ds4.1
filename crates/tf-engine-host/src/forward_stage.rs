@@ -6,11 +6,15 @@ use crate::stage_range::{Rank, MAX_WINDOW};
 pub const RESIDUAL_WORDS_PER_ROW: usize = 20480;
 pub const PREMIX_WORDS_PER_ROW: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForwardStageError {
+    #[error("WrongModelRange")]
     WrongModelRange,
+    #[error("BadWindow")]
     BadWindow,
+    #[error("BadStageBuffers")]
     BadStageBuffers,
+    #[error("BadStageCacheShape")]
     BadStageCacheShape,
 }
 

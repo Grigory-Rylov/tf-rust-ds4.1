@@ -49,9 +49,11 @@ fn vector_ok(width: usize, ptrs: &[u64]) -> bool {
     vector_width(width) && aligned(ptrs)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NormError {
+    #[error("Misaligned")]
     Misaligned,
+    #[error("RowShape")]
     RowShape,
 }
 

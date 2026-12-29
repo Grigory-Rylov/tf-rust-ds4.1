@@ -2,7 +2,6 @@
 //! Port of `ref/lanes.zig`'s `follow()`.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::cuda_memory::DeviceBuffer;
@@ -26,43 +25,28 @@ pub struct FollowProf {
     pub forward: AtomicU64,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum FollowError {
+    #[error("no peer link")]
     NoPeer,
+    #[error("bad frame")]
     BadFrame,
+    #[error("bad slot")]
     BadSlot,
+    #[error("out of step")]
     OutOfStep,
+    #[error("bad chunk")]
     BadChunk,
+    #[error("unknown snapshot")]
     UnknownSnapshot,
+    #[error("gpu context failed")]
     GpuContextFailed,
+    #[error("link: {0}")]
     Link(String),
+    #[error("cuda: {0}")]
     Cuda(String),
-    Lanes(LanesError),
-}
-
-impl fmt::Display for FollowError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FollowError::NoPeer => f.write_str("no peer link"),
-            FollowError::BadFrame => f.write_str("bad frame"),
-            FollowError::BadSlot => f.write_str("bad slot"),
-            FollowError::OutOfStep => f.write_str("out of step"),
-            FollowError::BadChunk => f.write_str("bad chunk"),
-            FollowError::UnknownSnapshot => f.write_str("unknown snapshot"),
-            FollowError::GpuContextFailed => f.write_str("gpu context failed"),
-            FollowError::Link(s) => write!(f, "link: {s}"),
-            FollowError::Cuda(s) => write!(f, "cuda: {s}"),
-            FollowError::Lanes(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl std::error::Error for FollowError {}
-
-impl From<LanesError> for FollowError {
-    fn from(e: LanesError) -> Self {
-        FollowError::Lanes(e)
-    }
+    #[error("{0}")]
+    Lanes(#[from] LanesError),
 }
 
 /// A primitive this rank refused: rank 0 runs the same one on the same inputs and refuses it at the same step, so

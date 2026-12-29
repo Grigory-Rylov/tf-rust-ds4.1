@@ -6,10 +6,13 @@ use tf_json::Value;
 
 use crate::environment;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KnobError {
+    #[error("BadTable")]
     BadTable,
+    #[error("InvalidEnvironment")]
     InvalidEnvironment,
+    #[error("Io")]
     Io,
 }
 

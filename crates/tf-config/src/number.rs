@@ -2,11 +2,15 @@
 
 use tf_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NumError {
+    #[error("BadConfig")]
     BadConfig,
+    #[error("InvalidCharacter")]
     InvalidCharacter,
+    #[error("InvalidNumber")]
     InvalidNumber,
+    #[error("Overflow")]
     Overflow,
 }
 

@@ -9,6 +9,7 @@ name = "tensorfold-native"
 path = "src/main.rs"
 
 [dependencies]
+thiserror = "2"
 tf-config = { path = "../tf-config" }
 tf-engine-host = { path = "../tf-engine-host" }
 tf-lane-host = { path = "../tf-lane-host" }

@@ -35,8 +35,9 @@ pub const FRONT_END: u32 = 32;
 pub const MAX_CONTEXT: u32 = 1_048_576;
 pub const MAX_WINDOW: u32 = 128;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StageError {
+    #[error("UnsupportedStageCheckpoint")]
     UnsupportedStageCheckpoint,
 }
 

@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
@@ -29,50 +28,42 @@ const O_NOFOLLOW: i32 = 0x100;
 const O_NOFOLLOW: i32 = 0o400000;
 
 /// The errors the rows store and its files return (Zig's ad-hoc error tags).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum RowsError {
+    #[error("rows unsupported")]
     RowsUnsupported,
+    #[error("rows layout")]
     RowsLayout,
+    #[error("rows read")]
     RowsRead,
+    #[error("rows write")]
     RowsWrite,
+    #[error("rows dir")]
     RowsDir,
+    #[error("rows missing")]
     RowsMissing,
+    #[error("rows hash")]
     RowsHash,
+    #[error("rows stage")]
     RowsStage,
+    #[error("not whole")]
     NotWhole,
+    #[error("daily budget spent")]
     DailyBudgetSpent,
+    #[error("over cap")]
     OverCap,
+    #[error("under free disk floor")]
     UnderFreeDiskFloor,
+    #[error("pooled ring")]
     PooledRing,
+    #[error("too many groups")]
     TooManyGroups,
+    #[error("image differs")]
     ImageDiffers,
+    #[error("{0}")]
     Callback(String),
 }
 
-impl fmt::Display for RowsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RowsError::RowsUnsupported => f.write_str("rows unsupported"),
-            RowsError::RowsLayout => f.write_str("rows layout"),
-            RowsError::RowsRead => f.write_str("rows read"),
-            RowsError::RowsWrite => f.write_str("rows write"),
-            RowsError::RowsDir => f.write_str("rows dir"),
-            RowsError::RowsMissing => f.write_str("rows missing"),
-            RowsError::RowsHash => f.write_str("rows hash"),
-            RowsError::RowsStage => f.write_str("rows stage"),
-            RowsError::NotWhole => f.write_str("not whole"),
-            RowsError::DailyBudgetSpent => f.write_str("daily budget spent"),
-            RowsError::OverCap => f.write_str("over cap"),
-            RowsError::UnderFreeDiskFloor => f.write_str("under free disk floor"),
-            RowsError::PooledRing => f.write_str("pooled ring"),
-            RowsError::TooManyGroups => f.write_str("too many groups"),
-            RowsError::ImageDiffers => f.write_str("image differs"),
-            RowsError::Callback(s) => f.write_str(s),
-        }
-    }
-}
-
-impl std::error::Error for RowsError {}
 
 impl From<BoxError> for RowsError {
     fn from(err: BoxError) -> Self {

@@ -39,10 +39,13 @@ pub struct DestroyDumb {
     pub handle: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CarveoutRequestError {
+    #[error("InvalidCharacter")]
     InvalidCharacter,
+    #[error("Overflow")]
     Overflow,
+    #[error("CarveoutTooSmall")]
     CarveoutTooSmall,
 }
 

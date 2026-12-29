@@ -40,12 +40,17 @@ pub enum RedOp {
     Avg = 4,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NcclError {
+    #[error("LibraryUnavailable")]
     LibraryUnavailable,
+    #[error("{0}")]
     MissingSymbol(&'static str),
+    #[error("NcclFailed")]
     NcclFailed,
+    #[error("NoCommId")]
     NoCommId,
+    #[error("BadWorld")]
     BadWorld,
 }
 

@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+thiserror = "2"
 tf-engine-host = { path = "../tf-engine-host" }
 sha2 = "0.10"
 tf-json = { path = "../tf-json" }

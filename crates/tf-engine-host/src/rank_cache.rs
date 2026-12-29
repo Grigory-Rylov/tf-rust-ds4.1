@@ -84,30 +84,22 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum RankCacheError {
+    #[error("bad rank cache file")]
     BadRankCache,
+    #[error("unsupported rank cache dtype")]
     UnsupportedDType,
+    #[error("non-ASCII rank cache key")]
     NonAsciiKey,
+    #[error("no rank cache file for this rank")]
     NoRankCache,
+    #[error("several rank cache files for this rank")]
     SeveralRankCaches,
+    #[error("rank cache I/O error")]
     Io,
 }
 
-impl std::fmt::Display for RankCacheError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            RankCacheError::BadRankCache => "bad rank cache file",
-            RankCacheError::UnsupportedDType => "unsupported rank cache dtype",
-            RankCacheError::NonAsciiKey => "non-ASCII rank cache key",
-            RankCacheError::NoRankCache => "no rank cache file for this rank",
-            RankCacheError::SeveralRankCaches => "several rank cache files for this rank",
-            RankCacheError::Io => "rank cache I/O error",
-        })
-    }
-}
-
-impl std::error::Error for RankCacheError {}
 
 #[derive(Clone, Debug)]
 pub struct Index {

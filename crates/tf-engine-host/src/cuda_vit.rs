@@ -26,9 +26,11 @@ pub enum Act {
     Relu2 = 3,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VitError {
+    #[error("RowShape")]
     RowShape,
+    #[error("UnsupportedShape")]
     UnsupportedShape,
 }
 

@@ -21,50 +21,39 @@ pub const UPLOAD_CHUNK: usize = 64 << 20;
 /// The dense EXL3 widths the CUDA block kernels instantiate (`cuda/qlinear/exl3_block_dense.zig`).
 pub const LINEAR_K2S: [u32; 11] = [2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum CudaWeightError {
-    Config(tf_config::ConfigError),
-    Pack(PackError),
+    #[error("{0}")]
+    Config(#[from] tf_config::ConfigError),
+    #[error("{0}")]
+    Pack(#[from] PackError),
+    #[error("UnsupportedCudaCodebook")]
     UnsupportedCudaCodebook,
+    #[error("UnsupportedCudaWidth")]
     UnsupportedCudaWidth,
+    #[error("UnsupportedCudaExpertWidth")]
     UnsupportedCudaExpertWidth,
+    #[error("UnclaimedTensor")]
     UnclaimedTensor,
+    #[error("InvalidExperts")]
     InvalidExperts,
-    ExStacks(ExStacksError),
-    Partition(PartitionError),
+    #[error("{0}")]
+    ExStacks(#[from] ExStacksError),
+    #[error("{0}")]
+    Partition(#[from] PartitionError),
+    #[error("UploadPoisoned")]
     UploadPoisoned,
+    #[error("WrongDriver")]
     WrongDriver,
+    #[error("DuplicateWeight")]
     DuplicateWeight,
+    #[error("Overflow")]
     Overflow,
+    #[error("InvalidUploadChunk")]
     InvalidUploadChunk,
+    #[error("{0}")]
     Device(String),
-}
-
-impl From<ExStacksError> for CudaWeightError {
-    fn from(e: ExStacksError) -> Self {
-        CudaWeightError::ExStacks(e)
-    }
-}
-
-impl From<PartitionError> for CudaWeightError {
-    fn from(e: PartitionError) -> Self {
-        CudaWeightError::Partition(e)
-    }
-}
-
-impl From<PackError> for CudaWeightError {
-    fn from(e: PackError) -> Self {
-        CudaWeightError::Pack(e)
-    }
-}
-
-impl From<tf_config::ConfigError> for CudaWeightError {
-    fn from(e: tf_config::ConfigError) -> Self {
-        CudaWeightError::Config(e)
-    }
-}
-
-pub type Result<T> = std::result::Result<T, CudaWeightError>;
+}pub type Result<T> = std::result::Result<T, CudaWeightError>;
 
 /// `cuda.exl3.variantIndex`: every instantiation of `exl3_linear.cu`, in the kernel table's order.
 pub fn exl3_variant_index(halves: u32, codebook: Codebook, warps: u32) -> Option<usize> {

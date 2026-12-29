@@ -6,4 +6,5 @@ license = "Apache-2.0"
 description = "Rust port of TensorFold DeepSeek-V4.1 Engram host core (hash, layout, sharding, row quantization)"
 
 [dependencies]
+thiserror = "2"
 sha2 = "0.10"

@@ -8,14 +8,21 @@ use std::ptr::addr_of_mut;
 
 use crate::cuda_abi::{self, Api, Device, Result as CudaResult};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CudaError {
+    #[error("DriverUnavailable")]
     DriverUnavailable,
+    #[error("MissingSymbol")]
     MissingSymbol,
+    #[error("CudaFailed")]
     CudaFailed,
+    #[error("OutOfDeviceMemory")]
     OutOfDeviceMemory,
+    #[error("NotReady")]
     NotReady,
+    #[error("NotFound")]
     NotFound,
+    #[error("Invalid")]
     Invalid,
 }
 

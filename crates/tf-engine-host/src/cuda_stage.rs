@@ -9,27 +9,17 @@ use crate::pack::Pack;
 use crate::plan::{self, Plan, PlanError};
 use crate::stage_range::{self, Range, Rank, FRONT_END, MAX_CONTEXT, MAX_WINDOW};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum CudaStageError {
+    #[error("UnsupportedCudaStage")]
     UnsupportedCudaStage,
+    #[error("StageNeedsPagedKv")]
     StageNeedsPagedKv,
-    Environment(EnvError),
-    Plan(PlanError),
-}
-
-impl From<EnvError> for CudaStageError {
-    fn from(e: EnvError) -> Self {
-        CudaStageError::Environment(e)
-    }
-}
-
-impl From<PlanError> for CudaStageError {
-    fn from(e: PlanError) -> Self {
-        CudaStageError::Plan(e)
-    }
-}
-
-pub type Result<T> = std::result::Result<T, CudaStageError>;
+    #[error("{0}")]
+    Environment(#[from] EnvError),
+    #[error("{0}")]
+    Plan(#[from] PlanError),
+}pub type Result<T> = std::result::Result<T, CudaStageError>;
 
 /// The subset of `cuda_model.Options` the stage helpers read.
 #[derive(Clone, Debug, PartialEq)]

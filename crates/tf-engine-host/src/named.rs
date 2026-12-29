@@ -166,35 +166,21 @@ pub fn rule(suffix: &str) -> Option<Rule> {
     })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum NamedError {
-    Pack(PackError),
-    Stage(StageError),
-    Partition(PartitionError),
+    #[error("{0}")]
+    Pack(#[from] PackError),
+    #[error("{0}")]
+    Stage(#[from] StageError),
+    #[error("{0}")]
+    Partition(#[from] PartitionError),
+    #[error("UnexpectedTensor")]
     UnexpectedTensor,
+    #[error("UnnamedNative")]
     UnnamedNative,
+    #[error("EngramHalf")]
     EngramHalf,
-}
-
-impl From<PackError> for NamedError {
-    fn from(e: PackError) -> Self {
-        NamedError::Pack(e)
-    }
-}
-
-impl From<StageError> for NamedError {
-    fn from(e: StageError) -> Self {
-        NamedError::Stage(e)
-    }
-}
-
-impl From<PartitionError> for NamedError {
-    fn from(e: PartitionError) -> Self {
-        NamedError::Partition(e)
-    }
-}
-
-/// The capture's name of a block group (AttnW / MoEW / EngramW fields).
+}/// The capture's name of a block group (AttnW / MoEW / EngramW fields).
 fn group_field(g: &plan::GroupPlan, first_group: u32) -> Result<String, NamedError> {
     Ok(match g.proj {
         Proj::WqA => "attn.wq_a".to_string(),

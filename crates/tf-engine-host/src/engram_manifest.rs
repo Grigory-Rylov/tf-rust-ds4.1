@@ -18,31 +18,25 @@ pub const FILENAME: &str = "engram-manifest.json";
 pub const TMP_NAME: &str = ".engram-manifest.json.tmp";
 const FORMAT_NAME: &str = "dsv41-engram-manifest";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum EngramManifestError {
+    #[error("EngramManifestBad")]
     EngramManifestBad,
+    #[error("EngramManifestMissing")]
     EngramManifestMissing,
+    #[error("EngramShardCorrupt")]
     EngramShardCorrupt,
+    #[error("EngramSampleMismatch")]
     EngramSampleMismatch,
+    #[error("EngramSourceMismatch")]
     EngramSourceMismatch,
-    Pack(PackError),
-    EngramPack(EngramPackError),
+    #[error("{0}")]
+    Pack(#[from] PackError),
+    #[error("{0}")]
+    EngramPack(#[from] EngramPackError),
+    #[error("{0}")]
     Io(String),
-}
-
-impl From<PackError> for EngramManifestError {
-    fn from(e: PackError) -> Self {
-        EngramManifestError::Pack(e)
-    }
-}
-
-impl From<EngramPackError> for EngramManifestError {
-    fn from(e: EngramPackError) -> Self {
-        EngramManifestError::EngramPack(e)
-    }
-}
-
-/// One source tensor of a release's Engram table: where its bytes live, as the packer read them.
+}/// One source tensor of a release's Engram table: where its bytes live, as the packer read them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
     pub name: String,

@@ -1,8 +1,9 @@
 //! Remap tree grammar masks to the chain rows selected by the resolver.
 //! Mirrors `target_masks.zig`.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaskError {
+    #[error("InvalidGrammarMasks")]
     InvalidGrammarMasks,
 }
 

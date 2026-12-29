@@ -5,10 +5,13 @@ pub const CONFIG_LIMIT: usize = 1 << 24;
 pub const DEPTH_LIMIT: usize = 64;
 pub const ITEM_LIMIT: usize = 1 << 24;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PreparedJsonError {
+    #[error("PreparedJsonTooLarge")]
     PreparedJsonTooLarge,
+    #[error("PreparedJsonTooDeep")]
     PreparedJsonTooDeep,
+    #[error("BadPreparedManifest")]
     BadPreparedManifest,
 }
 

@@ -218,9 +218,11 @@ pub fn dense_groups(jobs: &[DenseJob]) -> Vec<[u32; 2]> {
     out
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exlr8Error {
+    #[error("InvalidRows")]
     InvalidRows,
+    #[error("InvalidJobs")]
     InvalidJobs,
 }
 

@@ -512,7 +512,8 @@ impl Drafter {
         }
         let keep = n.min(pool.ring);
         if keep > 128 {
-            return Err(not_ported()); // main_proj's prompt GEMM (the served lane's replay keeps 128 rows)
+            // main_proj's prompt GEMM (the served lane's replay keeps 128 rows)
+            return Err(EngineError::UnsupportedAbsorbRows);
         }
         let first = start + n - keep;
         let mut pos = [0i64; MAX_ABSORB * 9];
@@ -686,7 +687,7 @@ impl Drafter {
             || q0.len() != n_streams
             || slots.len() != n_streams
         {
-            return Err(not_ported());
+            return Err(EngineError::BadDraftPass);
         }
         if steps == 0 || steps > n {
             return Err(EngineError::BadDraftPass);
@@ -1236,11 +1237,6 @@ impl Drafter {
 /// `rows + i * max_rows * 8`: the i-th of the pass's index rows (Drafter.row).
 fn row_at(rows: u64, i: usize) -> u64 {
     rows + (i * MAX_ROWS * 8) as u64
-}
-
-/// `EngineError::NotPortedYet` for a request that reaches a path the port lacks.
-fn not_ported() -> EngineError {
-    EngineError::NotPortedYet
 }
 
 #[cfg(test)]

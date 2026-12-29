@@ -56,18 +56,29 @@ pub enum Projection {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum ProjectionError {
+    #[error("{0}")]
     Pack(PackError),
-    Layout(Exl3LayoutError),
+    #[error("{0}")]
+    Layout(#[from] Exl3LayoutError),
+    #[error("UnsupportedDenseProjection")]
     UnsupportedDenseProjection,
+    #[error("UnsupportedPackedScales")]
     UnsupportedPackedScales,
+    #[error("UnsupportedProjection")]
     UnsupportedProjection,
+    #[error("AmbiguousScales")]
     AmbiguousScales,
+    #[error("BadScales")]
     BadScales,
+    #[error("MissingTensor")]
     MissingTensor,
+    #[error("BadTrellis")]
     BadTrellis,
+    #[error("UnsupportedBias")]
     UnsupportedBias,
+    #[error("BadMarker")]
     BadMarker,
 }
 
@@ -80,13 +91,6 @@ impl From<PackError> for ProjectionError {
         }
     }
 }
-
-impl From<Exl3LayoutError> for ProjectionError {
-    fn from(e: Exl3LayoutError) -> Self {
-        ProjectionError::Layout(e)
-    }
-}
-
 impl Projection {
     /// CUDA's current rank image executes only trellises with F16 scales. Refuse after shared admission.
     pub fn cuda_group(&self) -> Result<Group, ProjectionError> {

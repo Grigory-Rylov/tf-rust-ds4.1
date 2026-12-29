@@ -3,7 +3,6 @@
 //! Mirrors `checkpoint.zig`.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::fs::{self, File};
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -12,25 +11,26 @@ use tf_safetensors::{header_size, parse_header, DType as TfDType, MAX_RANK};
 
 use crate::rank_cache::DType;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum CheckpointError {
+    #[error("BadKey")]
     BadKey,
+    #[error("BadSafetensors")]
     BadSafetensors,
+    #[error("MissingTensor")]
     MissingTensor,
+    #[error("UnsupportedDType")]
     UnsupportedDType,
+    #[error("UnsupportedConversion")]
     UnsupportedConversion,
+    #[error("BadSize")]
     BadSize,
+    #[error("DuplicateTensor")]
     DuplicateTensor,
+    #[error("Io")]
     Io,
 }
 
-impl fmt::Display for CheckpointError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self)
-    }
-}
-
-impl std::error::Error for CheckpointError {}
 
 impl From<tf_safetensors::SafetensorsError> for CheckpointError {
     fn from(e: tf_safetensors::SafetensorsError) -> Self {

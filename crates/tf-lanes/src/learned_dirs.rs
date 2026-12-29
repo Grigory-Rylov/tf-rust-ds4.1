@@ -1,28 +1,19 @@
 //! Bounded-name learned directories: both ranks plan the same identity deletions before either writes.
 
 use std::ffi::{c_char, c_int, c_void, CString};
-use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    #[error("learned directory read failed")]
     LearnedDirectoryRead,
+    #[error("learned directory holds an unexpected entry type")]
     LearnedDirectoryType,
+    #[error("learned unlink failed")]
     LearnedUnlink,
+    #[error("learned size overflow")]
     Overflow,
 }
 
-impl fmt::Display for Error {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Error::LearnedDirectoryRead => write!(f, "learned directory read failed"),
-            Error::LearnedDirectoryType => write!(f, "learned directory holds an unexpected entry type"),
-            Error::LearnedUnlink => write!(f, "learned unlink failed"),
-            Error::Overflow => write!(f, "learned size overflow"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
 
 const DT_DIR: u8 = 4;
 const DT_REG: u8 = 8;

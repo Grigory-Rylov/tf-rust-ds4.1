@@ -157,3 +157,5 @@ pub mod weights;
 pub mod wyhash;
 pub mod prompt_plan;
 pub mod qmmf;
+
+pub use engine::EngineError;

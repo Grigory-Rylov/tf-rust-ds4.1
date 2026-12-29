@@ -73,3 +73,13 @@ mod tests {
         assert!(!t.is_special(999));
     }
 }
+
+/// The crate's single error type: every module error converts into it.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Tokenizer(#[from] tokenizer::TokenizerError),
+    #[error(transparent)]
+    Load(#[from] tokenizer::LoadError),
+}
+

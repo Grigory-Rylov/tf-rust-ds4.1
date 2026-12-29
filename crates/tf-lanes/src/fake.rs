@@ -4,7 +4,6 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::fmt;
 use std::sync::atomic::Ordering;
 
 use crate::accept;
@@ -56,42 +55,34 @@ pub fn row_at(history: &[u32], pick: u32, count: u8) -> Row {
 }
 
 /// Errors the fake raises for its ad-hoc Zig error tags.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FakeError {
+    #[error("position mismatch")]
     PositionMismatch,
+    #[error("sampling refused")]
     SamplingRefused,
+    #[error("context full")]
     ContextFull,
+    #[error("lane memory")]
     LaneMemory,
+    #[error("cancelled")]
     Cancelled,
+    #[error("yielded")]
     Yielded,
+    #[error("gpu failed")]
     GpuFailed,
+    #[error("not at mark")]
     NotAtMark,
+    #[error("no allowed token")]
     NoAllowedToken,
+    #[error("not held")]
     NotHeld,
+    #[error("rows not held")]
     RowsNotHeld,
+    #[error("unknown stream")]
     UnknownStream,
 }
 
-impl fmt::Display for FakeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            FakeError::PositionMismatch => "position mismatch",
-            FakeError::SamplingRefused => "sampling refused",
-            FakeError::ContextFull => "context full",
-            FakeError::LaneMemory => "lane memory",
-            FakeError::Cancelled => "cancelled",
-            FakeError::Yielded => "yielded",
-            FakeError::GpuFailed => "gpu failed",
-            FakeError::NotAtMark => "not at mark",
-            FakeError::NoAllowedToken => "no allowed token",
-            FakeError::NotHeld => "not held",
-            FakeError::RowsNotHeld => "rows not held",
-            FakeError::UnknownStream => "unknown stream",
-        })
-    }
-}
-
-impl std::error::Error for FakeError {}
 
 /// Which vtable the fake stands for: `Whole` (Zig `backend()`), `Stepped` (`stepped()`) or `SteppedOne`
 /// (`steppedOne()`, `prefill_one`).

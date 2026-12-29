@@ -3,19 +3,15 @@
 use crate::pack::{Pack, PackError, Span};
 use crate::plan::{ExpertsForm, ExpertsPlan, Form, GroupPlan};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum StageError {
-    Pack(PackError),
+    #[error("{0}")]
+    Pack(#[from] PackError),
+    #[error("UnexpectedTensor")]
     UnexpectedTensor,
+    #[error("UnexpectedShape")]
     UnexpectedShape,
 }
-
-impl From<PackError> for StageError {
-    fn from(e: PackError) -> Self {
-        StageError::Pack(e)
-    }
-}
-
 fn span(s: crate::exl3_layout::Span) -> Span {
     Span {
         offset: s.offset,

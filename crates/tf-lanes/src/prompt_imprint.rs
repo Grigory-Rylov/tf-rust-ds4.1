@@ -34,28 +34,20 @@ const VERSION: u32 = 2;
 const HEAD: usize = 9; // a record's words before its tokens: magic, version, key (2), at, token and start counts, bytes (2)
 
 /// Failures from the imprint's file operations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    #[error("imprint read failed")]
     ImprintRead,
+    #[error("imprint write failed")]
     ImprintWrite,
+    #[error("imprint write already pending")]
     ImprintPending,
+    #[error("imprint directory failed")]
     ImprintDir,
+    #[error("imprint unlink failed")]
     ImprintUnlink,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Error::ImprintRead => f.write_str("imprint read failed"),
-            Error::ImprintWrite => f.write_str("imprint write failed"),
-            Error::ImprintPending => f.write_str("imprint write already pending"),
-            Error::ImprintDir => f.write_str("imprint directory failed"),
-            Error::ImprintUnlink => f.write_str("imprint unlink failed"),
-        }
-    }
-}
-
-impl std::error::Error for Error {}
 
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x100;

@@ -2,7 +2,6 @@
 //! request) and a stream's grammar walk.
 
 use std::ffi::CString;
-use std::fmt;
 use std::os::raw::{c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -172,26 +171,18 @@ impl Kind {
 }
 
 /// The grammar errors the walk and the library wrapper report.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GrammarError {
+    #[error("no grammar library")]
     NoGrammarLibrary,
+    #[error("grammar setup failed")]
     GrammarSetup,
+    #[error("grammar rejected")]
     Grammar,
+    #[error("grammar dead end")]
     GrammarDeadEnd,
 }
 
-impl fmt::Display for GrammarError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            GrammarError::NoGrammarLibrary => f.write_str("no grammar library"),
-            GrammarError::GrammarSetup => f.write_str("grammar setup failed"),
-            GrammarError::Grammar => f.write_str("grammar rejected"),
-            GrammarError::GrammarDeadEnd => f.write_str("grammar dead end"),
-        }
-    }
-}
-
-impl std::error::Error for GrammarError {}
 
 /// One tokenizer's grammar compiler; compiled grammars are cached by their text (xgrammar's cache).
 pub struct Compiler {

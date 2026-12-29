@@ -10,8 +10,6 @@
 //! the served selection over the whole row.
 //! Mirrors `families/dsv41/idx_split.zig`.
 
-use std::fmt;
-
 use crate::cuda_runtime::Stream;
 use crate::ops::{Ops, OpsError};
 use crate::tri::{self, Tri, TritonLaunch};
@@ -55,43 +53,14 @@ pub fn node_keys(k: IndexK, c0: usize, id: usize) -> IndexK {
 }
 
 /// A split's failure: the node's columns are fewer than k, or a launch/top-k step failed.
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum SplitError {
+    #[error("split too narrow")]
     SplitTooNarrow,
-    Ops(OpsError),
-    TopK(TopKError),
-}
-
-impl fmt::Display for SplitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            SplitError::SplitTooNarrow => write!(f, "split too narrow"),
-            SplitError::Ops(e) => write!(f, "{e}"),
-            SplitError::TopK(e) => write!(f, "top-k: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for SplitError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            SplitError::SplitTooNarrow => None,
-            SplitError::Ops(e) => Some(e),
-            SplitError::TopK(e) => Some(e.as_ref()),
-        }
-    }
-}
-
-impl From<OpsError> for SplitError {
-    fn from(e: OpsError) -> Self {
-        SplitError::Ops(e)
-    }
-}
-
-impl From<TopKError> for SplitError {
-    fn from(e: TopKError) -> Self {
-        SplitError::TopK(e)
-    }
+    #[error("{0}")]
+    Ops(#[from] OpsError),
+    #[error("top-k: {0}")]
+    TopK(#[from] TopKError),
 }
 
 /// A node's part of a chunk's rows (q [rows, IH, ID] fp4_qd's bytes, w [rows, IH], vis [rows] the node's: nodeVis):

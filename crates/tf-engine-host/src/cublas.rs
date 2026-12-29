@@ -6,7 +6,6 @@
 //! Mirrors `families/dsv41/cublas.zig`.
 
 use std::ffi::{c_int, c_void, CString};
-use std::fmt;
 use std::ptr::null_mut;
 
 use crate::cuda_abi::Stream;
@@ -36,24 +35,16 @@ pub const COMPUTE_32F: c_int = 68;
 /// cublasGemmAlgo_t: CUBLAS_GEMM_DEFAULT_TENSOR_OP.
 pub const GEMM_DEFAULT_TENSOR_OP: c_int = 99;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum CublasError {
+    #[error("cuBLAS library unavailable")]
     LibraryUnavailable,
+    #[error("cuBLAS symbol {0} missing")]
     MissingSymbol(String),
+    #[error("cuBLAS status {0}")]
     CublasFailed(Status),
 }
 
-impl fmt::Display for CublasError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CublasError::LibraryUnavailable => write!(f, "cuBLAS library unavailable"),
-            CublasError::MissingSymbol(name) => write!(f, "cuBLAS symbol {name} missing"),
-            CublasError::CublasFailed(s) => write!(f, "cuBLAS status {s}"),
-        }
-    }
-}
-
-impl std::error::Error for CublasError {}
 
 type FnCreate = unsafe extern "C" fn(*mut Handle) -> Status;
 type FnDestroy = unsafe extern "C" fn(Handle) -> Status;

@@ -26,13 +26,19 @@ pub enum Kind {
     FillSwitch = 10,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LanesError {
+    #[error("BadRoundMs")]
     BadRoundMs,
+    #[error("BadNumber")]
     BadNumber,
+    #[error("ShortFrame")]
     ShortFrame,
+    #[error("RowWidth")]
     RowWidth,
+    #[error("NoAllowedToken")]
     NoAllowedToken,
+    #[error("EmptyRow")]
     EmptyRow,
 }
 

@@ -51,8 +51,9 @@ pub struct Matched {
     pub scopes: Scopes,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyStoreError {
+    #[error("KeyFile")]
     KeyFile,
 }
 

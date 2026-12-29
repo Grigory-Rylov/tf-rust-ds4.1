@@ -3,7 +3,6 @@
 //! loader keeps it. Every device tensor is listed by the Python engine's name for digests against its weights.
 //! Mirrors `weights.zig`.
 
-use std::fmt;
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -25,32 +24,40 @@ pub const MAX_SPAN: u64 = 4 << 30;
 /// The size of one direct read within such a stretch.
 pub const SPAN_PIECE: usize = 64 << 20;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum WeightsError {
+    #[error("MissingEntry")]
     MissingEntry,
+    #[error("MissingTensor")]
     MissingTensor,
+    #[error("BadSize")]
     BadSize,
+    #[error("ShortRead")]
     ShortRead,
+    #[error("UnexpectedTensor")]
     UnexpectedTensor,
+    #[error("UnexpectedShape")]
     UnexpectedShape,
+    #[error("NoRestHere")]
     NoRestHere,
+    #[error("UnsupportedDType")]
     UnsupportedDType,
+    #[error("UnsupportedConversion")]
     UnsupportedConversion,
+    #[error("BadKey")]
     BadKey,
+    #[error("BadSafetensors")]
     BadSafetensors,
+    #[error("DuplicateTensor")]
     DuplicateTensor,
+    #[error("BadDraftLayers")]
     BadDraftLayers,
+    #[error("Cuda(#[from] {0:?})")]
     Cuda(CudaError),
+    #[error("Io")]
     Io,
 }
 
-impl fmt::Display for WeightsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self)
-    }
-}
-
-impl std::error::Error for WeightsError {}
 
 impl From<checkpoint::CheckpointError> for WeightsError {
     fn from(e: checkpoint::CheckpointError) -> Self {
@@ -77,13 +84,6 @@ impl From<WantError> for WeightsError {
         }
     }
 }
-
-impl From<CudaError> for WeightsError {
-    fn from(e: CudaError) -> Self {
-        WeightsError::Cuda(e)
-    }
-}
-
 impl From<pack_read::PackReadError> for WeightsError {
     fn from(e: pack_read::PackReadError) -> Self {
         match e {

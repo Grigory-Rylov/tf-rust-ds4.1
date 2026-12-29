@@ -12,7 +12,9 @@
 //! TP2 only: the four-node 2D split (`round2d.zig`, `exl3_experts2d.zig`) and the parity split (`usePar` / `rd.par`)
 //! are not ported. The non-2D branch is taken everywhere: NCCL all-gathers, `exl3_experts::decode` and the plain
 //! `wo_a` / `wo_b` rotations. Not yet: compress ratios other than 1 and 2, the indexer's all-scanned path past 512
-//! keys, the padded candidate path, and the scores' non-power-of-two top-k; those return `EngineError::NotPortedYet`.
+//! keys, the padded candidate path, and the scores' non-power-of-two top-k; those are refused with
+//! `EngineError::UnsupportedCompressionRatio`, `UnsupportedIndexBlocks`, `UnsupportedPaddedCandidates` and
+//! `UnsupportedTopK`.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -576,10 +578,6 @@ fn rope_of(e: &Engine<'_>, lay: &Layer) -> Rope {
     }
 }
 
-fn not_ported() -> EngineError {
-    EngineError::NotPortedYet
-}
-
 /// _attention2 with _kv_idx (kv_done: q_kv_norm wrote the window KV), the served switches, xh none (hc_rot off): the
 /// layer's attention partial pa [R, D] fp32 from its mixed rows x.
 #[allow(clippy::too_many_arguments)]
@@ -834,7 +832,7 @@ fn attention<'a>(
                 );
                 e.run_triton(&l)?;
             } else {
-                return Err(not_ported());
+                return Err(EngineError::UnsupportedCompressionRatio);
             }
             sh.kv_layer = Some(li);
             let ctarget = rd.g(if ratio == 1 {
@@ -915,7 +913,7 @@ fn attention<'a>(
             // topk_indices of every scanned key is 0 .. nb - 1 whatever the scores, then the visible mask (on the
             // device: no host round trip in the round)
             if nb > 512 {
-                return Err(not_ported());
+                return Err(EngineError::UnsupportedIndexBlocks);
             }
             e.ops.iota_vis(e.s, vis, rd.cidx, nb, r)?;
             rd.kk = nb;
@@ -1116,7 +1114,8 @@ fn attention<'a>(
                     rd.has_cblk = true;
                 } else {
                     if nb % cb != 0 {
-                        return Err(not_ported()); // _candidates' padded path (buckets are whole blocks)
+                        // _candidates' padded path (buckets are whole blocks)
+                        return Err(EngineError::UnsupportedPaddedCandidates);
                     }
                     e.ops.cand_fast(
                         e.s,
@@ -1161,7 +1160,7 @@ fn attention<'a>(
                 }
             } else {
                 // the scores' topk_indices path (a top-k of no power of two)
-                return Err(not_ported());
+                return Err(EngineError::UnsupportedTopK);
             }
             rd.kk = kk;
         }
@@ -1713,7 +1712,7 @@ fn stretch<'a>(
             e.gather_f32(rd.ek, rd.ekg, r * ew.n as usize)?;
             Probe::check(probe, Point::EngramGather, l_idx, rd.ekg)?;
             if e.world != 2 {
-                return Err(not_ported());
+                return Err(EngineError::UnsupportedTopology);
             }
             e.ops
                 .add2_bf16(e.s, rd.ekg, rd.ekg + (r * en * 4) as u64, rd.ekv, r * en)?;

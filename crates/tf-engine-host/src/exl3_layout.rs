@@ -20,12 +20,17 @@ pub fn from_marker(v: u32) -> Result<Codebook, Exl3LayoutError> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Exl3LayoutError {
+    #[error("BadTrellis")]
     BadTrellis,
+    #[error("UnknownCodebookMarker")]
     UnknownCodebookMarker,
+    #[error("SplitNotOnBlocks")]
     SplitNotOnBlocks,
+    #[error("NoExperts")]
     NoExperts,
+    #[error("ExpertShapesDiffer")]
     ExpertShapesDiffer,
 }
 

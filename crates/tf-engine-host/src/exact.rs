@@ -4,7 +4,6 @@
 //! head weights and the DSpark taps' mean over the streams.
 //! Mirrors `exact.zig`.
 
-use std::fmt;
 
 use crate::cuda_abi::Dim3;
 use crate::cuda_driver::{CudaError, Driver};
@@ -42,29 +41,14 @@ pub fn index_scale(idx_dim: usize, idx_heads: usize) -> f32 {
     v as f32
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum ExactError {
+    #[error("unsupported shape")]
     UnsupportedShape,
+    #[error("missing kernel symbol {name}")]
     MissingFunction { name: String },
-    Cuda(CudaError),
-}
-
-impl fmt::Display for ExactError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ExactError::UnsupportedShape => write!(f, "unsupported shape"),
-            ExactError::MissingFunction { name } => write!(f, "missing kernel symbol {name}"),
-            ExactError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-        }
-    }
-}
-
-impl std::error::Error for ExactError {}
-
-impl From<CudaError> for ExactError {
-    fn from(value: CudaError) -> Self {
-        ExactError::Cuda(value)
-    }
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
 }
 
 pub const RMS_NORM_FN: &str = "tf_ds_rms_norm_kernel";

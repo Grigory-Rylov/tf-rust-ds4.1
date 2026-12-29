@@ -24,20 +24,33 @@ pub const MAGIC: &[u8; 8] = b"TFDSV41P";
 pub const VERSION: u32 = 2;
 pub const PAGE: u64 = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum PreparedError {
+    #[error("{0}")]
     Io(String),
+    #[error("NotFound")]
     NotFound,
-    Environment(EnvError),
+    #[error("{0}")]
+    Environment(#[from] EnvError),
+    #[error("CheckpointChanged")]
     CheckpointChanged,
+    #[error("BadEntry")]
     BadEntry,
+    #[error("BadMagic")]
     BadMagic,
+    #[error("BadVersion")]
     BadVersion,
+    #[error("Truncated")]
     Truncated,
+    #[error("DigestMismatch")]
     DigestMismatch,
+    #[error("ShortRead")]
     ShortRead,
-    Partition(PartitionError),
-    Shard(ShardError),
+    #[error("{0}")]
+    Partition(#[from] PartitionError),
+    #[error("{0}")]
+    Shard(#[from] ShardError),
+    #[error("PreparedEntryVerificationFailed")]
     PreparedEntryVerificationFailed,
 }
 
@@ -49,27 +62,7 @@ impl From<io::Error> for PreparedError {
             PreparedError::Io(e.to_string())
         }
     }
-}
-
-impl From<EnvError> for PreparedError {
-    fn from(e: EnvError) -> Self {
-        PreparedError::Environment(e)
-    }
-}
-
-impl From<PartitionError> for PreparedError {
-    fn from(e: PartitionError) -> Self {
-        PreparedError::Partition(e)
-    }
-}
-
-impl From<ShardError> for PreparedError {
-    fn from(e: ShardError) -> Self {
-        PreparedError::Shard(e)
-    }
-}
-
-/// What the images depend on besides the pack's bytes.
+}/// What the images depend on besides the pack's bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Key {
     pub rank: u32,

@@ -2,7 +2,6 @@
 //!
 //! Mirrors `zig/src/families/deepseek_v41/config.zig`, `config_number.zig`, `checkpoint_metadata.zig`.
 
-use std::fmt;
 use std::path::Path;
 
 use tf_json::{Object, Value};
@@ -14,28 +13,32 @@ pub use engine_config::{EngineConfig, EngineConfigError, ServedK};
 
 pub use number::{number_text, unsigned_u32, unsigned_u64, NumError};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
+    #[error("BadConfig")]
     BadConfig,
+    #[error("UnsupportedScoring")]
     UnsupportedScoring,
+    #[error("UnsupportedArchitecture")]
     UnsupportedArchitecture,
+    #[error("UnsupportedCacheLayout")]
     UnsupportedCacheLayout,
+    #[error("UnsupportedCheckpoint")]
     UnsupportedCheckpoint,
+    #[error("MissingField")]
     MissingField,
+    #[error("ConfigListTooLong")]
     ConfigListTooLong,
+    #[error("InvalidCharacter")]
     InvalidCharacter,
+    #[error("InvalidNumber")]
     InvalidNumber,
+    #[error("Overflow")]
     Overflow,
+    #[error("Io")]
     Io,
 }
 
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}", self)
-    }
-}
-
-impl std::error::Error for ConfigError {}
 
 pub type Result<T, E = ConfigError> = std::result::Result<T, E>;
 
@@ -1134,3 +1137,15 @@ mod tests {
         assert_eq!(c.all_layers(), 10);
     }
 }
+
+/// The crate's single error type: every module error converts into it.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(transparent)]
+    EngineConfig(#[from] EngineConfigError),
+    #[error(transparent)]
+    Number(#[from] NumError),
+}
+

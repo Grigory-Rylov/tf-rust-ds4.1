@@ -7,7 +7,6 @@
 
 use std::collections::HashMap;
 use std::ffi::CString;
-use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
@@ -29,57 +28,49 @@ const O_DIRECT_FLAG: libc::c_int = libc::O_DIRECT;
 const O_DIRECT_FLAG: libc::c_int = 0;
 
 /// Errors of the Engram table reader.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum EngramIoError {
     /// A safetensors header or entry is malformed.
+        #[error("bad safetensors header")]
     BadSafetensors,
     /// A table file or directory could not be opened.
+        #[error("engram table file not found")]
     FileNotFound,
     /// A table entry has a dtype other than F8_E4M3, F8_E5M2, F8_E8M0, U8, I8, BF16, F16 or F32.
+        #[error("unsupported engram table dtype")]
     UnsupportedDType,
     /// A layer's weight and scale rows disagree, or its name has no layer id.
+        #[error("bad engram table")]
     BadEngramTable,
     /// A layer has only one of its weight and scale tables.
+        #[error("missing engram table half")]
     MissingEngramTable,
     /// A direct read's row is wider than the bounce buffer.
+        #[error("engram row too wide")]
     RowTooWide,
     /// The output slices do not match the requested row count and row widths.
+        #[error("engram output size mismatch")]
     BadSize,
     /// The read reached the end of the file before filling the request.
+        #[error("engram read past end of file")]
     EndOfFile,
     /// A read failed or a row id was outside the table.
+        #[error("engram read failed")]
     ReadFailed,
     /// The kernel refused an AIO context.
+        #[error("engram AIO unavailable")]
     AioUnavailable,
     /// An AIO batch would need more reads than the ring holds.
+        #[error("engram AIO batch too large")]
     TooManyRows,
     /// An AIO row id is negative or outside the table.
+        #[error("engram row id out of range")]
     RowOutOfRange,
     /// Any other I/O failure.
+        #[error("engram I/O error: {0}")]
     Io(String),
 }
 
-impl fmt::Display for EngramIoError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            EngramIoError::BadSafetensors => write!(f, "bad safetensors header"),
-            EngramIoError::FileNotFound => write!(f, "engram table file not found"),
-            EngramIoError::UnsupportedDType => write!(f, "unsupported engram table dtype"),
-            EngramIoError::BadEngramTable => write!(f, "bad engram table"),
-            EngramIoError::MissingEngramTable => write!(f, "missing engram table half"),
-            EngramIoError::RowTooWide => write!(f, "engram row too wide"),
-            EngramIoError::BadSize => write!(f, "engram output size mismatch"),
-            EngramIoError::EndOfFile => write!(f, "engram read past end of file"),
-            EngramIoError::ReadFailed => write!(f, "engram read failed"),
-            EngramIoError::AioUnavailable => write!(f, "engram AIO unavailable"),
-            EngramIoError::TooManyRows => write!(f, "engram AIO batch too large"),
-            EngramIoError::RowOutOfRange => write!(f, "engram row id out of range"),
-            EngramIoError::Io(s) => write!(f, "engram I/O error: {s}"),
-        }
-    }
-}
-
-impl std::error::Error for EngramIoError {}
 
 /// One layer's table: `[rows, row_w]` FP8 weights and `[rows, row_s]` E8M0 scales, by file and offset;
 /// `fd_wd` / `fd_sd` the same files through O_DIRECT (-1 where the file system refuses it: the buffered

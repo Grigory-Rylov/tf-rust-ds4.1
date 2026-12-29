@@ -1,20 +1,11 @@
 //! Window rows as chains or trees, the accepted path and tree trimming (Python lane_tree, sanitize_tree).
-use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceptError {
+    #[error("parent after child")]
     ParentAfterChild,
 }
 
-impl fmt::Display for AcceptError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            AcceptError::ParentAfterChild => f.write_str("parent after child"),
-        }
-    }
-}
-
-impl std::error::Error for AcceptError {}
 
 /// Each row's parent row (row 0 is the pending token): a chain when `parents` (drafts' parents) is null.
 pub fn row_parents(rows: usize, parents: Option<&[i32]>) -> Vec<i32> {

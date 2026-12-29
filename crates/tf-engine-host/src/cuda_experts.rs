@@ -50,10 +50,13 @@ pub struct Rows {
     pub slots: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExpertError {
+    #[error("FormatNotLoaded")]
     FormatNotLoaded,
+    #[error("EpilogueNotBuilt")]
     EpilogueNotBuilt,
+    #[error("OptionNotBuilt")]
     OptionNotBuilt,
 }
 

@@ -8,12 +8,17 @@ use crate::rank_wants::Split;
 /// The largest number of rows a decode round runs (round.zig `max_rows`).
 pub const ROUND_ROWS: usize = 64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TwoDError {
+    #[error("UnsupportedWorld")]
     UnsupportedWorld,
+    #[error("NotA2DSplit")]
     NotA2DSplit,
+    #[error("UnequalPartialSplits")]
     UnequalPartialSplits,
+    #[error("UnequalParityParts")]
     UnequalParityParts,
+    #[error("NotFloat4")]
     NotFloat4,
 }
 

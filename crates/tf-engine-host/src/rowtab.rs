@@ -1,7 +1,6 @@
 //! Row mode's per-row metadata: a mixed-slot window padded to a bucket, its per-row values as one int64 device table.
 //! Mirrors `rowtab.zig`.
 
-use std::fmt;
 
 use crate::graphs::ROW_BUCKETS;
 
@@ -43,32 +42,24 @@ pub struct Seg {
     pub rows: u32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowTabError {
+    #[error("no window")]
     NoWindow,
+    #[error("slot appears twice")]
     SlotTwice,
+    #[error("bad segment rows")]
     SegmentRows,
+    #[error("too many rows")]
     TooManyRows,
+    #[error("segment past the limit")]
     PastLimit,
+    #[error("slot out of range")]
     SlotRange,
+    #[error("id count mismatch")]
     IdCount,
 }
 
-impl fmt::Display for RowTabError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            RowTabError::NoWindow => "no window",
-            RowTabError::SlotTwice => "slot appears twice",
-            RowTabError::SegmentRows => "bad segment rows",
-            RowTabError::TooManyRows => "too many rows",
-            RowTabError::PastLimit => "segment past the limit",
-            RowTabError::SlotRange => "slot out of range",
-            RowTabError::IdCount => "id count mismatch",
-        })
-    }
-}
-
-impl std::error::Error for RowTabError {}
 
 /// The smallest bucket of `cap` or fewer rows holding `n` (None: more than the largest).
 pub fn bucket_rows(n: u32, cap: u32) -> Option<u32> {

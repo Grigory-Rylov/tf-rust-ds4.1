@@ -6,7 +6,6 @@
 //! Mirrors `families/dsv41/vision.zig`, with the model's pieces passed as [`VisionDeps`] instead of a pointer to the
 //! Zig `Model`.
 
-use std::fmt;
 use std::path::Path;
 
 use crate::cuda_driver::{CudaError, Driver};
@@ -44,50 +43,20 @@ pub struct VisionDeps<'a> {
     pub image_token: u32,
 }
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum VisionError {
+    #[error("this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors")]
     NoVisionKit,
+    #[error("{0}")]
     BadImage(String),
+    #[error("bad image payload")]
     BadImagePayload,
-    Vit(VitError),
-    Cuda(CudaError),
-    Io(std::io::Error),
-}
-
-impl fmt::Display for VisionError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            VisionError::NoVisionKit => f.write_str("this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors"),
-            VisionError::BadImage(m) => f.write_str(m),
-            VisionError::BadImagePayload => f.write_str("bad image payload"),
-            VisionError::Vit(e) => write!(f, "{e}"),
-            VisionError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-            VisionError::Io(e) => write!(f, "I/O: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for VisionError {}
-
-impl From<VitError> for VisionError {
-    fn from(e: VitError) -> Self {
-        VisionError::Vit(e)
-    }
-}
-
-impl From<CudaError> for VisionError {
-    fn from(e: CudaError) -> Self {
-        VisionError::Cuda(e)
-    }
-}
-
-impl From<std::io::Error> for VisionError {
-    fn from(e: std::io::Error) -> Self {
-        VisionError::Io(e)
-    }
-}
-
-/// A prepared picture: its span's token count and its payload (grid header, then patches).
+    #[error("{0}")]
+    Vit(#[from] VitError),
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error)}/// A prepared picture: its span's token count and its payload (grid header, then patches).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Prepared {
     pub tokens: usize,

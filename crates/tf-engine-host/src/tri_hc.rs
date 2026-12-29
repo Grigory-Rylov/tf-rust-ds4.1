@@ -12,22 +12,14 @@ pub const HC_PF_RB: usize = 8;
 /// kernels.HC_RB: _hc_mix_part's rows a program for windows of 1 to 8 rows.
 pub const HC_RB: [usize; 8] = [1, 2, 3, 2, 3, 2, 4, 4];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriHcError {
+    #[error("posted h_out aliases h")]
     PostedAliasesH,
+    #[error("launch parameter overflows its integer type")]
     Overflow,
 }
 
-impl std::fmt::Display for TriHcError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            TriHcError::PostedAliasesH => write!(f, "posted h_out aliases h"),
-            TriHcError::Overflow => write!(f, "launch parameter overflows its integer type"),
-        }
-    }
-}
-
-impl std::error::Error for TriHcError {}
 
 fn ci(name: &str, v: usize) -> Const {
     aot_key::ci(name, v as i64)

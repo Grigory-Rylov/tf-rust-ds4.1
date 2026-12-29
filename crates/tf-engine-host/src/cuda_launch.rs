@@ -8,8 +8,9 @@ use crate::cuda_abi::{
     self, Dim3, LaunchAttribute, LaunchAttributeId, LaunchAttributeValue, LaunchConfig,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LaunchError {
+    #[error("Invalid")]
     Invalid,
 }
 

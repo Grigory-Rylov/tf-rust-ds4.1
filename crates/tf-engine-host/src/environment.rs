@@ -5,11 +5,15 @@
 
 use crate::environment_rules::RULES;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EnvError {
+    #[error("InvalidEnvironment")]
     InvalidEnvironment,
+    #[error("InvalidCharacter")]
     InvalidCharacter,
+    #[error("BadStallTimeout")]
     BadStallTimeout,
+    #[error("ExperimentalDeepSeekRequired")]
     ExperimentalDeepSeekRequired,
 }
 

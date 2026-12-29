@@ -3,7 +3,6 @@
 //! Mirrors `zig/src/families/deepseek_v41/serve/tokenizer.zig`.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -230,40 +229,19 @@ pub struct Hit {
     pub id: Id,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenizerError {
+    #[error("invalid tokenizer.json")]
     InvalidTokenizer,
 }
 
-impl fmt::Display for TokenizerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "invalid tokenizer.json")
-    }
-}
 
-impl std::error::Error for TokenizerError {}
-
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum LoadError {
-    Io(std::io::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid tokenizer.json")]
     InvalidTokenizer,
-}
-
-impl fmt::Display for LoadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LoadError::Io(e) => write!(f, "io error: {e}"),
-            LoadError::InvalidTokenizer => write!(f, "invalid tokenizer.json"),
-        }
-    }
-}
-
-impl std::error::Error for LoadError {}
-
-impl From<std::io::Error> for LoadError {
-    fn from(e: std::io::Error) -> Self {
-        LoadError::Io(e)
-    }
 }
 
 impl From<TokenizerError> for LoadError {

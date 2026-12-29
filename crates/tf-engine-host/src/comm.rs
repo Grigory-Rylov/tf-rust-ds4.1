@@ -3,7 +3,6 @@
 //! ranks hold the same bits without a broadcast.
 //! Mirrors `families/dsv41/comm.zig`.
 
-use std::fmt;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -67,46 +66,16 @@ pub fn size(dtype: DataType) -> usize {
 }
 
 /// A comm error: NCCL, the rank link, the unique id's framing, or a CUDA copy.
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum CommError {
-    Nccl(NcclError),
-    Link(LinkError),
+    #[error("NCCL error: {0:?}")]
+    Nccl(#[from] NcclError),
+    #[error("link error: {0:?}")]
+    Link(#[from] LinkError),
+    #[error("NCCL unique id is not 128 bytes")]
     BadUniqueId,
-    Cuda(CudaError),
-}
-
-impl fmt::Display for CommError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CommError::Nccl(e) => write!(f, "NCCL error: {e:?}"),
-            CommError::Link(e) => write!(f, "link error: {e:?}"),
-            CommError::BadUniqueId => write!(f, "NCCL unique id is not 128 bytes"),
-            CommError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-        }
-    }
-}
-
-impl std::error::Error for CommError {}
-
-impl From<NcclError> for CommError {
-    fn from(e: NcclError) -> Self {
-        CommError::Nccl(e)
-    }
-}
-
-impl From<LinkError> for CommError {
-    fn from(e: LinkError) -> Self {
-        CommError::Link(e)
-    }
-}
-
-impl From<CudaError> for CommError {
-    fn from(e: CudaError) -> Self {
-        CommError::Cuda(e)
-    }
-}
-
-pub struct Comm {
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError)}pub struct Comm {
     lib: Library,
     comm: cuda_nccl::Comm,
     rank: u32,

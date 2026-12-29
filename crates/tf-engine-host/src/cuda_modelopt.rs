@@ -14,8 +14,9 @@ pub const FP4_WORDS_FN: &str = "tf_pack_fp4_words";
 pub const FP4_SCALES_FN: &str = "tf_pack_fp4_scales";
 pub const FP4_EXPERTS_FN: &str = "tf_pack_fp4_experts";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelOptError {
+    #[error("UnexpectedTensor")]
     UnexpectedTensor,
 }
 

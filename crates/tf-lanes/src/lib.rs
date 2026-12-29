@@ -55,3 +55,39 @@ pub mod rows_write;
 pub mod sampling {
     pub use tf_sampling::lanes::*;
 }
+
+/// The crate's single error type: every module error converts into it.
+#[derive(Debug, thiserror::Error)]
+pub enum EngineError {
+    #[error(transparent)]
+    Accept(#[from] accept::AcceptError),
+    #[error(transparent)]
+    Backend(#[from] backend::BackendError),
+    #[error(transparent)]
+    Config(#[from] config::ConfigError),
+    #[error(transparent)]
+    Drafted(#[from] drafted::DraftedError),
+    #[error(transparent)]
+    Event(#[from] events::EventError),
+    #[error(transparent)]
+    Fake(#[from] fake::FakeError),
+    #[error(transparent)]
+    Grammar(#[from] grammar::GrammarError),
+    #[error(transparent)]
+    LearnedDirs(#[from] learned_dirs::Error),
+    #[error(transparent)]
+    PromptImprint(#[from] prompt_imprint::Error),
+    #[error(transparent)]
+    Proposer(#[from] proposer::ProposerError),
+    #[error(transparent)]
+    Store(#[from] recall_store::StoreError),
+    #[error(transparent)]
+    Recorder(#[from] recorder::RecorderError),
+    #[error(transparent)]
+    Rows(#[from] rows_store::RowsError),
+    #[error(transparent)]
+    Prepare(#[from] stream::PrepareError),
+    #[error(transparent)]
+    Stream(#[from] stream::StreamError),
+}
+

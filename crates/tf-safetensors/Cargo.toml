@@ -6,4 +6,5 @@ license = "Apache-2.0"
 description = "Rust port of TensorFold's safetensors header index (core/safetensors.zig): dtypes, shapes, byte ranges, overlap refusal"
 
 [dependencies]
+thiserror = "2"
 tf-json = { path = "../tf-json" }

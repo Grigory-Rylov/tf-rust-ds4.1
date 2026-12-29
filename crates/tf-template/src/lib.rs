@@ -12,18 +12,12 @@ pub use constants::*;
 
 pub const DEFAULT_BUDGET: u8 = 75;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    #[error("refused")]
     Refused,
 }
 
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "refused")
-    }
-}
-
-impl std::error::Error for Error {}
 
 /// A refusal's message (HTTP 400), set when `render` returns `Err(Error::Refused)`.
 #[derive(Clone, Debug, Default)]
@@ -1101,3 +1095,6 @@ mod tests {
         assert!(in_span(fake_user_pos, fake_user_pos + USER.len()));
     }
 }
+/// The crate's single error type.
+pub type EngineError = Error;
+

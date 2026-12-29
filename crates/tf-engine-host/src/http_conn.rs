@@ -1,7 +1,6 @@
 //! Bounded HTTP/1.1 request head and body parsing, as the Python server and `http_conn.zig`/`http_body.zig` refuse them.
 //! Pure in-memory slice; socket transport is layered on top.
 
-use std::fmt;
 
 pub const MAX_LINE: usize = 65536;
 pub const MAX_HEADERS: usize = 100;
@@ -41,24 +40,13 @@ impl RequestHead {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
+#[error("{} {}", .code, .message.as_deref().unwrap_or_else(|| reason(*.code)))]
 pub struct HeadRefusal {
     pub code: u16,
     pub message: Option<String>,
     pub explain: Option<String>,
 }
-
-impl fmt::Display for HeadRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let phrase = self
-            .message
-            .as_deref()
-            .unwrap_or_else(|| reason(self.code));
-        write!(f, "{} {}", self.code, phrase)
-    }
-}
-
-impl std::error::Error for HeadRefusal {}
 
 fn refusal(
     code: u16,
@@ -471,18 +459,11 @@ fn parse_header_block(mut rest: &[u8]) -> Result<Vec<Header>, HeadRefusal> {
     Ok(headers)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
+#[error("{message}")]
 pub struct BodyRefusal {
     pub message: String,
 }
-
-impl fmt::Display for BodyRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for BodyRefusal {}
 
 fn body_refusal(message: impl Into<String>) -> BodyRefusal {
     BodyRefusal {

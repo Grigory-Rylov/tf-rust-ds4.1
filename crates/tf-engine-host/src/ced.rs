@@ -18,10 +18,13 @@ pub const TAG_FAST: u32 = 1 << 8;
 /// with the CED field (replay mode index << 4): replay entries never resume full ones
 pub const TAG: u32 = TAG_FAST | (1 << 4);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CedError {
+    #[error("NoDecoder")]
     NoDecoder,
+    #[error("EngramInDecoder")]
     EngramInDecoder,
+    #[error("StashGap")]
     StashGap,
 }
 

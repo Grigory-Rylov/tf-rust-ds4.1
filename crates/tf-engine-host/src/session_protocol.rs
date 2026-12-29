@@ -16,10 +16,13 @@ pub fn image_wire(images: bool, bias: bool) -> [i64; 2] {
     ]
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionProtocolError {
+    #[error("BadSessionProtocolRank")]
     BadSessionProtocolRank,
+    #[error("SessionProtocolMismatch")]
     SessionProtocolMismatch,
+    #[error("Io")]
     Io,
 }
 

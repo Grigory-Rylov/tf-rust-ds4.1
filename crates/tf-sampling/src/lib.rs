@@ -17,3 +17,6 @@ pub use serve::{
     accept, candidate_count, id_of, is_nucleus, key, value_of, Candidates, Pick, Picker, Row,
     MARGIN, NUCLEUS_COUNT,
 };
+/// The crate's single error type.
+pub type EngineError = lanes::SamplingError;
+

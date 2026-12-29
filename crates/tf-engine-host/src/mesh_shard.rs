@@ -170,28 +170,29 @@ impl Range {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    #[error("BadGroup")]
     BadGroup,
+    #[error("NotOnUnits")]
     NotOnUnits,
+    #[error("EmptyShare")]
     EmptyShare,
+    #[error("Uneven")]
     Uneven,
+    #[error("ReplicaMismatch")]
     ReplicaMismatch,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WeightsError {
-    Shard(Error),
+    #[error("{0}")]
+    Shard(#[from] Error),
+    #[error("BadWeights")]
     BadWeights,
+    #[error("NotPowerOfTwo")]
     NotPowerOfTwo,
 }
-
-impl From<Error> for WeightsError {
-    fn from(e: Error) -> Self {
-        WeightsError::Shard(e)
-    }
-}
-
 pub const MAX_WORLD: usize = 256;
 
 /// The rank's range of `extent` elements under equal weights.

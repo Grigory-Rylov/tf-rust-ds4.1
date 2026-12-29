@@ -8,7 +8,6 @@
 //! Mirrors `families/dsv41/vit.zig`.
 
 use std::ffi::{c_int, c_ulonglong, c_void};
-use std::fmt;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -94,88 +93,34 @@ impl Probe {
     }
 }
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum VitError {
+    #[error("vit: model.safetensors.index.json has no weight_map")]
     NoWeightMap,
+    #[error("vit: a vision tensor is missing")]
     MissingVisionTensor,
+    #[error("vit: image span exceeds 4096 tokens")]
     SpanTooLong,
+    #[error("vit: kernel symbol {0} missing")]
     MissingKernel(String),
+    #[error("vit: shape overflows the kernel's 32-bit fields")]
     Overflow,
-    Io(std::io::Error),
+    #[error("vit: I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("vit: JSON error: {0}")]
     Json(String),
-    Safetensors(SafetensorsError),
-    Cuda(CudaError),
-    Cublas(CublasError),
-    CublasLt(CublasLtError),
-    Exact(ExactError),
-    Fmha(FmhaError),
-}
-
-impl fmt::Display for VitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            VitError::NoWeightMap => f.write_str("vit: model.safetensors.index.json has no weight_map"),
-            VitError::MissingVisionTensor => f.write_str("vit: a vision tensor is missing"),
-            VitError::SpanTooLong => f.write_str("vit: image span exceeds 4096 tokens"),
-            VitError::MissingKernel(n) => write!(f, "vit: kernel symbol {n} missing"),
-            VitError::Overflow => f.write_str("vit: shape overflows the kernel's 32-bit fields"),
-            VitError::Io(e) => write!(f, "vit: I/O error: {e}"),
-            VitError::Json(e) => write!(f, "vit: JSON error: {e}"),
-            VitError::Safetensors(e) => write!(f, "vit: safetensors error: {e:?}"),
-            VitError::Cuda(e) => write!(f, "vit: CUDA error: {e:?}"),
-            VitError::Cublas(e) => write!(f, "vit: cuBLAS error: {e}"),
-            VitError::CublasLt(e) => write!(f, "vit: {e}"),
-            VitError::Exact(e) => write!(f, "vit: {e}"),
-            VitError::Fmha(e) => write!(f, "vit: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for VitError {}
-
-impl From<std::io::Error> for VitError {
-    fn from(value: std::io::Error) -> Self {
-        VitError::Io(value)
-    }
-}
-
-impl From<SafetensorsError> for VitError {
-    fn from(value: SafetensorsError) -> Self {
-        VitError::Safetensors(value)
-    }
-}
-
-impl From<CudaError> for VitError {
-    fn from(value: CudaError) -> Self {
-        VitError::Cuda(value)
-    }
-}
-
-impl From<CublasError> for VitError {
-    fn from(value: CublasError) -> Self {
-        VitError::Cublas(value)
-    }
-}
-
-impl From<CublasLtError> for VitError {
-    fn from(value: CublasLtError) -> Self {
-        VitError::CublasLt(value)
-    }
-}
-
-impl From<ExactError> for VitError {
-    fn from(value: ExactError) -> Self {
-        VitError::Exact(value)
-    }
-}
-
-impl From<FmhaError> for VitError {
-    fn from(value: FmhaError) -> Self {
-        VitError::Fmha(value)
-    }
-}
-
-/// Round `x` up to a multiple of `a` (a power of two; 0 stays 0).
+    #[error("vit: safetensors error: {0:?}")]
+    Safetensors(#[from] SafetensorsError),
+    #[error("vit: CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
+    #[error("vit: cuBLAS error: {0}")]
+    Cublas(#[from] CublasError),
+    #[error("vit: {0}")]
+    CublasLt(#[from] CublasLtError),
+    #[error("vit: {0}")]
+    Exact(#[from] ExactError),
+    #[error("vit: {0}")]
+    Fmha(#[from] FmhaError)}/// Round `x` up to a multiple of `a` (a power of two; 0 stays 0).
 pub fn align_up(x: usize, a: usize) -> usize {
     x.div_ceil(a) * a
 }

@@ -1,7 +1,6 @@
 //! Drafter training data from serving: each committed row's token, position and tapped features, files per stream.
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, CString};
-use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -49,39 +48,17 @@ fn create_in_dir(dir: &File, name: &str, flags: c_int) -> std::io::Result<File> 
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum RecorderError {
+    #[error("path already exists")]
     PathAlreadyExists,
+    #[error("no features")]
     NoFeatures,
-    Io(std::io::Error),
-    Backend(BoxError),
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Backend(#[from] BoxError),
 }
-
-impl fmt::Display for RecorderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            RecorderError::PathAlreadyExists => f.write_str("path already exists"),
-            RecorderError::NoFeatures => f.write_str("no features"),
-            RecorderError::Io(e) => write!(f, "{e}"),
-            RecorderError::Backend(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl std::error::Error for RecorderError {}
-
-impl From<std::io::Error> for RecorderError {
-    fn from(e: std::io::Error) -> Self {
-        RecorderError::Io(e)
-    }
-}
-
-impl From<BoxError> for RecorderError {
-    fn from(e: BoxError) -> Self {
-        RecorderError::Backend(e)
-    }
-}
-
 /// What the recorder keeps of a stream it writes.
 pub struct Open {
     base: String, // the files' path without the extension

@@ -14,7 +14,7 @@
 //! parity split). Those fields do not exist in this port; the non-2D branch is taken (NCCL all-gathers, the plain
 //! `hc_post_rs` / `engram_gate` path), and `e.world` is TP2's world. Not yet: ring mode's verify windows, a pool that
 //! leaves blocks out, a chunk starting inside a compressor group, and Engram sums over more than two ranks; those
-//! return `EngineError::NotPortedYet`.
+//! are refused with `EngineError::UnalignedWindow`, `UnsupportedCompressionRatio` and `UnsupportedTopology`.
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1642,7 +1642,8 @@ fn kv_source_update(
     let r = lay.ratio as usize;
     let cwkv = lay.comp_wkv.ok_or(EngineError::NoKvSource)?;
     if start % r != 0 {
-        return Err(not_ported()); // the group's earlier rows from the positional store
+        // the group's earlier rows from the positional store
+        return Err(EngineError::UnalignedWindow);
     }
     let full = n / r;
     if r == 1 {
@@ -1650,7 +1651,7 @@ fn kv_source_update(
         e.exact.rms_norm(e.s, ch.lat2, hd, lay.comp_norm, ch.lat, hd, n, hd, c.eps)?;
     } else {
         if r != 2 {
-            return Err(not_ported());
+            return Err(EngineError::UnsupportedCompressionRatio);
         }
         mm(e, ch, &cwkv, ch.x, c.hidden as usize, ch.kvc, OutType::Fp32, hd)?;
         let wgate = lay.comp_wgate.ok_or(EngineError::NoKvSource)?;
@@ -2671,7 +2672,8 @@ pub fn engram_apply(
         eh.p_x += d;
     }
     if e.world != 2 {
-        return Err(not_ported()); // Comm.sum of more ranks: acc += g[r]
+        // Comm.sum of more ranks: acc += g[r]
+        return Err(EngineError::UnsupportedTopology);
     }
     e.ops
         .add2_bf16(e.s, ch.ekg, ch.ekg + (n * en * 4) as u64, ch.kv, n * en)?;
@@ -2941,11 +2943,6 @@ pub fn head(e: &Engine<'_>, ch: &mut Chunk) -> Result<(), EngineError> {
 pub fn end_layer(ch: &mut Chunk) {
     ch.pending = true;
     std::mem::swap(&mut ch.pre, &mut ch.pre_f);
-}
-
-/// `EngineError::NotPortedYet` for a request that reaches a path the port lacks.
-fn not_ported() -> EngineError {
-    EngineError::NotPortedYet
 }
 
 #[cfg(test)]

@@ -8,8 +8,9 @@ use crate::exl3_layout::Group;
 use crate::names::{self, ExpertProj, NativeSpec, Store};
 use crate::pack::Info;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GeometryError {
+    #[error("BadPreparedManifest")]
     BadPreparedManifest,
 }
 

@@ -1,7 +1,6 @@
 //! Native DeepSeek-V4.1 engine host settings, refusal messages and rank-cache sizing.
 //! Mirrors the pure parts of `native.zig`, plus the constants/flags `model.zig` and `lanes.zig` expose.
 
-use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
@@ -28,40 +27,66 @@ pub const PROMPT_ROWS: u32 = 4096;
 pub const WAVE_ROWS: usize = 2048;
 pub const RING_BYTES: usize = 4456448;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeError {
-    NotPortedYet,
+    #[error("UnsupportedWorld")]
+    UnsupportedWorld,
+    #[error("NoMaster")]
     NoMaster,
+    #[error("BadMaster")]
     BadMaster,
+    #[error("BadWorld")]
     BadWorld,
+    #[error("BadRank")]
     BadRank,
+    #[error("BadPort")]
     BadPort,
+    #[error("BadArena")]
     BadArena,
+    #[error("BadWindow")]
     BadWindow,
+    #[error("NoRankCache")]
     NoRankCache,
+    #[error("SeveralRankCaches")]
     SeveralRankCaches,
+    #[error("NoKit")]
     NoKit,
+    #[error("BadRoundRows")]
     BadRoundRows,
+    #[error("BadRoundMs")]
     BadRoundMs,
+    #[error("BadStreams")]
     BadStreams,
+    #[error("BadFixK")]
     BadFixK,
+    #[error("BadFill")]
     BadFill,
+    #[error("BadPassRows")]
     BadPassRows,
+    #[error("BadNeighborMode")]
     BadNeighborMode,
+    #[error("BadIdxSplit")]
     BadIdxSplit,
+    #[error("BadAddress")]
     BadAddress,
+    #[error("NoRdmaKernels")]
     NoRdmaKernels,
+    #[error("NoFreeSlot")]
     NoFreeSlot,
+    #[error("SettingsDiffer")]
     SettingsDiffer,
+    #[error("ContextFull")]
     ContextFull,
+    #[error("PromptTooLong")]
     PromptTooLong,
+    #[error("NoVisionKit")]
     NoVisionKit,
 }
 
 /// A request or a start the native engine refuses, in words; None when it is not one of its own.
 pub fn explain(err: NativeError) -> Option<&'static str> {
     Some(match err {
-        NativeError::NotPortedYet => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs or the four nodes of the 2D split: set TF_TP_WORLD=2 or 4",
+        NativeError::UnsupportedWorld => "the native DeepSeek-V4.1 engine runs tensor parallel over two GPUs: set TF_TP_WORLD=2",
         NativeError::NoMaster | NativeError::BadMaster => "set TF_TP_MASTER to rank 0's fabric address (rank 1: tf-dsv41-lanes MODEL CACHE 1 2 MASTER PORT KIT; ranks 1-3 of four: ... G 4 ...)",
         NativeError::NoRdmaKernels => "TF_RDMA_DEVICES at world 4 needs TF_DS_RDMA_KERNELS (rdma_gather.cu's fatbin) in a build without the kernel images",
         NativeError::NoRankCache => "set TF_DS_RANK_CACHE to the lane's per-rank weight files",
@@ -104,7 +129,7 @@ pub fn parse_ip(text: &str) -> Result<[u8; 4], NativeError> {
 fn native_error(e: EngineConfigError) -> NativeError {
     match e {
         EngineConfigError::BadWorld => NativeError::BadWorld,
-        EngineConfigError::UnsupportedWorld => NativeError::NotPortedYet,
+        EngineConfigError::UnsupportedWorld => NativeError::UnsupportedWorld,
         EngineConfigError::BadRank => NativeError::BadRank,
         EngineConfigError::BadPort => NativeError::BadPort,
         EngineConfigError::BadArena => NativeError::BadArena,
@@ -328,46 +353,16 @@ pub fn weight_bytes(get: impl Fn(&str) -> Option<String>) -> u64 {
 }
 
 /// Why the native engine refused to open.
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum OpenError {
-    Native(NativeError),
+    #[error("{0:?}")]
+    Native(#[from] NativeError),
+    #[error("{0}")]
     Cuda(String),
-    Model(EngineError),
-    Follow(crate::lanes_follow::FollowError),
-}
-
-impl fmt::Display for OpenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            OpenError::Native(e) => write!(f, "{e:?}"),
-            OpenError::Cuda(s) => write!(f, "{s}"),
-            OpenError::Model(e) => write!(f, "{e}"),
-            OpenError::Follow(e) => write!(f, "follow: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for OpenError {}
-
-impl From<NativeError> for OpenError {
-    fn from(e: NativeError) -> Self {
-        OpenError::Native(e)
-    }
-}
-
-impl From<EngineError> for OpenError {
-    fn from(e: EngineError) -> Self {
-        OpenError::Model(e)
-    }
-}
-
-impl From<crate::lanes_follow::FollowError> for OpenError {
-    fn from(e: crate::lanes_follow::FollowError) -> Self {
-        OpenError::Follow(e)
-    }
-}
-
-/// The rank's model and the backend over it (what `open` hands the server, freed by `deinit`).
+    #[error("{0}")]
+    Model(#[from] EngineError),
+    #[error("follow: {0}")]
+    Follow(#[from] crate::lanes_follow::FollowError)}/// The rank's model and the backend over it (what `open` hands the server, freed by `deinit`).
 ///
 /// Field order matters: `m` drops before `_driver`, so the model's `&'static Driver` never outlives its owner.
 pub struct State {
@@ -610,7 +605,7 @@ mod tests {
         assert_eq!(explain(NativeError::BadAddress), None);
         assert_eq!(explain(NativeError::BadWorld), None);
         for err in [
-            NativeError::NotPortedYet,
+            NativeError::UnsupportedWorld,
             NativeError::NoRdmaKernels,
             NativeError::NoRankCache,
             NativeError::NoKit,
@@ -655,8 +650,8 @@ mod tests {
         let overrides = env(&[
             ("TF_TP_MASTER", "10.1.2.3"),
             ("TF_TP_PORT", "1234"),
-            ("TF_TP_WORLD", "4"),
-            ("TF_TP_RANK", "3"),
+            ("TF_TP_WORLD", "2"),
+            ("TF_TP_RANK", "1"),
             ("TF_DS_RANK_CACHE", "/cache"),
             ("TF_DS_KIT", "/kit"),
             ("TF_DS_ARENA_GIB", "2"),
@@ -695,8 +690,8 @@ mod tests {
             &overrides,
         )
         .unwrap();
-        assert_eq!(model.world, 4);
-        assert_eq!(model.rank, 3);
+        assert_eq!(model.world, 2);
+        assert_eq!(model.rank, 1);
         assert_eq!(model.port, 1234);
         assert_eq!(model.aot_dir.as_deref(), Some("/kernels"));
         assert_eq!(model.engram_dir.as_deref(), Some("/engram"));
@@ -744,7 +739,7 @@ mod tests {
         let opts = Options::new(8192, true);
         assert_eq!(
             parse_open_env("/m", None, opts, base(&[("TF_TP_WORLD", "3")])).unwrap_err(),
-            NativeError::NotPortedYet
+            NativeError::UnsupportedWorld
         );
         assert_eq!(
             parse_open_env("/m", None, opts, base(&[("TF_DS_WINDOW", "4096")])).unwrap_err(),
@@ -833,15 +828,15 @@ mod tests {
         );
         assert_eq!(
             parse_open_env("/m", None, opts, base(Some("4"), Some("4"))).unwrap_err(),
-            NativeError::BadRank
+            NativeError::UnsupportedWorld
         );
         assert_eq!(
             parse_open_env("/m", None, opts, base(Some("x"), None)).unwrap_err(),
             NativeError::BadRank
         );
         assert_eq!(
-            parse_open_env("/m", None, opts, base(Some("1"), Some("4"))).unwrap().0.rank,
-            1
+            parse_open_env("/m", None, opts, base(Some("1"), Some("4"))).unwrap_err(),
+            NativeError::UnsupportedWorld
         );
         assert!(explain(NativeError::BadRank).unwrap().contains("TF_TP_RANK"));
     }

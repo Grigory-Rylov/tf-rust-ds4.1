@@ -18,24 +18,16 @@ pub const EPS: f32 = 1e-6;
 pub const THETA: f32 = 10000.0;
 pub const SPAN_SYMBOL: &str = "tf_ds_vspan_kernel";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VitError {
+    #[error("vit: empty image span")]
     EmptySpan,
+    #[error("vit: image span exceeds 4096 tokens")]
     SpanTooLong,
+    #[error("vit: shape overflows the kernel's 32-bit fields")]
     Overflow,
 }
 
-impl std::fmt::Display for VitError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            VitError::EmptySpan => f.write_str("vit: empty image span"),
-            VitError::SpanTooLong => f.write_str("vit: image span exceeds 4096 tokens"),
-            VitError::Overflow => f.write_str("vit: shape overflows the kernel's 32-bit fields"),
-        }
-    }
-}
-
-impl std::error::Error for VitError {}
 
 /// Blocks of `threads` for `count` items: ceil, and 0 for 0.
 pub fn blocks_for(count: usize, threads: usize) -> u32 {

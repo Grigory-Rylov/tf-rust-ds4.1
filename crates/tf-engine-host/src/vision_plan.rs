@@ -138,24 +138,16 @@ impl PayloadGrid {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VisionPlanError {
+    #[error("bad image payload: shorter than the grid header")]
     TooShort,
+    #[error("bad image payload: length does not match the grid")]
     BadLength,
+    #[error("bad image payload: span exceeds the limit")]
     SpanTooLarge,
 }
 
-impl std::fmt::Display for VisionPlanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            VisionPlanError::TooShort => f.write_str("bad image payload: shorter than the grid header"),
-            VisionPlanError::BadLength => f.write_str("bad image payload: length does not match the grid"),
-            VisionPlanError::SpanTooLarge => f.write_str("bad image payload: span exceeds the limit"),
-        }
-    }
-}
-
-impl std::error::Error for VisionPlanError {}
 
 #[cfg(test)]
 mod tests {

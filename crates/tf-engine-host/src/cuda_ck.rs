@@ -60,10 +60,13 @@ pub struct Layer {
     pub dims: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CkError {
+    #[error("FormatMismatch")]
     FormatMismatch,
+    #[error("NeedsPartials")]
     NeedsPartials,
+    #[error("UnexpectedTensor")]
     UnexpectedTensor,
 }
 

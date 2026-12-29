@@ -250,9 +250,11 @@ pub fn top_k(values: &[f64], ids: &[u64], k: usize) -> Option<Vec<Candidate>> {
     Some(indices.into_iter().map(|i| Candidate { value: values[i], id: ids[i] }).collect())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplingError {
+    #[error("MismatchedSamplingInputs")]
     MismatchedSamplingInputs,
+    #[error("NoAllowedToken")]
     NoAllowedToken,
 }
 

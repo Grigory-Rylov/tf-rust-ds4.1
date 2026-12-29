@@ -31,20 +31,12 @@ pub fn bits(x: f64) -> Value {
     Value::Uint(x.to_bits())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventError {
+    #[error("no such field")]
     NoSuchField,
 }
 
-impl fmt::Display for EventError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            EventError::NoSuchField => f.write_str("no such field"),
-        }
-    }
-}
-
-impl std::error::Error for EventError {}
 
 #[derive(Clone, Debug, Default)]
 pub struct Log {

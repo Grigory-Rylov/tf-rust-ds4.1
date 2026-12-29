@@ -33,12 +33,17 @@ impl Region {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KvError {
+    #[error("CacheTransactionActive")]
     CacheTransactionActive,
+    #[error("BadWindow")]
     BadWindow,
+    #[error("BadRegion")]
     BadRegion,
+    #[error("NoCacheTransaction")]
     NoCacheTransaction,
+    #[error("CopyFailed")]
     CopyFailed,
 }
 

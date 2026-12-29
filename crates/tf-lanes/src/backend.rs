@@ -3,7 +3,6 @@
 //! What the round loop asks a backend (Metal, CUDA or the fake) to compute; drawn tokens stay on the GPU behind
 //! handles.
 
-use std::fmt;
 use std::time::Instant;
 
 pub use crate::logprob::Row;
@@ -15,52 +14,36 @@ pub type BoxError = Box<dyn std::error::Error>;
 pub type BackendResult<T> = Result<T, BoxError>;
 
 /// Errors a backend's optional hooks raise when they have nothing to give (Zig's ad-hoc error tags).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendError {
+    #[error("no features")]
     NoFeatures,
+    #[error("logprobs unsupported")]
     LogprobsUnsupported,
+    #[error("structured output unsupported")]
     StructuresUnsupported,
+    #[error("held drafts unreadable")]
     HeldDraftsUnreadable,
+    #[error("no prefill steps")]
     NoPrefillSteps,
 }
 
-impl fmt::Display for BackendError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            BackendError::NoFeatures => f.write_str("no features"),
-            BackendError::LogprobsUnsupported => f.write_str("logprobs unsupported"),
-            BackendError::StructuresUnsupported => f.write_str("structured output unsupported"),
-            BackendError::HeldDraftsUnreadable => f.write_str("held drafts unreadable"),
-            BackendError::NoPrefillSteps => f.write_str("no prefill steps"),
-        }
-    }
-}
-
-impl std::error::Error for BackendError {}
 
 /// A backend error the lane core treats as control flow (Zig's `error.Cancelled`, `error.Yielded`,
 /// `error.ContextFull`, `error.LaneMemory`): backends return these values directly (or an error that
 /// wraps one) so the host classifies them by type, not by text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
+    #[error("cancelled")]
     Cancelled,
+    #[error("yielded")]
     Yielded,
+    #[error("context full")]
     ContextFull,
+    #[error("lane memory")]
     LaneMemory,
 }
 
-impl fmt::Display for Stop {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Stop::Cancelled => "cancelled",
-            Stop::Yielded => "yielded",
-            Stop::ContextFull => "context full",
-            Stop::LaneMemory => "lane memory",
-        })
-    }
-}
-
-impl std::error::Error for Stop {}
 
 /// Classifies a backend error as one of the lane core's control-flow stops: by type first (`Stop`, the fake
 /// backend's `FakeError`, `open::Cancelled`), then by Display text as a fallback for foreign backends.

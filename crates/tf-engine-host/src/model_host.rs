@@ -1,7 +1,6 @@
 //! The host side of the CUDA model: driver context, stream, kit modules, RoPE tables and typed launches.
 //! Mirrors the opening half of `families/dsv41/model.zig` and the per-kernel launch glue.
 
-use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::aot;
@@ -71,51 +70,27 @@ pub const ROPE_FILES: [&str; 4] = [
     "rope-compressed-sin.f32",
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum HostError {
-    Cuda(CudaError),
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
+    #[error("I/O error: {0}")]
     Io(String),
+    #[error("missing kit file {0}")]
     MissingKitFile(String),
+    #[error("rope table is shorter than a stream's context")]
     ShortRopeTable,
+    #[error("missing module {0}")]
     MissingModule(String),
+    #[error("module {module} has no function {symbol}")]
     MissingFunction { module: String, symbol: String },
-    Aot(aot::AotError),
+    #[error("AOT error: {0}")]
+    Aot(#[from] aot::AotError),
+    #[error("row shape or alignment refused")]
     Shape,
+    #[error("invalid model host configuration")]
     BadConfig,
 }
-
-impl fmt::Display for HostError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HostError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-            HostError::Io(e) => write!(f, "I/O error: {e}"),
-            HostError::MissingKitFile(name) => write!(f, "missing kit file {name}"),
-            HostError::ShortRopeTable => write!(f, "rope table is shorter than a stream's context"),
-            HostError::MissingModule(module) => write!(f, "missing module {module}"),
-            HostError::MissingFunction { module, symbol } => {
-                write!(f, "module {module} has no function {symbol}")
-            }
-            HostError::Aot(e) => write!(f, "AOT error: {e}"),
-            HostError::Shape => write!(f, "row shape or alignment refused"),
-            HostError::BadConfig => write!(f, "invalid model host configuration"),
-        }
-    }
-}
-
-impl std::error::Error for HostError {}
-
-impl From<CudaError> for HostError {
-    fn from(value: CudaError) -> Self {
-        HostError::Cuda(value)
-    }
-}
-
-impl From<aot::AotError> for HostError {
-    fn from(value: aot::AotError) -> Self {
-        HostError::Aot(value)
-    }
-}
-
 impl From<NormError> for HostError {
     fn from(_: NormError) -> Self {
         HostError::Shape

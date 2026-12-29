@@ -1,7 +1,6 @@
 //! CUDA graph settings, context buckets, program LRU and memory-room rules.
 //! Mirrors the host-side parts of `graphs.zig`.
 
-use std::fmt;
 
 use crate::calls::Call;
 use crate::environment::{self, Env, EnvError};
@@ -15,10 +14,13 @@ pub const LINEAR: u32 = 16;
 /// A 2K segment's own run-time memory: its buffers are the boot plan's, so only Engram's bulk-read batches.
 pub const PREFILL_2K_GIB: f64 = 64.0 / 1024.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GraphError {
+    #[error("invalid graph environment")]
     InvalidEnvironment,
+    #[error("bad graph bucket")]
     BadGraphBucket,
+    #[error("bad graph floor")]
     BadGraphFloor,
 }
 
@@ -28,17 +30,6 @@ impl From<EnvError> for GraphError {
     }
 }
 
-impl fmt::Display for GraphError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            GraphError::InvalidEnvironment => f.write_str("invalid graph environment"),
-            GraphError::BadGraphBucket => f.write_str("bad graph bucket"),
-            GraphError::BadGraphFloor => f.write_str("bad graph floor"),
-        }
-    }
-}
-
-impl std::error::Error for GraphError {}
 
 fn invalid_legacy_blank(raw: Option<&str>) -> bool {
     match raw {

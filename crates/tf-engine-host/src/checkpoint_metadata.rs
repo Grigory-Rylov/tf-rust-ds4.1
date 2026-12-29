@@ -3,10 +3,13 @@
 
 use tf_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckpointMetadataError {
+    #[error("BadConfig")]
     BadConfig,
+    #[error("MissingField")]
     MissingField,
+    #[error("UnsupportedCheckpoint")]
     UnsupportedCheckpoint,
 }
 

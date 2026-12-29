@@ -4,7 +4,6 @@
 //! (linear.cu's cubin of tensorfold_exl3_linear_v7).
 //! Mirrors `exl3_prefill.zig`.
 
-use std::fmt;
 
 use crate::cuda_abi::Dim3;
 use crate::cuda_driver::{CudaError, Driver};
@@ -16,41 +15,19 @@ use crate::tri::{TritonLaunch, Tri};
 use crate::tri_markov::{self, MarkovError, OutType};
 use crate::weights::Linear;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum PrefillError {
+    #[error("not a cubin with symbols")]
     BadCubin,
+    #[error("linear cubin lacks a required kernel")]
     MissingKernel,
+    #[error("rot_in input or stride is not 16-byte aligned")]
     Unaligned,
-    Cuda(CudaError),
-    Markov(MarkovError),
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
+    #[error("Markov GEMM error: {0}")]
+    Markov(#[from] MarkovError),
 }
-
-impl fmt::Display for PrefillError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PrefillError::BadCubin => write!(f, "not a cubin with symbols"),
-            PrefillError::MissingKernel => write!(f, "linear cubin lacks a required kernel"),
-            PrefillError::Unaligned => write!(f, "rot_in input or stride is not 16-byte aligned"),
-            PrefillError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-            PrefillError::Markov(e) => write!(f, "Markov GEMM error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for PrefillError {}
-
-impl From<CudaError> for PrefillError {
-    fn from(value: CudaError) -> Self {
-        PrefillError::Cuda(value)
-    }
-}
-
-impl From<MarkovError> for PrefillError {
-    fn from(value: MarkovError) -> Self {
-        PrefillError::Markov(value)
-    }
-}
-
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())

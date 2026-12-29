@@ -8,9 +8,11 @@ use crate::cuda_weights::{Device, Tensor, Weights};
 use crate::named::Kind;
 use crate::plan::{ExpertsForm, Plan};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum GateWidthError {
+    #[error("UnexpectedTensor")]
     UnexpectedTensor,
+    #[error("NoSharedExpert")]
     NoSharedExpert,
 }
 

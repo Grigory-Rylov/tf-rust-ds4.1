@@ -47,8 +47,9 @@ pub const MASS_ONE: f64 = 1099511627776.0; // 2^40
 /// cuda.sampling.NUCLEUS: the candidates a top_k-off row orders first.
 pub const NUCLEUS_CANDIDATES: usize = 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplingError {
+    #[error("EmptyRow")]
     EmptyRow,
 }
 

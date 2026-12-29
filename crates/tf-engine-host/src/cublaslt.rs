@@ -8,7 +8,6 @@
 //! Mirrors `families/dsv41/cublaslt.zig`.
 
 use std::ffi::{c_int, c_void, CString};
-use std::fmt;
 use std::ptr::null_mut;
 
 use crate::cublas::Blas;
@@ -47,26 +46,18 @@ pub struct Heuristic {
     pub reserved: [c_int; 4],
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum CublasLtError {
+    #[error("cuBLASLt library unavailable")]
     LibraryUnavailable,
+    #[error("cuBLASLt symbol {0} missing")]
     MissingSymbol(String),
+    #[error("cuBLASLt status {0}")]
     CublasLtFailed(Status),
+    #[error("cuBLASLt found no algorithm")]
     NoAlgorithm,
 }
 
-impl fmt::Display for CublasLtError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CublasLtError::LibraryUnavailable => write!(f, "cuBLASLt library unavailable"),
-            CublasLtError::MissingSymbol(name) => write!(f, "cuBLASLt symbol {name} missing"),
-            CublasLtError::CublasLtFailed(s) => write!(f, "cuBLASLt status {s}"),
-            CublasLtError::NoAlgorithm => write!(f, "cuBLASLt found no algorithm"),
-        }
-    }
-}
-
-impl std::error::Error for CublasLtError {}
 
 /// The cublasLt entry points used here, each field its exported symbol name.
 pub struct Api {

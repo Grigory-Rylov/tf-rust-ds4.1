@@ -11,8 +11,9 @@ pub const CED_AT: usize = 16 + 4 * MAX_NGRAM;
 pub const DS_AT: usize = CED_AT + 16 + 4 * RING_ROWS as usize;
 pub const SLOT_BYTES: usize = DS_AT + 8;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionCodecError {
+    #[error("BadBlob")]
     BadBlob,
 }
 

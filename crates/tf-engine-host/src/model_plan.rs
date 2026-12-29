@@ -149,13 +149,16 @@ pub struct DraftItem {
     pub start: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelPlanError {
+    #[error("BadRound")]
     BadRound,
+    #[error("BadSlot")]
     BadSlot,
+    #[error("BadChunk")]
     BadChunk,
+    #[error("BadView")]
     BadView,
-    BadClockRatio,
 }
 
 /// Validates a round's row inputs and returns its context bucket (the deepest row + 1, in `pool_cap`).

@@ -162,10 +162,13 @@ pub struct Affine4Kernels {
     pub split: Option<Split>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QLinearError {
+    #[error("WindowTooWide")]
     WindowTooWide,
+    #[error("SplitTooWide")]
     SplitTooWide,
+    #[error("Invalid")]
     Invalid,
 }
 

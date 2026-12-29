@@ -5,7 +5,6 @@
 //! `TENSORFOLD_HTTP_STRICT_INPUT_LIMITS`). The rest of the engine takes an `EngineConfig` value (or reads it
 //! through the `Env` trait it implements) and never calls `std::env::var` itself.
 
-use std::fmt;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -40,54 +39,45 @@ pub enum ServedK {
 }
 
 /// A malformed or out-of-range engine setting.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum EngineConfigError {
+    #[error("TF_TP_WORLD: a whole number")]
     BadWorld,
-    /// `TF_TP_WORLD` other than 2 or 4: a split this build does not run.
+    /// `TF_TP_WORLD` other than 2: this build runs tensor parallel over two GPUs only.
+        #[error("TF_TP_WORLD: 2 (this build runs tensor parallel over two GPUs)")]
     UnsupportedWorld,
+    #[error("TF_TP_RANK: below TF_TP_WORLD")]
     BadRank,
+    #[error("TF_TP_PORT: a TCP port, 1 .. 65535")]
     BadPort,
+    #[error("TF_DS_ARENA_GIB: a whole number of GiB")]
     BadArena,
+    #[error("TF_DS_WINDOW: at least --context")]
     BadWindow,
+    #[error("TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 64")]
     BadRoundRows,
+    #[error("TF_DS_ROUND_MS: comma-separated numbers")]
     BadRoundMs,
+    #[error("TF_DS_STREAMS: the pool's streams, 1 .. 32")]
     BadStreams,
+    #[error("TF_DS_NEIGHBOR_RDMA: 0 or 1")]
     BadNeighborMode,
+    #[error("TF_DS_FIX_K: a whole number")]
     BadFixK,
+    #[error("TF_FILL_CHUNKS, TF_FILL_FIRST and TF_FILL_ROUNDS: whole numbers")]
     BadFill,
+    #[error("TF_DS_PASS_ROWS: a multiple of the resume grid, at most the chunk rows")]
     BadPassRows,
+    #[error("TF_DS_IDX_SPLIT: a whole number of columns")]
     BadIdxSplit,
+    #[error("TF_TP_MASTER: rank 0's fabric address")]
     NoMaster,
+    #[error("TF_DS_RANK_CACHE: the directory of this rank's rank cache")]
     NoRankCache,
+    #[error("TF_DS_KIT: the kernel kit directory")]
     NoKit,
 }
 
-impl fmt::Display for EngineConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let text = match self {
-            EngineConfigError::BadWorld => "TF_TP_WORLD: a whole number",
-            EngineConfigError::UnsupportedWorld => "TF_TP_WORLD: 2 or 4",
-            EngineConfigError::BadRank => "TF_TP_RANK: below TF_TP_WORLD",
-            EngineConfigError::BadPort => "TF_TP_PORT: a TCP port, 1 .. 65535",
-            EngineConfigError::BadArena => "TF_DS_ARENA_GIB: a whole number of GiB",
-            EngineConfigError::BadWindow => "TF_DS_WINDOW: at least --context",
-            EngineConfigError::BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 64",
-            EngineConfigError::BadRoundMs => "TF_DS_ROUND_MS: comma-separated numbers",
-            EngineConfigError::BadStreams => "TF_DS_STREAMS: the pool's streams, 1 .. 32",
-            EngineConfigError::BadNeighborMode => "TF_DS_NEIGHBOR_RDMA: 0 or 1",
-            EngineConfigError::BadFixK => "TF_DS_FIX_K: a whole number",
-            EngineConfigError::BadFill => "TF_FILL_CHUNKS, TF_FILL_FIRST and TF_FILL_ROUNDS: whole numbers",
-            EngineConfigError::BadPassRows => "TF_DS_PASS_ROWS: a multiple of the resume grid, at most the chunk rows",
-            EngineConfigError::BadIdxSplit => "TF_DS_IDX_SPLIT: a whole number of columns",
-            EngineConfigError::NoMaster => "TF_TP_MASTER: rank 0's fabric address",
-            EngineConfigError::NoRankCache => "TF_DS_RANK_CACHE: the directory of this rank's rank cache",
-            EngineConfigError::NoKit => "TF_DS_KIT: the kernel kit directory",
-        };
-        f.write_str(text)
-    }
-}
-
-impl std::error::Error for EngineConfigError {}
 
 /// The native engine's configuration. `Default` is the all-unset environment; `from_env` overrides the fields
 /// the environment sets; `validate` checks the ranges and the open-time requirements in one place.
@@ -310,7 +300,7 @@ impl EngineConfig {
             Some(v) => v.parse::<u32>().map_err(|_| EngineConfigError::BadWorld)?,
             None => 2,
         };
-        if c.world != 2 && c.world != 4 {
+        if c.world != 2 {
             return Err(EngineConfigError::UnsupportedWorld);
         }
         c.rank = match get("TF_TP_RANK") {
@@ -451,7 +441,7 @@ impl EngineConfig {
 
     /// Range and open-time checks, in the order the open path reports them.
     pub fn validate(&self) -> Result<(), EngineConfigError> {
-        if self.world != 2 && self.world != 4 {
+        if self.world != 2 {
             return Err(EngineConfigError::UnsupportedWorld);
         }
         if self.rank >= self.world {
@@ -524,8 +514,8 @@ mod tests {
         let c = EngineConfig::from_env(env(&[
             ("TF_TP_MASTER", "10.1.2.3"),
             ("TF_TP_PORT", "1234"),
-            ("TF_TP_WORLD", "4"),
-            ("TF_TP_RANK", "3"),
+            ("TF_TP_WORLD", "2"),
+            ("TF_TP_RANK", "1"),
             ("TF_DS_RANK_CACHE", "/cache"),
             ("TF_DS_KIT", "/kit"),
             ("TF_DS_ARENA_GIB", "2"),
@@ -572,8 +562,8 @@ mod tests {
             ("TF_DS_CLOCK_RATIO", "4"),
         ]))
         .unwrap();
-        assert_eq!(c.world, 4);
-        assert_eq!(c.rank, 3);
+        assert_eq!(c.world, 2);
+        assert_eq!(c.rank, 1);
         assert_eq!(c.master.as_deref(), Some("10.1.2.3"));
         assert_eq!(c.port, 1234);
         assert_eq!(c.rank_cache.as_deref(), Some(std::path::Path::new("/cache")));
@@ -648,6 +638,10 @@ mod tests {
     fn malformed_values_are_refused() {
         assert_eq!(
             EngineConfig::from_env(env(&[("TF_TP_WORLD", "3")])).unwrap_err(),
+            EngineConfigError::UnsupportedWorld
+        );
+        assert_eq!(
+            EngineConfig::from_env(env(&[("TF_TP_WORLD", "4")])).unwrap_err(),
             EngineConfigError::UnsupportedWorld
         );
         assert_eq!(
@@ -728,6 +722,8 @@ mod tests {
         assert_eq!(c.validate(), Err(EngineConfigError::BadRank));
         c.rank = 0;
         c.world = 3;
+        assert_eq!(c.validate(), Err(EngineConfigError::UnsupportedWorld));
+        c.world = 4;
         assert_eq!(c.validate(), Err(EngineConfigError::UnsupportedWorld));
     }
 

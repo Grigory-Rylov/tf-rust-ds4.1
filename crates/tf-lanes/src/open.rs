@@ -1,7 +1,6 @@
 //! A stream's way into the rounds: its prompt pass whole or a chunk a round, then its first token and drafts.
 //! Port of `ref/lanes/open.zig`.
 
-use std::fmt;
 
 use crate::backend::{BackendError, BackendResult, BoxError, DraftRequest, Feed};
 use crate::engine::Engine;
@@ -12,16 +11,10 @@ use crate::trail;
 use crate::windows as win;
 
 /// The host cancelled the stream during its prompt pass or before its first token.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
+#[error("cancelled")]
 pub struct Cancelled;
 
-impl fmt::Display for Cancelled {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        out.write_str("cancelled")
-    }
-}
-
-impl std::error::Error for Cancelled {}
 
 /// Whether a backend error is the host's cancellation (Zig's `error.Cancelled`).
 pub fn is_cancelled(err: &BoxError) -> bool {

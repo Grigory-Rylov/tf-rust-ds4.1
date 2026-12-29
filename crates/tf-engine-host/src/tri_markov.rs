@@ -34,22 +34,14 @@ pub struct Split {
     pub world: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarkovError {
+    #[error("vocabulary does not split across ranks")]
     VocabSplit,
+    #[error("launch parameter overflows its integer type")]
     Overflow,
 }
 
-impl std::fmt::Display for MarkovError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            MarkovError::VocabSplit => write!(f, "vocabulary does not split across ranks"),
-            MarkovError::Overflow => write!(f, "launch parameter overflows its integer type"),
-        }
-    }
-}
-
-impl std::error::Error for MarkovError {}
 
 fn ci(name: &str, v: usize) -> Result<Const, MarkovError> {
     let v = i64::try_from(v).map_err(|_| MarkovError::Overflow)?;

@@ -10,7 +10,6 @@
 //! Mirrors `exl3_experts.zig`.
 
 use std::ffi::c_int;
-use std::fmt;
 
 use crate::cuda_abi::Dim3;
 use crate::cuda_driver::{CudaError, Driver};
@@ -30,37 +29,22 @@ pub const ACT_F32: c_int = 1; // ACT_F32
 pub const PREP_THREADS: usize = 256; // experts.cu PREP_THREADS
 pub const DECODE_STAGES: usize = 3; // DECODE_STAGES: each warp's ring of trellis copies in grouped_cp_kernel (its S)
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum ExpertsError {
+    #[error("not a cubin with symbols")]
     BadCubin,
+    #[error("experts cubin lacks a required kernel")]
     MissingKernel,
+    #[error("no default_config tile setting divides the shape")]
     NoTileSetting,
+    #[error("rows outside the decode window")]
     NotADecodeWindow,
+    #[error("rows outside the prompt chunk range")]
     NotAPromptChunk,
+    #[error("shape not supported by the served fast path")]
     UnsupportedShape,
-    Cuda(CudaError),
-}
-
-impl fmt::Display for ExpertsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ExpertsError::BadCubin => write!(f, "not a cubin with symbols"),
-            ExpertsError::MissingKernel => write!(f, "experts cubin lacks a required kernel"),
-            ExpertsError::NoTileSetting => write!(f, "no default_config tile setting divides the shape"),
-            ExpertsError::NotADecodeWindow => write!(f, "rows outside the decode window"),
-            ExpertsError::NotAPromptChunk => write!(f, "rows outside the prompt chunk range"),
-            ExpertsError::UnsupportedShape => write!(f, "shape not supported by the served fast path"),
-            ExpertsError::Cuda(e) => write!(f, "CUDA error: {e:?}"),
-        }
-    }
-}
-
-impl std::error::Error for ExpertsError {}
-
-impl From<CudaError> for ExpertsError {
-    fn from(value: CudaError) -> Self {
-        ExpertsError::Cuda(value)
-    }
+    #[error("CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {

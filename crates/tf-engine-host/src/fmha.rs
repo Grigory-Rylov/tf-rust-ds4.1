@@ -136,29 +136,14 @@ const _: () = {
     assert!(std::mem::offset_of!(Params, philox_seed) == 224);
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FmhaError {
+    #[error("fmha: empty sequence or no heads")]
     ZeroShape,
+    #[error("fmha: shape overflows the kernel's 32-bit fields")]
     Overflow,
-    Cuda(CudaError),
-}
-
-impl std::fmt::Display for FmhaError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            FmhaError::ZeroShape => f.write_str("fmha: empty sequence or no heads"),
-            FmhaError::Overflow => f.write_str("fmha: shape overflows the kernel's 32-bit fields"),
-            FmhaError::Cuda(e) => write!(f, "fmha: CUDA error: {e:?}"),
-        }
-    }
-}
-
-impl std::error::Error for FmhaError {}
-
-impl From<CudaError> for FmhaError {
-    fn from(value: CudaError) -> Self {
-        FmhaError::Cuda(value)
-    }
+    #[error("fmha: CUDA error: {0:?}")]
+    Cuda(#[from] CudaError),
 }
 
 /// The loaded attention cubin: torch's memory-efficient fp32 kernel, launched with `plan`'s geometry and params.

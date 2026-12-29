@@ -4,7 +4,6 @@
 //! The rank cache mirrors `families/dsv41/rank_cache_main.zig`: `rank_wants::wants` enumerates the split's keys in
 //! load order, `checkpoint::describe` gives each entry's layout and `checkpoint::read_from` slices the shard bytes.
 
-use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -38,64 +37,26 @@ pub const ROPE_BIN_MAGIC: &[u8; 8] = b"DSV41RP1";
 const SPAN_CACHE_LIMIT: usize = 512 << 20;
 const PROGRESS_STEP: u64 = 8 << 30;
 
-#[derive(Debug)]
+#[derive(thiserror::Error, Debug)]
 pub enum PrepareError {
-    Config(ConfigError),
-    Checkpoint(CheckpointError),
-    RankCache(RankCacheError),
-    Want(WantError),
+    #[error("config: {0}")]
+    Config(#[from] ConfigError),
+    #[error("checkpoint: {0}")]
+    Checkpoint(#[from] CheckpointError),
+    #[error("rank cache: {0}")]
+    RankCache(#[from] RankCacheError),
+    #[error("rank wants: {0:?}")]
+    Want(#[from] WantError),
+    #[error("output already holds {0}: remove it or name an empty directory")]
     AlreadyHolds(String),
+    #[error("missing file {0}")]
     MissingFile(String),
+    #[error("bad rope.bin: {0}")]
     BadRopeBin(String),
+    #[error("I/O: {0}")]
     Io(String),
-    Mismatch { key: String, what: String },
-}
-
-impl fmt::Display for PrepareError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            PrepareError::Config(e) => write!(f, "config: {e}"),
-            PrepareError::Checkpoint(e) => write!(f, "checkpoint: {e}"),
-            PrepareError::RankCache(e) => write!(f, "rank cache: {e}"),
-            PrepareError::Want(e) => write!(f, "rank wants: {e:?}"),
-            PrepareError::AlreadyHolds(name) => {
-                write!(f, "output already holds {name}: remove it or name an empty directory")
-            }
-            PrepareError::MissingFile(path) => write!(f, "missing file {path}"),
-            PrepareError::BadRopeBin(why) => write!(f, "bad rope.bin: {why}"),
-            PrepareError::Io(e) => write!(f, "I/O: {e}"),
-            PrepareError::Mismatch { key, what } => write!(f, "{key}: {what}"),
-        }
-    }
-}
-
-impl std::error::Error for PrepareError {}
-
-impl From<ConfigError> for PrepareError {
-    fn from(e: ConfigError) -> Self {
-        PrepareError::Config(e)
-    }
-}
-
-impl From<CheckpointError> for PrepareError {
-    fn from(e: CheckpointError) -> Self {
-        PrepareError::Checkpoint(e)
-    }
-}
-
-impl From<RankCacheError> for PrepareError {
-    fn from(e: RankCacheError) -> Self {
-        PrepareError::RankCache(e)
-    }
-}
-
-impl From<WantError> for PrepareError {
-    fn from(e: WantError) -> Self {
-        PrepareError::Want(e)
-    }
-}
-
-impl From<std::io::Error> for PrepareError {
+    #[error("{key}: {what}")]
+    Mismatch { key: String, what: String }}impl From<std::io::Error> for PrepareError {
     fn from(e: std::io::Error) -> Self {
         PrepareError::Io(e.to_string())
     }

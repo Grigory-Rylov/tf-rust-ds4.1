@@ -1,24 +1,15 @@
 //! Copy proposals from a stream's own context (Python SuffixLookupProposer) behind a small proposer interface.
 use std::any::Any;
 use std::collections::HashMap;
-use std::fmt;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProposerError {
+    #[error("bad ngram")]
     BadNgram,
+    #[error("min_match below ngram")]
     MinMatchBelowNgram,
 }
 
-impl fmt::Display for ProposerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ProposerError::BadNgram => f.write_str("bad ngram"),
-            ProposerError::MinMatchBelowNgram => f.write_str("min_match below ngram"),
-        }
-    }
-}
-
-impl std::error::Error for ProposerError {}
 
 /// What the round loop asks of a proposer: a copied continuation, its evidence, and how it fared.
 pub trait Proposer: Any {

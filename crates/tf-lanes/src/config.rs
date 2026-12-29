@@ -1,7 +1,6 @@
 //! The round loop's constants from the model's attributes and the engine's settings (Python _family_setup).
 //! Port of `ref/lanes/config.zig`.
 
-use std::fmt;
 
 use crate::allocate as alloc;
 pub use crate::allocate::Cost;
@@ -13,24 +12,14 @@ pub const DEFAULT_PRIOR: [f64; 15] = [
     0.85, 0.75, 0.7, 0.65, 0.6, 0.55, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5,
 ];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigError {
+    #[error("max_rows must be at least 1")]
     BadMaxRows,
+    #[error("solo_head_overhead_ms must be finite and non-negative")]
     BadSoloHeadOverhead,
 }
 
-impl fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ConfigError::BadMaxRows => write!(f, "max_rows must be at least 1"),
-            ConfigError::BadSoloHeadOverhead => {
-                write!(f, "solo_head_overhead_ms must be finite and non-negative")
-            }
-        }
-    }
-}
-
-impl std::error::Error for ConfigError {}
 
 /// What a backend reports about its loaded model: the attributes the Python engine reads at setup.
 #[derive(Clone, Debug)]
