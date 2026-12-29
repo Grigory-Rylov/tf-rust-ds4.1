@@ -385,7 +385,11 @@ fn usage() {
          \x20 [--api-key KEY]... [--api-key-file FILE] [--context N] [--max-tokens N]\n\
          \x20 [--temperature F] [--top-p F] [--top-k N] [--min-p F] [--no-thinking]\n\
          \x20 [--no-drafts] [--parallel N] [--keep-warm SECONDS] [--prompt-cache-gib G] [--device N]\n\
-         tensorfold-native --version"
+         \x20 tensorfold-native follow MODEL [KIT] [--context N] [--no-drafts] [--streams N]\n\
+         \x20 [--round-rows N] [--pool N] [--device N]\n\
+         \x20 tensorfold-native prepare MODEL --out DIR [--rank R] [--world W] [--kit SRC_KIT]\n\
+         \x20 [--assets SRC_ASSETS] [--engram SRC_ENGRAM] [--token-map FILE] [--context N]\n\
+         \x20 tensorfold-native --version"
     );
 }
 
@@ -475,6 +479,97 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err(format!("--parallel must be 1..{}", native::MAX_STREAMS));
     }
     Ok(out)
+}
+
+/// `follow MODEL [KIT]`: rank 1's settings; the flags override TF_DS_STREAMS, TF_DS_ROUND_ROWS and TF_DS_WINDOW.
+struct FollowArgs {
+    model: String,
+    kit: Option<String>,
+    context: usize,
+    drafts: bool,
+    streams: Option<usize>,
+    round_rows: Option<usize>,
+    pool: Option<usize>,
+}
+
+fn parse_follow_args(args: &[String]) -> Result<FollowArgs, String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut context = native::DEFAULT_CONTEXT as usize;
+    let mut drafts = true;
+    let mut streams = None;
+    let mut round_rows = None;
+    let mut pool = None;
+    let mut i = 0;
+    let next = |i: &mut usize, args: &[String], flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} needs a value"))
+    };
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--context" => context = next(&mut i, args, flag)?.parse().map_err(|_| "bad --context")?,
+            "--no-drafts" => drafts = false,
+            "--streams" => streams = Some(next(&mut i, args, flag)?.parse().map_err(|_| "bad --streams")?),
+            "--round-rows" => {
+                round_rows = Some(next(&mut i, args, flag)?.parse().map_err(|_| "bad --round-rows")?)
+            }
+            "--pool" => pool = Some(next(&mut i, args, flag)?.parse().map_err(|_| "bad --pool")?),
+            "-h" | "--help" => {
+                usage();
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
+            _ => positional.push(flag.to_string()),
+        }
+        i += 1;
+    }
+    let mut it = positional.into_iter();
+    let model = it.next().ok_or_else(|| "follow: MODEL required".to_string())?;
+    let kit = it.next();
+    if it.next().is_some() {
+        return Err("follow: too many positional arguments (MODEL [KIT])".to_string());
+    }
+    Ok(FollowArgs {
+        model,
+        kit,
+        context,
+        drafts,
+        streams,
+        round_rows,
+        pool,
+    })
+}
+
+fn run_follow(args: FollowArgs) -> Result<(), String> {
+    let mut overrides: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    if let Some(kit) = &args.kit {
+        overrides.insert("TF_DS_KIT", kit.clone());
+    }
+    if let Some(n) = args.streams {
+        overrides.insert("TF_DS_STREAMS", n.to_string());
+    }
+    if let Some(n) = args.round_rows {
+        overrides.insert("TF_DS_ROUND_ROWS", n.to_string());
+    }
+    if let Some(n) = args.pool {
+        overrides.insert("TF_DS_WINDOW", n.to_string());
+    }
+    let get = |name: &str| {
+        overrides
+            .get(name)
+            .cloned()
+            .or_else(|| std::env::var(name).ok())
+            .or_else(|| (name == "TF_TP_RANK").then(|| "1".to_string()))
+    };
+    native::follow_with(
+        &args.model,
+        None,
+        NativeOptions::new(args.context, args.drafts),
+        get,
+    )
+    .map_err(|e| format!("follow: {e}"))
 }
 
 fn run(args: Args) -> Result<(), String> {
@@ -705,6 +800,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_follow_args_and_positionals() {
+        let a = parse_follow_args(&argv(&[
+            "/model", "/assets", "--context", "524288", "--no-drafts", "--streams", "4",
+            "--round-rows", "16", "--pool", "524288",
+        ]))
+        .unwrap();
+        assert_eq!(a.model, "/model");
+        assert_eq!(a.kit.as_deref(), Some("/assets"));
+        assert_eq!(a.context, 524288);
+        assert!(!a.drafts);
+        assert_eq!(a.streams, Some(4));
+        assert_eq!(a.round_rows, Some(16));
+        assert_eq!(a.pool, Some(524288));
+
+        let b = parse_follow_args(&argv(&["/model"])).unwrap();
+        assert_eq!(b.model, "/model");
+        assert_eq!(b.kit, None);
+        assert!(b.drafts);
+        assert_eq!(b.context, native::DEFAULT_CONTEXT as usize);
+        assert!(parse_follow_args(&argv(&[])).is_err());
+        assert!(parse_follow_args(&argv(&["/m", "/k", "/x"])).is_err());
+        assert!(parse_follow_args(&argv(&["/m", "--bogus"])).is_err());
+        assert!(parse_follow_args(&argv(&["/m", "--streams", "x"])).is_err());
+    }
+
+    #[test]
     fn finds_think_end_and_reads_fields() {
         let mut bytes = b"reasoning".to_vec();
         bytes.extend_from_slice(template::constants::THINK_END);
@@ -729,20 +850,38 @@ fn main() {
         println!("tensorfold-native 0.1.0");
         return;
     }
-    if args[0] != "serve" {
-        usage();
-        std::process::exit(2);
-    }
-    let parsed = match parse_args(&args[1..]) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("tensorfold-native: {e}");
+    match args[0].as_str() {
+        "serve" => {
+            let parsed = match parse_args(&args[1..]) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("tensorfold-native: {e}");
+                    usage();
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = run(parsed) {
+                eprintln!("tensorfold-native: {e}");
+                std::process::exit(1);
+            }
+        }
+        "follow" => {
+            let parsed = match parse_follow_args(&args[1..]) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("tensorfold-native: {e}");
+                    usage();
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = run_follow(parsed) {
+                eprintln!("tensorfold-native: {e}");
+                std::process::exit(1);
+            }
+        }
+        _ => {
             usage();
             std::process::exit(2);
         }
-    };
-    if let Err(e) = run(parsed) {
-        eprintln!("tensorfold-native: {e}");
-        std::process::exit(1);
     }
 }

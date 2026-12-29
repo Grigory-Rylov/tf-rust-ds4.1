@@ -443,6 +443,7 @@ pub enum OpenError {
     Native(NativeError),
     Cuda(String),
     Model(EngineError),
+    Follow(crate::lanes_follow::FollowError),
 }
 
 impl fmt::Display for OpenError {
@@ -451,6 +452,7 @@ impl fmt::Display for OpenError {
             OpenError::Native(e) => write!(f, "{e:?}"),
             OpenError::Cuda(s) => write!(f, "{s}"),
             OpenError::Model(e) => write!(f, "{e}"),
+            OpenError::Follow(e) => write!(f, "follow: {e}"),
         }
     }
 }
@@ -466,6 +468,12 @@ impl From<NativeError> for OpenError {
 impl From<EngineError> for OpenError {
     fn from(e: EngineError) -> Self {
         OpenError::Model(e)
+    }
+}
+
+impl From<crate::lanes_follow::FollowError> for OpenError {
+    fn from(e: crate::lanes_follow::FollowError) -> Self {
+        OpenError::Follow(e)
     }
 }
 
@@ -550,6 +558,9 @@ pub fn open_with(
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<Loaded, OpenError> {
     let (model_opts, lane) = parse_open_env(dir, kernels, o, &get)?;
+    if model_opts.rank != 0 {
+        return Err(OpenError::Native(NativeError::BadRank));
+    }
     let driver_box = Box::new(Driver::open().map_err(|e| OpenError::Cuda(format!("{e:?}")))?);
     // SAFETY: `driver_box` is moved into `State` beside `m` and is dropped after `m` (field order), so the
     // model's `&'static Driver` never dangles while the model lives.
@@ -605,6 +616,30 @@ pub fn open_with(
 /// Rank 1: run the primitives rank 0 sends until it says done.
 pub fn follow(m: *mut Model<'static>) -> Result<(), crate::lanes_follow::FollowError> {
     crate::lanes_follow::follow(m)
+}
+
+/// Opens rank `TF_TP_RANK` (1 on the two-node split) and follows rank 0 until it sends done.
+pub fn follow_with(
+    dir: &str,
+    kernels: Option<&str>,
+    o: Options,
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(), OpenError> {
+    let (model_opts, _lane) = parse_open_env(dir, kernels, o, &get)?;
+    if model_opts.rank == 0 {
+        return Err(OpenError::Native(NativeError::BadRank));
+    }
+    let driver_box = Box::new(Driver::open().map_err(|e| OpenError::Cuda(format!("{e:?}")))?);
+    // SAFETY: `driver_box` lives until after the model is dropped (it is dropped at the end of this function),
+    // so the model's `&'static Driver` never dangles.
+    let driver: &'static Driver = unsafe { &*(&*driver_box as *const Driver) };
+    let model = Model::open(driver, to_model_options(model_opts))?;
+    let m_ptr: *mut Model<'static> = Box::into_raw(Box::new(model));
+    let result = crate::lanes_follow::follow(m_ptr);
+    // SAFETY: m_ptr came from Box::into_raw above; the follower is done with it after `follow` returns.
+    unsafe { drop(Box::from_raw(m_ptr)) };
+    drop(driver_box);
+    result.map_err(OpenError::from)
 }
 
 #[cfg(test)]
@@ -909,6 +944,30 @@ mod tests {
             1
         );
         assert!(explain(NativeError::BadRank).unwrap().contains("TF_TP_RANK"));
+    }
+
+    #[test]
+    fn serve_refuses_rank_1_and_follow_refuses_rank_0() {
+        let opts = Options::new(8192, true);
+        let serve_rank1 = env(&[
+            ("TF_TP_MASTER", "192.0.2.7"),
+            ("TF_DS_RANK_CACHE", "/cache"),
+            ("TF_DS_KIT", "/kit"),
+            ("TF_TP_RANK", "1"),
+        ]);
+        assert!(matches!(
+            open_with("/m", None, opts, &serve_rank1),
+            Err(OpenError::Native(NativeError::BadRank))
+        ));
+        let follow_rank0 = env(&[
+            ("TF_TP_MASTER", "192.0.2.7"),
+            ("TF_DS_RANK_CACHE", "/cache"),
+            ("TF_DS_KIT", "/kit"),
+        ]);
+        assert!(matches!(
+            follow_with("/m", None, opts, &follow_rank0),
+            Err(OpenError::Native(NativeError::BadRank))
+        ));
     }
 
     #[test]
