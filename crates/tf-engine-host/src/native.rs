@@ -37,6 +37,7 @@ pub enum NativeError {
     NoMaster,
     BadMaster,
     BadWorld,
+    BadRank,
     BadPort,
     BadArena,
     BadWindow,
@@ -67,6 +68,7 @@ pub fn explain(err: NativeError) -> Option<&'static str> {
         NativeError::NoRankCache => "set TF_DS_RANK_CACHE to the lane's per-rank weight files",
         NativeError::NoKit => "set TF_DS_KIT to the kernel kit (cubins/, the RoPE tables, engram.json)",
         NativeError::NoFreeSlot => "this engine serves TF_DS_STREAMS streams at once (default 4): --parallel at most that",
+        NativeError::BadRank => "TF_TP_RANK: this node's rank, below TF_TP_WORLD (0 for the server, 1 for the follower)",
         NativeError::BadRoundRows => "TF_DS_ROUND_ROWS: a round's rows at most, 16 .. 64",
         NativeError::BadStreams => "TF_DS_STREAMS: the pool's streams, 1 .. 32",
         NativeError::BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
@@ -286,6 +288,13 @@ pub fn parse_open_env(
     if world != 2 && world != 4 {
         return Err(NativeError::NotPortedYet);
     }
+    let rank = get("TF_TP_RANK")
+        .map(|v| v.parse::<u32>().map_err(|_| NativeError::BadRank))
+        .transpose()?
+        .unwrap_or(0);
+    if rank >= world {
+        return Err(NativeError::BadRank);
+    }
     let master = parse_ip(get("TF_TP_MASTER").as_deref().ok_or(NativeError::NoMaster)?)
         .map_err(|_| NativeError::BadMaster)?;
     let port = get("TF_TP_PORT")
@@ -322,7 +331,7 @@ pub fn parse_open_env(
         cache_dir: rank_cache,
         kit_dir: kit,
         aot_dir: kernels.map(str::to_string),
-        rank: 0,
+        rank,
         world,
         master,
         port,
@@ -411,8 +420,18 @@ pub fn weight_bytes(get: impl Fn(&str) -> Option<String>) -> u64 {
         },
         None => 2,
     };
+    let rank = match get("TF_TP_RANK") {
+        Some(text) => match text.parse::<u32>() {
+            Ok(rank) => rank,
+            Err(_) => return 0,
+        },
+        None => 0,
+    };
+    if rank >= world {
+        return 0;
+    }
     let dir = Path::new(&cache);
-    let Ok(name) = rank_cache::find(dir, 0, world) else {
+    let Ok(name) = rank_cache::find(dir, rank, world) else {
         return 0;
     };
     fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0)
@@ -686,6 +705,7 @@ mod tests {
         assert_eq!(model.kit_dir, "/kit");
         assert_eq!(model.aot_dir, None);
         assert_eq!(model.world, 2);
+        assert_eq!(model.rank, 0);
         assert_eq!(model.master, [192, 0, 2, 7]);
         assert_eq!(model.port, 29620);
         assert_eq!(model.pool, 8192);
@@ -701,6 +721,7 @@ mod tests {
             ("TF_TP_MASTER", "10.1.2.3"),
             ("TF_TP_PORT", "1234"),
             ("TF_TP_WORLD", "4"),
+            ("TF_TP_RANK", "3"),
             ("TF_DS_RANK_CACHE", "/cache"),
             ("TF_DS_KIT", "/kit"),
             ("TF_DS_ARENA_GIB", "2"),
@@ -740,6 +761,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(model.world, 4);
+        assert_eq!(model.rank, 3);
         assert_eq!(model.port, 1234);
         assert_eq!(model.aot_dir.as_deref(), Some("/kernels"));
         assert_eq!(model.engram_dir.as_deref(), Some("/engram"));
@@ -848,12 +870,56 @@ mod tests {
     }
 
     #[test]
+    fn rank_comes_from_tf_tp_rank_and_must_be_below_world() {
+        let base = |rank: Option<&str>, world: Option<&str>| {
+            let mut pairs = vec![
+                ("TF_TP_MASTER", "192.0.2.7"),
+                ("TF_DS_RANK_CACHE", "/cache"),
+                ("TF_DS_KIT", "/kit"),
+            ];
+            if let Some(r) = rank {
+                pairs.push(("TF_TP_RANK", r));
+            }
+            if let Some(w) = world {
+                pairs.push(("TF_TP_WORLD", w));
+            }
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        let opts = Options::new(8192, true);
+        let rank1 = parse_open_env("/m", None, opts, base(Some("1"), None)).unwrap();
+        assert_eq!((rank1.0.rank, rank1.0.world), (1, 2));
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(Some("2"), None)).unwrap_err(),
+            NativeError::BadRank
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(Some("4"), Some("4"))).unwrap_err(),
+            NativeError::BadRank
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(Some("x"), None)).unwrap_err(),
+            NativeError::BadRank
+        );
+        assert_eq!(
+            parse_open_env("/m", None, opts, base(Some("1"), Some("4"))).unwrap().0.rank,
+            1
+        );
+        assert!(explain(NativeError::BadRank).unwrap().contains("TF_TP_RANK"));
+    }
+
+    #[test]
     fn weight_bytes_reads_the_rank_file_size() {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("tf-native-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("rank0of2-abcdef0123456789abcdef.bin");
         fs::write(&file, vec![0u8; 1234]).unwrap();
+        let rank1 = dir.join("rank1of2-1111111111111111111111.bin");
+        fs::write(&rank1, vec![0u8; 567]).unwrap();
         let dir_text = dir.to_str().unwrap().to_string();
         assert_eq!(
             weight_bytes(env(&[
@@ -861,6 +927,22 @@ mod tests {
                 ("TF_TP_WORLD", "2")
             ])),
             1234
+        );
+        assert_eq!(
+            weight_bytes(env(&[
+                ("TF_DS_RANK_CACHE", &dir_text),
+                ("TF_TP_WORLD", "2"),
+                ("TF_TP_RANK", "1")
+            ])),
+            567
+        );
+        assert_eq!(
+            weight_bytes(env(&[
+                ("TF_DS_RANK_CACHE", &dir_text),
+                ("TF_TP_WORLD", "2"),
+                ("TF_TP_RANK", "2")
+            ])),
+            0
         );
         assert_eq!(weight_bytes(env(&[("TF_TP_WORLD", "2")])), 0);
         assert_eq!(
