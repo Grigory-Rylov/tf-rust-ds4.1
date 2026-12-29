@@ -238,18 +238,6 @@ impl Settings {
     }
 }
 
-/// TF_RDMA_GID: the RDMA rings' source GID index (the port's RoCE v2 IPv4 entry); 5 as served on the recipe authors'
-/// nodes.
-pub fn rdma_gid_from_env() -> u8 {
-    gid_from_value(std::env::var("TF_RDMA_GID").ok().as_deref())
-}
-
-fn gid_from_value(value: Option<&str>) -> u8 {
-    value
-        .and_then(|v| v.parse::<u8>().ok())
-        .unwrap_or(DEFAULT_GID_INDEX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,14 +367,5 @@ mod tests {
         assert_eq!(s.validate(2, 0, 1), Err(SettingsError::BadWorld));
         assert_eq!(s.validate(2, 0, 9), Err(SettingsError::BadWorld));
         assert_eq!(s.validate(2, 2, 2), Err(SettingsError::BadRank));
-    }
-
-    #[test]
-    fn rdma_plan_gid_parses_from_value_or_defaults_to_5() {
-        assert_eq!(gid_from_value(None), 5);
-        assert_eq!(gid_from_value(Some("7")), 7);
-        assert_eq!(gid_from_value(Some("300")), 5);
-        assert_eq!(gid_from_value(Some("abc")), 5);
-        assert_eq!(rdma_gid_from_env(), 5);
     }
 }

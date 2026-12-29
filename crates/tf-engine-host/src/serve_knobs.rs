@@ -371,13 +371,3 @@ pub fn prompt_split(n: usize, tail: PromptTail) -> PromptSplit {
         },
     }
 }
-
-/// A named process environment variable, None when unset or whitespace-only.
-pub fn env_var(name: &str) -> Option<String> {
-    let v = std::env::var(name).ok()?;
-    if v.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n')).is_empty() {
-        None
-    } else {
-        Some(v)
-    }
-}

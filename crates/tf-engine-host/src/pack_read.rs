@@ -10,9 +10,9 @@ use std::path::Path;
 pub const ALIGNMENT: usize = 4096;
 pub const LIMIT: usize = 8 << 20;
 
-/// Only TF_LOAD_DIRECT=0 disables direct loader reads.
-pub fn enabled() -> bool {
-    std::env::var_os("TF_LOAD_DIRECT").map_or(true, |v| v != "0")
+/// Whether direct loader reads are on: `EngineConfig::load_direct` (`TF_LOAD_DIRECT=0` turns them off).
+pub fn enabled(load_direct: bool) -> bool {
+    load_direct
 }
 
 /// Bytes a read of `len` bytes at `offset` occupies once widened to aligned ends.

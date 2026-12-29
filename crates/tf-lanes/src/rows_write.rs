@@ -614,6 +614,7 @@ mod tests {
                 daily: 1 << 30,
                 lookahead: 0,
                 planned,
+                verify: false,
             },
         )
         .unwrap();

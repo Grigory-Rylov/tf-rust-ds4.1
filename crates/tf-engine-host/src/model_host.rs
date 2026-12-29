@@ -185,6 +185,7 @@ pub struct ModelHostConfig {
     pub clusters: bool,
     pub gemv_blocks: usize,
     pub pdl: bool,
+    pub aot_weakest: bool,
 }
 
 impl ModelHostConfig {
@@ -204,6 +205,7 @@ impl ModelHostConfig {
             clusters: true,
             gemv_blocks: 128,
             pdl: false,
+            aot_weakest: false,
         }
     }
 
@@ -503,7 +505,7 @@ impl<'a> ModelHost<'a> {
         let clusters = clusters_for(config.clusters, driver.capability(config.ordinal)?);
         let stream = Stream::new(driver, true)?;
         let kit = Kit::open(driver, &config.kit_dir)?;
-        let aot = aot::Set::load(driver, &ctx, &config.kit_dir.join("aot"))?;
+        let aot = aot::Set::load(driver, &ctx, &config.kit_dir.join("aot"), config.aot_weakest)?;
         let rope = DeviceBuffer::alloc(driver, buffer_bytes)?;
         for (j, name) in ROPE_FILES.iter().enumerate() {
             let path = config.kit_dir.join(name);

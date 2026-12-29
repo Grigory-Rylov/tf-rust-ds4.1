@@ -7,7 +7,10 @@ use std::path::Path;
 
 use tf_json::{Object, Value};
 
+pub mod engine_config;
 pub mod number;
+
+pub use engine_config::{EngineConfig, EngineConfigError, ServedK};
 
 pub use number::{number_text, unsigned_u32, unsigned_u64, NumError};
 

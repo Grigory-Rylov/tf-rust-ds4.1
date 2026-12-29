@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use tf_config::{Config, Format};
 
 use crate::checkpoint_drop;
-use crate::environment::{self, EnvError};
+use crate::environment::EnvError;
 use crate::mesh_shard::Error as ShardError;
 use crate::named::{Builder, Kind, Named};
 use crate::pack::Pack;
@@ -176,24 +176,17 @@ impl Default for Cache {
     }
 }
 
-fn env_raw(name: &str) -> Option<String> {
-    std::env::var(name).ok()
-}
-
 impl Cache {
     /// The cache TF_DSV41_PREPARED names, or None when unset.
     pub fn from_env(pack: &Pack, key: &Key) -> Result<Option<Cache>, PreparedError> {
-        let raw = env_raw("TF_DSV41_PREPARED");
-        let Some(dir) = environment::path("TF_DSV41_PREPARED", raw.as_deref())? else {
+        let cfg = tf_config::EngineConfig::from_process_env()
+            .map_err(|_| PreparedError::Environment(EnvError::InvalidEnvironment))?;
+        let Some(dir) = cfg.prepared_dir else {
             return Ok(None);
         };
+        let dir = dir.display().to_string();
         let digest = pack_digest(pack)?;
-        let write_raw = env_raw("TF_DSV41_PREPARED_WRITE");
-        let verify_raw = env_raw("TF_DSV41_PREPARED_VERIFY");
-        let write = environment::value_bool("TF_DSV41_PREPARED_WRITE", write_raw.as_deref(), false)?;
-        let verify =
-            environment::value_bool("TF_DSV41_PREPARED_VERIFY", verify_raw.as_deref(), false)?;
-        let c = Cache::open(&dir, digest, key, write, verify)?;
+        let c = Cache::open(&dir, digest, key, cfg.prepared_write, cfg.prepared_verify)?;
         if let Err(_e) = crate::prepared_only::write(&c, pack, key) {
             // checkpoint loading continues even when manifest publication fails
         }

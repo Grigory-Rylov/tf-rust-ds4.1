@@ -34,9 +34,10 @@ const MEDIA: &[&str] = &[
 ];
 const PY_SPACE: &[u8] = b" \t\n\r\x0b\x0c\x1c\x1d\x1e\x1f";
 
-/// The strict-input-limits switch (`TENSORFOLD_HTTP_STRICT_INPUT_LIMITS=1`).
+/// The strict-input-limits switch (`TENSORFOLD_HTTP_STRICT_INPUT_LIMITS=1`), loaded into the JSON parser's flag
+/// from the engine config at startup.
 pub fn strict_enabled() -> bool {
-    std::env::var("TENSORFOLD_HTTP_STRICT_INPUT_LIMITS").as_deref() == Ok("1")
+    tf_json::strict_input_limits()
 }
 
 /// `body.get(key)` when present and not null (Python's `body.get(key) is not None`).

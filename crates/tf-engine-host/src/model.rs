@@ -26,7 +26,6 @@ use crate::engram::{self, Hasher};
 use crate::engram_aio::Aio;
 use crate::engram_io::{Pool, Tables};
 use crate::engine::EngineError;
-use crate::environment::ProcessEnv;
 use crate::exact::Exact;
 use crate::exl3_experts;
 use crate::exl3_linear;
@@ -59,21 +58,6 @@ pub const MAX_STREAMS_DEFAULT: usize = draft::DEFAULT_STREAMS;
 /// The RDMA ring's slot (the served 4.25 MiB: a 16-row round's logits half fits).
 pub const RING_BYTES: usize = model_plan::RING_BYTES;
 
-/// `TF_DS_WAVES=1`: a prompt pass of more than wave_rows rows runs as two waves.
-pub fn waves_on() -> bool {
-    model_plan::waves_on(&ProcessEnv)
-}
-
-/// `TF_DS_2D_GU=parity`: the 2D split's experts with half the gate / up blocks a pair.
-pub fn parity_gu() -> bool {
-    model_plan::parity_gu(&ProcessEnv)
-}
-
-/// `TF_DS_PAR_ONE=0`: the served build's launches (main, then the rest's grouping and gate / up).
-pub fn par_one() -> bool {
-    model_plan::par_one(&ProcessEnv)
-}
-
 /// The model's options: every host-visible setting `Model::open` reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Options {
@@ -102,6 +86,7 @@ pub struct Options {
     pub rdma_devices: Option<String>, // the decode gathers over RDMA (not ported)
     pub rdma_kernels: Option<String>, // world 4: the rings' kernels' image (not ported)
     pub device: i32,                 // the CUDA ordinal
+    pub config: tf_config::EngineConfig, // the parsed engine settings (TF_* overrides of the defaults)
 }
 
 impl Default for Options {
@@ -132,6 +117,7 @@ impl Default for Options {
             rdma_devices: None,
             rdma_kernels: None,
             device: 0,
+            config: tf_config::EngineConfig::default(),
         }
     }
 }
@@ -366,6 +352,7 @@ pub struct Model<'a> {
     pub cfg: Config,
     pub rank: u32,
     pub world: u32,
+    pub config: tf_config::EngineConfig,
     pub streams: usize,
     pub round_ms: Vec<f64>,
     pub round_rows: usize,
@@ -430,62 +417,27 @@ impl<'a> Model<'a> {
         if o.world != 2 {
             return Err(EngineError::NotPortedYet);
         }
-        if waves_on() {
+        if model_plan::waves_on(&o.config) {
             return Err(EngineError::NotPortedYet);
         }
         if o.rdma_devices.is_some() {
             return Err(EngineError::NotPortedYet);
         }
-        let neighbor_rdma = match std::env::var("TF_DS_NEIGHBOR_RDMA").ok().as_deref() {
-            None | Some("0") => false,
-            Some("1") => true,
-            Some(_) => return Err(EngineError::BadNeighborMode),
-        };
-        if neighbor_rdma {
+        if o.config.neighbor_rdma {
             return Err(EngineError::NotFourNodes);
         }
-        if let Ok(v) = std::env::var("TF_DS_REPLAY_FLOOR") {
-            prompt::REPLAY_FLOOR.store(v == "1", Ordering::Relaxed);
-        }
-        prompt::split_env()?;
-        if let Ok(v) = std::env::var("TF_DS_TWO_HOP") {
-            comm::set_two_hop(v == "1");
-        }
+        prompt::REPLAY_FLOOR.store(o.config.replay_floor, Ordering::Relaxed);
+        prompt::split_env(&o.config);
+        comm::set_two_hop(o.config.two_hop);
         prompt::WAVES.store(false, Ordering::Relaxed);
         if o.streams == 0 || o.streams > draft::MAX_STREAMS {
             return Err(EngineError::BadStreams);
         }
-        if let Ok(v) = std::env::var("TF_DS_L2_SKIP") {
-            round::L2_SKIP.store(v.parse::<u8>().unwrap_or(0), Ordering::Relaxed);
+        round::L2_SKIP.store(o.config.l2_skip, Ordering::Relaxed);
+        for (i, mb) in o.config.l2_mb().into_iter().enumerate() {
+            round::L2_MB[i].store(mb, Ordering::Relaxed);
         }
-        for (i, name) in [
-            "TF_DS_L2_ATTN_MB",
-            "TF_DS_L2_MOE_MB",
-            "TF_DS_L2_NEXT_MB",
-            "TF_DS_L2_STRETCH_END_MB",
-        ]
-        .iter()
-        .enumerate()
-        {
-            if let Ok(v) = std::env::var(name) {
-                if let Ok(x) = v.parse::<u64>() {
-                    round::L2_MB[i].store(x, Ordering::Relaxed);
-                }
-            }
-        }
-        let mut delay = ops::l2_delay_ns();
-        if let Ok(v) = std::env::var("TF_EXL3_L2_DELAY_NS") {
-            if let Ok(x) = v.parse::<i64>() {
-                delay = x;
-            }
-        }
-        let mut rate = ops::l2_rate_gbps();
-        if let Ok(v) = std::env::var("TF_EXL3_L2_RATE_GBPS") {
-            if let Ok(x) = v.parse::<f64>() {
-                rate = x;
-            }
-        }
-        ops::set_l2(delay, rate);
+        ops::set_l2(o.config.l2_delay_ns, o.config.l2_rate_gbps);
 
         let round_ms: Vec<f64> = match &o.round_ms {
             Some(v) => v.clone(),
@@ -522,6 +474,7 @@ impl<'a> Model<'a> {
             &cfg,
             sp,
             o.drafts,
+            o.config.load_direct,
         )?;
         if o.drafts && w.dspark.is_none() {
             return Err(EngineError::NoDrafter);
@@ -529,7 +482,7 @@ impl<'a> Model<'a> {
 
         let fan = Fan::open(o.master, o.port, o.rank, o.world)?;
         let replay_floor = prompt::REPLAY_FLOOR.load(Ordering::Relaxed);
-        let idx_split = prompt::split_from_env()?.unwrap_or(0) as u32;
+        let idx_split = prompt::split_from(&o.config).unwrap_or(0) as u32;
         let settings = Settings {
             magic: Settings::TAG,
             world: o.world,
@@ -539,7 +492,7 @@ impl<'a> Model<'a> {
             drafts: o.drafts as u32,
             replay_floor: replay_floor as u32,
             idx_split,
-            neighbor_rdma: u32::from(neighbor_rdma),
+            neighbor_rdma: u32::from(o.config.neighbor_rdma),
             reserved: 0,
             pool: o.pool as u64,
         };
@@ -549,7 +502,7 @@ impl<'a> Model<'a> {
             Some(p) => p.clone(),
             None => o.kit_dir.join("aot"),
         };
-        let set = aot::Set::load(driver, &ctx, &aot_dir)?;
+        let set = aot::Set::load(driver, &ctx, &aot_dir, o.config.aot_weakest)?;
         let linear = read_kit(&o.kit_dir, "linear.cubin")?;
         let linear_img = AlignedImage::from_bytes(&linear);
         let pf = exl3_prefill::Kernels::load(driver, linear_img.bytes())?;
@@ -626,6 +579,7 @@ impl<'a> Model<'a> {
             plain,
             compressed,
             round_rows: o.round_rows,
+            config: &o.config,
         };
         let ch = Chunk::init(&eng0, &mut arena, CHUNK_ROWS, ctx_cap)?;
         let caches = Caches::init(&eng0, &mut arena, o.pool, o.streams)?;
@@ -650,6 +604,7 @@ impl<'a> Model<'a> {
             plain,
             compressed,
             round_rows: o.round_rows,
+            config: &o.config,
         };
 
         let ring_bytes = eng.ring_bytes();
@@ -769,6 +724,7 @@ impl<'a> Model<'a> {
             cfg,
             rank: o.rank,
             world: o.world,
+            config: o.config.clone(),
             streams: o.streams,
             round_ms,
             round_rows: o.round_rows,
@@ -866,6 +822,7 @@ impl<'a> Model<'a> {
             plain: self.plain,
             compressed: self.compressed,
             round_rows: self.round_rows,
+            config: &self.config,
         };
         // SAFETY: Engine only borrows fields of `self` (valid for the borrow of self at every call site) and the
         // Driver (which outlives Model<'a>). The returned Engine<'a> never escapes the calling method, and no field
@@ -1330,7 +1287,7 @@ impl<'a> Model<'a> {
     /// The rounds' GPU clocks (a profile): the forward's start and each stretch's ends, for its gaps.
     pub fn use_clock(&mut self, marks: u8) -> Result<(), EngineError> {
         self.rd.clk_marks = marks == 1 || marks == 3;
-        let r = model_plan::clock_ratio(&ProcessEnv);
+        let r = model_plan::clock_ratio(&self.config);
         self.rd.clk_ratio = if marks == 3 { Some(r) } else { None };
         self.rd.clk_layers = marks == 2 || marks == 3;
         if self.rd.clk == 0 {

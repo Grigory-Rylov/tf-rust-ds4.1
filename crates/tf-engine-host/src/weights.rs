@@ -518,12 +518,13 @@ struct Loader<'d, 's, D: Device> {
     aux: Vec<u8>,
     span: SpanBuf,
     direct: Option<pack_read::Reader>,
+    load_direct: bool,
     span_bytes: u64,
     span_ns: u128,
 }
 
 impl<'d, 's, D: Device> Loader<'d, 's, D> {
-    fn new(dev: &'d mut D, src: Source<'s>) -> Self {
+    fn new(dev: &'d mut D, src: Source<'s>, load_direct: bool) -> Self {
         Self {
             dev,
             src,
@@ -532,6 +533,7 @@ impl<'d, 's, D: Device> Loader<'d, 's, D> {
             aux: Vec::new(),
             span: SpanBuf::default(),
             direct: None,
+            load_direct,
             span_bytes: 0,
             span_ns: 0,
         }
@@ -601,7 +603,7 @@ impl<'d, 's, D: Device> Loader<'d, 's, D> {
         }
         if self.direct.is_none() {
             let path = format!("/proc/self/fd/{}", file.as_raw_fd());
-            let reader = match pack_read::Reader::open(Path::new(&path), pack_read::enabled()) {
+            let reader = match pack_read::Reader::open(Path::new(&path), pack_read::enabled(self.load_direct)) {
                 Ok(r) => r,
                 Err(_) => pack_read::Reader::from_file(
                     file.try_clone().map_err(|_| WeightsError::Io)?,
@@ -1233,8 +1235,9 @@ pub fn load<D: Device>(
     c: &Config,
     s: Split,
     dspark: bool,
+    load_direct: bool,
 ) -> Result<Weights<D::Buffer>, WeightsError> {
-    let mut l = Loader::new(dev, src);
+    let mut l = Loader::new(dev, src, load_direct);
     let embed = l.plain("embed.weight", None)?;
     l.w.embed = embed;
     let norm = l.plain("norm.weight", None)?;
@@ -1605,7 +1608,7 @@ mod tests {
             }
         }
         let mut dev = NoDevice;
-        let mut l = Loader::new(&mut dev, Source::Cache { file: &file, index: &ix });
+        let mut l = Loader::new(&mut dev, Source::Cache { file: &file, index: &ix }, true);
 
         let first = ix.get("first").unwrap();
         let last = ix.get("last").unwrap();
@@ -1666,6 +1669,7 @@ mod tests {
             },
             &c,
             s,
+            true,
             true,
         )
         .unwrap();

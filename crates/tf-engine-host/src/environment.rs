@@ -570,3 +570,35 @@ impl Env for ProcessEnv {
         std::env::var(name).ok()
     }
 }
+
+/// The engine's parsed settings seen through the `Env` trait the pure planners take (`model_plan::*`): each
+/// knob reads back the value the config parsed from the environment.
+impl Env for tf_config::EngineConfig {
+    fn get(&self, name: &str) -> Option<String> {
+        Some(match name {
+            "TF_DS_WAVES" => {
+                if self.waves {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                }
+            }
+            "TF_DS_2D_GU" => {
+                if self.parity_gu {
+                    "parity".to_string()
+                } else {
+                    "even".to_string()
+                }
+            }
+            "TF_DS_PAR_ONE" => {
+                if self.par_one {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                }
+            }
+            "TF_DS_CLOCK_RATIO" => self.clock_ratio.to_string(),
+            _ => return None,
+        })
+    }
+}

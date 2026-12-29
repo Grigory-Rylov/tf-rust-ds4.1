@@ -574,20 +574,9 @@ fn json_escape(text: &str) -> String {
 }
 
 fn run_prepare(args: PrepareArgs) -> Result<(), String> {
-    let rank = match args.rank {
-        Some(r) => r,
-        None => std::env::var("TF_TP_RANK")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0),
-    };
-    let world = match args.world {
-        Some(w) => w,
-        None => std::env::var("TF_TP_WORLD")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(2),
-    };
+    let cfg = tf_config::EngineConfig::from_process_env().map_err(|e| e.to_string())?;
+    let rank = args.rank.unwrap_or(cfg.rank);
+    let world = args.world.unwrap_or(cfg.world);
     let model = Path::new(&args.model);
     let out = Path::new(&args.out);
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -698,31 +687,28 @@ fn parse_follow_args(args: &[String]) -> Result<FollowArgs, String> {
 }
 
 fn run_follow(args: FollowArgs) -> Result<(), String> {
-    let mut overrides: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
-    if let Some(kit) = &args.kit {
-        overrides.insert("TF_DS_KIT", kit.clone());
+    let mut cfg = tf_config::EngineConfig::from_process_env().map_err(|e| e.to_string())?;
+    // A follower defaults to rank 1 when TF_TP_RANK is unset (the server is rank 0).
+    if tf_config::engine_config::process_env()("TF_TP_RANK").is_none() {
+        cfg.rank = 1;
+    }
+    if let Some(kit) = args.kit {
+        cfg.kit = Some(kit.into());
     }
     if let Some(n) = args.streams {
-        overrides.insert("TF_DS_STREAMS", n.to_string());
+        cfg.streams = n;
     }
     if let Some(n) = args.round_rows {
-        overrides.insert("TF_DS_ROUND_ROWS", n.to_string());
+        cfg.round_rows = n;
     }
     if let Some(n) = args.pool {
-        overrides.insert("TF_DS_WINDOW", n.to_string());
+        cfg.window = Some(n);
     }
-    let get = |name: &str| {
-        overrides
-            .get(name)
-            .cloned()
-            .or_else(|| std::env::var(name).ok())
-            .or_else(|| (name == "TF_TP_RANK").then(|| "1".to_string()))
-    };
-    native::follow_with(
+    native::follow_config(
         &args.model,
         None,
         NativeOptions::new(args.context, args.drafts),
-        get,
+        cfg,
     )
     .map_err(|e| format!("follow: {e}"))
 }
@@ -734,6 +720,7 @@ fn run(args: Args) -> Result<(), String> {
         NativeOptions::new(args.context, args.drafts),
     )
     .map_err(|e| format!("open: {e}"))?;
+    tf_json::set_strict_input_limits(loaded.config.strict_input_limits);
     let facts = loaded.facts.clone();
     let rows = loaded.rows.max(1);
     let cfg = LaneConfig::init(facts.clone(), rows, facts.drafts.max(1))

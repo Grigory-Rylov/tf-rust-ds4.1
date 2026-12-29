@@ -12,7 +12,6 @@ use tf_config::{Config, ConfigError, Format};
 use tf_json::{Object, Options, Value};
 use tf_safetensors::{DType, SafetensorsError};
 
-use crate::environment;
 use crate::exl3_layout;
 use crate::pack::{Info, Pack, PackError, Span};
 use crate::prepared::{self, Cache, Key, PreparedError, VERSION};
@@ -112,9 +111,9 @@ pub struct Manifest {
 }
 
 pub fn enabled() -> Result<bool, PreparedOnlyError> {
-    let raw = std::env::var("TF_DSV41_PREPARED_ONLY").ok();
-    environment::value_bool("TF_DSV41_PREPARED_ONLY", raw.as_deref(), false)
-        .map_err(|_| PreparedOnlyError::InvalidEnvironment)
+    let cfg = tf_config::EngineConfig::from_process_env()
+        .map_err(|_| PreparedOnlyError::InvalidEnvironment)?;
+    Ok(cfg.prepared_only)
 }
 
 pub fn entry_failure(_tag: &str) -> PreparedError {
@@ -222,12 +221,14 @@ pub fn from_env(
     if staged {
         return Err(PreparedOnlyError::PreparedStageUnsupported);
     }
-    let dir_raw = std::env::var("TF_DSV41_PREPARED").ok();
-    let dir = environment::path("TF_DSV41_PREPARED", dir_raw.as_deref())
-        .map_err(|_| PreparedOnlyError::InvalidEnvironment)?
-        .ok_or(PreparedOnlyError::PreparedDirectoryRequired)?;
-    let explicit = std::env::var("TF_DSV41_PREPARED_KEY").ok();
-    Ok(Some(open(&dir, rank, world, explicit.as_deref())?))
+    let cfg = tf_config::EngineConfig::from_process_env()
+        .map_err(|_| PreparedOnlyError::InvalidEnvironment)?;
+    let dir = cfg
+        .prepared_dir
+        .ok_or(PreparedOnlyError::PreparedDirectoryRequired)?
+        .display()
+        .to_string();
+    Ok(Some(open(&dir, rank, world, cfg.prepared_key.as_deref())?))
 }
 
 fn map_io(e: std::io::Error) -> PreparedOnlyError {

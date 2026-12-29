@@ -7,7 +7,6 @@ use std::ffi::c_void;
 use std::fmt;
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
 use std::path::Path;
 
@@ -147,6 +146,8 @@ pub struct Options<'a> {
     pub daily: u64,
     pub lookahead: u32,
     pub planned: bool,
+    /// TF_IMPRINT_VERIFY=1: each state written is read back and compared with the RAM state.
+    pub verify: bool,
 }
 
 pub struct Rows {
@@ -180,14 +181,13 @@ pub struct Rows {
 impl Rows {
     /// The store under `o.root` for `o.identity` (made 0700 when missing); its files are read, unreferenced blocks go.
     pub fn open(family: pc::Snapshots, o: Options<'_>) -> Result<*mut Rows, RowsError> {
+        let verify = o.verify;
         let mut r = Box::new(Self::init(family, o)?);
         make_path(&r.dir)?;
         r.scan()?;
         r.settle();
         r.stamp();
-        r.verify = std::env::var_os("TF_IMPRINT_VERIFY")
-            .map(|v| v.as_bytes().first().copied() == Some(b'1'))
-            .unwrap_or(false);
+        r.verify = verify;
         Ok(Box::into_raw(r))
     }
 
@@ -940,6 +940,7 @@ mod tests {
                 daily,
                 lookahead: 0,
                 planned,
+                verify: false,
             },
         )
         .unwrap();

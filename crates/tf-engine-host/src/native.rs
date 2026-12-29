@@ -3,8 +3,13 @@
 
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use tf_config::engine_config::{EngineConfig, EngineConfigError};
+pub use tf_config::engine_config::{
+    CHUNK_ROWS, DEFAULT_CONTEXT, MAX_STREAMS, MAX_STREAMS_DEFAULT, PASS_FROM_DEFAULT, RESUME_ROWS,
+    ROUND_DEFAULT_ROWS, ROUND_MAX_ROWS, ServedK,
+};
 use tf_lanes::backend::Backend;
 use tf_lanes::config::Model as Facts;
 use tf_lanes::prompt_cache;
@@ -18,18 +23,10 @@ use crate::rank_cache;
 
 pub const MODEL_TYPE: &str = "deepseek_v41";
 pub const FORMATS: &[&str] = &["exl3-mul1"];
-pub const DEFAULT_CONTEXT: i64 = 262144;
 pub const MAX_SEGMENTS: u32 = 1;
 pub const PROMPT_ROWS: u32 = 4096;
-pub const CHUNK_ROWS: usize = 4096;
 pub const WAVE_ROWS: usize = 2048;
-pub const RESUME_ROWS: usize = 2048;
-pub const MAX_STREAMS: usize = 32;
-pub const MAX_STREAMS_DEFAULT: usize = 4;
 pub const RING_BYTES: usize = 4456448;
-pub const ROUND_DEFAULT_ROWS: usize = 16;
-pub const ROUND_MAX_ROWS: usize = 64;
-pub const PASS_FROM_DEFAULT: usize = 8192;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeError {
@@ -50,6 +47,8 @@ pub enum NativeError {
     BadFixK,
     BadFill,
     BadPassRows,
+    BadNeighborMode,
+    BadIdxSplit,
     BadAddress,
     NoRdmaKernels,
     NoFreeSlot,
@@ -74,27 +73,14 @@ pub fn explain(err: NativeError) -> Option<&'static str> {
         NativeError::BadPassRows => "TF_DS_PASS_ROWS: a multiple of 2,048 from 2,048 to the build's pass rows; TF_DS_PASS_FROM: a position",
         NativeError::BadFill => "TF_FILL_CHUNKS, TF_FILL_FIRST and TF_FILL_ROUNDS: whole numbers (a prompt piece's chunks of 2,048 tokens, the first piece's, the other streams' rounds between two pieces)",
         NativeError::BadWindow => "TF_DS_WINDOW: the streams' shared positions, at least --context",
+        NativeError::BadNeighborMode => "TF_DS_NEIGHBOR_RDMA: 0 or 1",
+        NativeError::BadIdxSplit => "TF_DS_IDX_SPLIT: a whole number of columns",
         NativeError::SettingsDiffer => "a follower rank runs other settings than this server (the line above says which): give every rank the same TF_DS_STREAMS (the followers: --streams), TF_DS_ROUND_ROWS (--round-rows), RDMA devices, drafter, TF_DS_REPLAY_FLOOR and TF_DS_IDX_SPLIT, and every follower a --pool of at least the window (--context, or TF_DS_WINDOW)",
         NativeError::ContextFull => "the streams' prompts and budgets fill the context's pool: lower max_tokens, or retry when a stream ends",
         NativeError::PromptTooLong => "the prompt and its max_tokens do not fit the context window",
         NativeError::NoVisionKit => "this checkpoint reads images: its kit (TF_DS_KIT) needs vision/torch_fmha_sm120.cubin and vision/gate_bias_vl.safetensors",
         _ => return None,
     })
-}
-
-/// TF_DS_WAVES=1: a prompt pass of more than wave_rows rows runs as two waves.
-pub fn waves_on(get: impl Fn(&str) -> Option<String>) -> bool {
-    get("TF_DS_WAVES").as_deref() == Some("1")
-}
-
-/// TF_DS_2D_GU=parity: the 2D split's experts with half the gate / up blocks a pair.
-pub fn parity_gu(get: impl Fn(&str) -> Option<String>) -> bool {
-    get("TF_DS_2D_GU").as_deref() == Some("parity")
-}
-
-/// TF_DS_PAR_ONE=0 disables the parity split's combined decode gate / up launch.
-pub fn par_one(get: impl Fn(&str) -> Option<String>) -> bool {
-    get("TF_DS_PAR_ONE").as_deref() != Some("0")
 }
 
 /// Four decimal bytes separated by dots, as `link.parseIp`.
@@ -114,28 +100,27 @@ pub fn parse_ip(text: &str) -> Result<[u8; 4], NativeError> {
     Ok(out)
 }
 
-/// TF_DS_PASS_ROWS: a multiple of the resume grid, at most the build's pass rows.
-pub fn pass_rows(text: &str) -> Result<usize, NativeError> {
-    let n = text
-        .parse::<usize>()
-        .map_err(|_| NativeError::BadPassRows)?;
-    if n == 0 || n % RESUME_ROWS != 0 || n > CHUNK_ROWS {
-        return Err(NativeError::BadPassRows);
+/// Maps the config's parse error onto the native open error.
+fn native_error(e: EngineConfigError) -> NativeError {
+    match e {
+        EngineConfigError::BadWorld => NativeError::BadWorld,
+        EngineConfigError::UnsupportedWorld => NativeError::NotPortedYet,
+        EngineConfigError::BadRank => NativeError::BadRank,
+        EngineConfigError::BadPort => NativeError::BadPort,
+        EngineConfigError::BadArena => NativeError::BadArena,
+        EngineConfigError::BadWindow => NativeError::BadWindow,
+        EngineConfigError::BadRoundRows => NativeError::BadRoundRows,
+        EngineConfigError::BadRoundMs => NativeError::BadRoundMs,
+        EngineConfigError::BadStreams => NativeError::BadStreams,
+        EngineConfigError::BadNeighborMode => NativeError::BadNeighborMode,
+        EngineConfigError::BadFixK => NativeError::BadFixK,
+        EngineConfigError::BadFill => NativeError::BadFill,
+        EngineConfigError::BadPassRows => NativeError::BadPassRows,
+        EngineConfigError::BadIdxSplit => NativeError::BadIdxSplit,
+        EngineConfigError::NoMaster => NativeError::NoMaster,
+        EngineConfigError::NoRankCache => NativeError::NoRankCache,
+        EngineConfigError::NoKit => NativeError::NoKit,
     }
-    Ok(n)
-}
-
-/// TF_DS_ROUND_MS: comma-separated f64s with spaces trimmed.
-pub fn parse_ms(text: &str) -> Result<Vec<f64>, NativeError> {
-    let mut out = Vec::new();
-    for part in text.split(',') {
-        let part = part.trim_matches(' ');
-        out.push(part.parse::<f64>().map_err(|_| NativeError::BadRoundMs)?);
-    }
-    if out.is_empty() {
-        return Err(NativeError::BadRoundMs);
-    }
-    Ok(out)
 }
 
 /// The served options `native.open` receives from the server (`--context`, drafter, segments, slide).
@@ -185,6 +170,8 @@ pub struct ModelOptions {
     pub round_ms: Option<Vec<f64>>,
     pub streams: usize,
     pub vision_bias: Option<String>,
+    /// The parsed engine settings this open used (also read by the model's runtime paths).
+    pub config: EngineConfig,
 }
 
 impl ModelOptions {
@@ -222,15 +209,9 @@ impl ModelOptions {
             round_ms: None,
             streams: MAX_STREAMS_DEFAULT,
             vision_bias: None,
+            config: EngineConfig::default(),
         }
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ServedK {
-    Off,
-    All,
-    Solo,
 }
 
 /// The lane settings `native.open` reads from TF_* variables after the model opens.
@@ -250,27 +231,25 @@ pub struct LaneSettings {
 
 impl Default for LaneSettings {
     fn default() -> Self {
-        Self {
-            fix_k: None,
-            served_k: ServedK::Off,
-            fill_chunks: 0,
-            fill_first: 0,
-            fill_many: false,
-            fill_rounds: 4,
-            solo_overhead: false,
-            no_copies: false,
-            pass_rows: CHUNK_ROWS,
-            pass_from: PASS_FROM_DEFAULT,
-        }
+        Self::from_config(&EngineConfig::default())
     }
 }
 
-fn non_empty(value: Option<String>) -> Option<String> {
-    value.filter(|s| !s.is_empty())
-}
-
-fn env_flag(get: &impl Fn(&str) -> Option<String>, name: &str) -> bool {
-    get(name).is_some_and(|v| v != "0")
+impl LaneSettings {
+    pub fn from_config(c: &EngineConfig) -> Self {
+        Self {
+            fix_k: c.fix_k,
+            served_k: c.served_k,
+            fill_chunks: c.fill_chunks,
+            fill_first: c.fill_first,
+            fill_many: c.fill_many,
+            fill_rounds: c.fill_rounds,
+            solo_overhead: c.solo_overhead,
+            no_copies: c.no_copies,
+            pass_rows: c.pass_rows,
+            pass_from: c.pass_from,
+        }
+    }
 }
 
 /// Parses the host-side settings `native.open` reads before it calls the CUDA model.
@@ -281,157 +260,68 @@ pub fn parse_open_env(
     o: Options,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<(ModelOptions, LaneSettings), NativeError> {
-    let world = get("TF_TP_WORLD")
-        .map(|v| v.parse::<u32>().map_err(|_| NativeError::BadWorld))
-        .transpose()?
-        .unwrap_or(2);
-    if world != 2 && world != 4 {
-        return Err(NativeError::NotPortedYet);
-    }
-    let rank = get("TF_TP_RANK")
-        .map(|v| v.parse::<u32>().map_err(|_| NativeError::BadRank))
-        .transpose()?
-        .unwrap_or(0);
-    if rank >= world {
-        return Err(NativeError::BadRank);
-    }
-    let master = parse_ip(get("TF_TP_MASTER").as_deref().ok_or(NativeError::NoMaster)?)
-        .map_err(|_| NativeError::BadMaster)?;
-    let port = get("TF_TP_PORT")
-        .map(|v| v.parse::<u16>().map_err(|_| NativeError::BadPort))
-        .transpose()?
-        .unwrap_or(29620);
-    let arena_gib = get("TF_DS_ARENA_GIB")
-        .map(|v| v.parse::<usize>().map_err(|_| NativeError::BadArena))
-        .transpose()?
-        .unwrap_or(0);
-    let window = get("TF_DS_WINDOW")
-        .map(|v| v.parse::<usize>().map_err(|_| NativeError::BadWindow))
-        .transpose()?
-        .unwrap_or(o.context);
-    if window < o.context {
-        return Err(NativeError::BadWindow);
-    }
-    let rank_cache = get("TF_DS_RANK_CACHE").ok_or(NativeError::NoRankCache)?;
-    let kit = get("TF_DS_KIT").ok_or(NativeError::NoKit)?;
-    let round_rows = get("TF_DS_ROUND_ROWS")
-        .map(|v| v.parse::<usize>().map_err(|_| NativeError::BadRoundRows))
-        .transpose()?
-        .unwrap_or(ROUND_DEFAULT_ROWS);
-    let round_ms = get("TF_DS_ROUND_MS")
-        .map(|v| parse_ms(&v))
-        .transpose()?;
-    let streams = get("TF_DS_STREAMS")
-        .map(|v| v.parse::<usize>().map_err(|_| NativeError::BadStreams))
-        .transpose()?
-        .unwrap_or(MAX_STREAMS_DEFAULT);
+    let cfg = EngineConfig::from_env(&get).map_err(native_error)?;
+    parse_open_config(dir, kernels, o, cfg)
+}
 
-    let mut model = ModelOptions {
+/// `parse_open_env` with the config already parsed (the CLI overrides applied on top of the environment).
+pub fn parse_open_config(
+    dir: &str,
+    kernels: Option<&str>,
+    o: Options,
+    mut cfg: EngineConfig,
+) -> Result<(ModelOptions, LaneSettings), NativeError> {
+    cfg.context = o.context;
+    cfg.drafts = o.drafts;
+    cfg.validate().map_err(native_error)?;
+    let master = parse_ip(cfg.master.as_deref().ok_or(NativeError::NoMaster)?)
+        .map_err(|_| NativeError::BadMaster)?;
+    let rank_cache = cfg
+        .rank_cache
+        .as_ref()
+        .ok_or(NativeError::NoRankCache)?
+        .display()
+        .to_string();
+    let kit = cfg.kit.as_ref().ok_or(NativeError::NoKit)?.display().to_string();
+    let model = ModelOptions {
         model_dir: dir.to_string(),
         cache_dir: rank_cache,
         kit_dir: kit,
         aot_dir: kernels.map(str::to_string),
-        rank,
-        world,
+        rank: cfg.rank,
+        world: cfg.world,
         master,
-        port,
-        engram_dir: get("TF_DS_ENGRAM"),
-        token_map: get("TF_DS_TOKEN_MAP"),
-        rdma_devices: non_empty(get("TF_RDMA_DEVICES")),
-        rdma_kernels: get("TF_DS_RDMA_KERNELS"),
-        graphs: env_flag(&get, "TF_DS_GRAPHS"),
-        side: env_flag(&get, "TF_DS_HC_SIDE"),
-        prefetch: env_flag(&get, "TF_DS_L2_PREFETCH"),
-        engram_aio: env_flag(&get, "TF_DS_ENGRAM_AIO"),
-        pool: window,
-        context: o.context,
-        drafts: o.drafts,
-        arena_bytes: arena_gib.wrapping_shl(30),
-        round_rows,
-        round_ms,
-        streams,
+        port: cfg.port,
+        engram_dir: cfg.engram_dir.as_ref().map(|p| p.display().to_string()),
+        token_map: cfg.token_map.as_ref().map(|p| p.display().to_string()),
+        rdma_devices: cfg.rdma_devices.clone(),
+        rdma_kernels: cfg.rdma_kernels.as_ref().map(|p| p.display().to_string()),
+        graphs: cfg.graphs,
+        side: cfg.side,
+        prefetch: cfg.prefetch,
+        engram_aio: cfg.engram_aio,
+        pool: cfg.window_or_context(),
+        context: cfg.context,
+        drafts: cfg.drafts,
+        arena_bytes: cfg.arena_gib.wrapping_shl(30),
+        round_rows: cfg.round_rows,
+        round_ms: cfg.round_ms.clone(),
+        streams: cfg.streams,
         vision_bias: None,
+        config: cfg.clone(),
     };
-    if model.streams == 0 || model.streams > MAX_STREAMS {
-        return Err(NativeError::BadStreams);
-    }
-    if let Some(ms) = &model.round_ms {
-        if ms.is_empty() {
-            return Err(NativeError::BadRoundMs);
-        }
-    }
-    if model.round_rows < ROUND_DEFAULT_ROWS || model.round_rows > ROUND_MAX_ROWS {
-        return Err(NativeError::BadRoundRows);
-    }
-
-    let mut lane = LaneSettings::default();
-    if let Some(text) = get("TF_DS_FIX_K") {
-        lane.fix_k = Some(
-            text.parse::<usize>()
-                .map_err(|_| NativeError::BadFixK)?,
-        );
-    }
-    if let Some(text) = get("TF_DS_SERVED_K") {
-        lane.served_k = match text.as_str() {
-            "1" | "all" => ServedK::All,
-            "solo" => ServedK::Solo,
-            _ => ServedK::Off,
-        };
-    }
-    if let Some(text) = get("TF_FILL_CHUNKS") {
-        lane.fill_chunks = text
-            .parse::<usize>()
-            .map_err(|_| NativeError::BadFill)?;
-    }
-    if let Some(text) = get("TF_FILL_FIRST") {
-        lane.fill_first = text
-            .parse::<usize>()
-            .map_err(|_| NativeError::BadFill)?;
-    }
-    lane.fill_many = env_flag(&get, "TF_FILL_MANY");
-    if let Some(text) = get("TF_FILL_ROUNDS") {
-        lane.fill_rounds = text
-            .parse::<u32>()
-            .map_err(|_| NativeError::BadFill)?;
-    }
-    lane.solo_overhead = env_flag(&get, "TF_DS_SOLO_OVERHEAD");
-    lane.no_copies = env_flag(&get, "TF_DS_NO_COPIES");
-    if let Some(text) = get("TF_DS_PASS_ROWS") {
-        lane.pass_rows = pass_rows(&text)?;
-    }
-    if let Some(text) = get("TF_DS_PASS_FROM") {
-        lane.pass_from = text
-            .parse::<usize>()
-            .map_err(|_| NativeError::BadPassRows)?;
-    }
-    model.vision_bias = None;
-    Ok((model, lane))
+    Ok((model, LaneSettings::from_config(&cfg)))
 }
 
 /// Device bytes this rank's weights take: the size of its file under TF_DS_RANK_CACHE.
 pub fn weight_bytes(get: impl Fn(&str) -> Option<String>) -> u64 {
-    let Some(cache) = get("TF_DS_RANK_CACHE") else {
+    let Ok(cfg) = EngineConfig::from_env(&get) else {
         return 0;
     };
-    let world = match get("TF_TP_WORLD") {
-        Some(text) => match text.parse::<u32>() {
-            Ok(world) => world,
-            Err(_) => return 0,
-        },
-        None => 2,
-    };
-    let rank = match get("TF_TP_RANK") {
-        Some(text) => match text.parse::<u32>() {
-            Ok(rank) => rank,
-            Err(_) => return 0,
-        },
-        None => 0,
-    };
-    if rank >= world {
+    let Some(dir) = cfg.rank_cache else {
         return 0;
-    }
-    let dir = Path::new(&cache);
-    let Ok(name) = rank_cache::find(dir, rank, world) else {
+    };
+    let Ok(name) = rank_cache::find(&dir, cfg.rank, cfg.world) else {
         return 0;
     };
     fs::metadata(dir.join(name)).map(|m| m.len()).unwrap_or(0)
@@ -500,6 +390,8 @@ pub struct Loaded {
     pub lane_vision: Option<LaneVision>,
     /// The other streams' rounds between two pieces of a prompt pass (`TF_FILL_ROUNDS`).
     pub fill_rounds: u32,
+    /// The engine settings this open parsed (strict input limits, the prepared layout, ...).
+    pub config: tf_config::EngineConfig,
 }
 
 impl Loaded {
@@ -541,13 +433,14 @@ fn to_model_options(o: ModelOptions) -> model::Options {
         rdma_devices: o.rdma_devices,
         rdma_kernels: o.rdma_kernels,
         device: 0,
+        config: o.config,
     }
 }
 
 /// Loads rank 0 and links rank 1 (which must start against `TF_TP_MASTER:TF_TP_PORT`); the pool holds
 /// `TF_DS_WINDOW` positions (else `o.context`), a stream at most `o.context`.
 pub fn open(dir: &str, kernels: Option<&str>, o: Options) -> Result<Loaded, OpenError> {
-    open_with(dir, kernels, o, |name| std::env::var(name).ok())
+    open_with(dir, kernels, o, tf_config::engine_config::process_env())
 }
 
 /// `open` with the environment supplied (tests).
@@ -557,10 +450,22 @@ pub fn open_with(
     o: Options,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<Loaded, OpenError> {
-    let (model_opts, lane) = parse_open_env(dir, kernels, o, &get)?;
+    let cfg = EngineConfig::from_env(&get).map_err(native_error)?;
+    open_config(dir, kernels, o, cfg)
+}
+
+/// `open_with` with the config already parsed.
+pub fn open_config(
+    dir: &str,
+    kernels: Option<&str>,
+    o: Options,
+    cfg: EngineConfig,
+) -> Result<Loaded, OpenError> {
+    let (model_opts, lane) = parse_open_config(dir, kernels, o, cfg)?;
     if model_opts.rank != 0 {
         return Err(OpenError::Native(NativeError::BadRank));
     }
+    let config = model_opts.config.clone();
     let driver_box = Box::new(Driver::open().map_err(|e| OpenError::Cuda(format!("{e:?}")))?);
     // SAFETY: `driver_box` is moved into `State` beside `m` and is dropped after `m` (field order), so the
     // model's `&'static Driver` never dangles while the model lives.
@@ -610,6 +515,7 @@ pub fn open_with(
         snaps,
         lane_vision: None,
         fill_rounds,
+        config,
     })
 }
 
@@ -625,7 +531,18 @@ pub fn follow_with(
     o: Options,
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<(), OpenError> {
-    let (model_opts, _lane) = parse_open_env(dir, kernels, o, &get)?;
+    let cfg = EngineConfig::from_env(&get).map_err(native_error)?;
+    follow_config(dir, kernels, o, cfg)
+}
+
+/// `follow_with` with the config already parsed.
+pub fn follow_config(
+    dir: &str,
+    kernels: Option<&str>,
+    o: Options,
+    cfg: EngineConfig,
+) -> Result<(), OpenError> {
+    let (model_opts, _lane) = parse_open_config(dir, kernels, o, cfg)?;
     if model_opts.rank == 0 {
         return Err(OpenError::Native(NativeError::BadRank));
     }
@@ -669,31 +586,14 @@ mod tests {
         assert_eq!(MAX_STREAMS, 32);
         assert_eq!(MAX_STREAMS_DEFAULT, 4);
         assert_eq!(RING_BYTES, 4456448);
-        assert!(waves_on(env(&[("TF_DS_WAVES", "1")])));
-        assert!(!waves_on(env(&[("TF_DS_WAVES", "0")])));
-        assert!(parity_gu(env(&[("TF_DS_2D_GU", "parity")])));
-        assert!(!parity_gu(env(&[("TF_DS_2D_GU", "even")])));
-        assert!(par_one(env(&[])));
-        assert!(!par_one(env(&[("TF_DS_PAR_ONE", "0")])));
     }
 
     #[test]
-    fn ip_and_row_parsers_match_the_reference() {
+    fn ip_parser_matches_the_reference() {
         assert_eq!(parse_ip("192.0.2.7"), Ok([192, 0, 2, 7]));
         assert_eq!(parse_ip("10.200.30"), Err(NativeError::BadAddress));
         assert_eq!(parse_ip("10.0.0.1.2"), Err(NativeError::BadAddress));
         assert_eq!(parse_ip("256.0.0.1"), Err(NativeError::BadAddress));
-
-        assert_eq!(pass_rows("2048"), Ok(2048));
-        assert_eq!(pass_rows("4096"), Ok(4096));
-        assert_eq!(pass_rows("0"), Err(NativeError::BadPassRows));
-        assert_eq!(pass_rows("3000"), Err(NativeError::BadPassRows));
-        assert_eq!(pass_rows("8192"), Err(NativeError::BadPassRows));
-
-        assert_eq!(parse_ms("1, 2.5, -3"), Ok(vec![1.0, 2.5, -3.0]));
-        assert_eq!(parse_ms(""), Err(NativeError::BadRoundMs));
-        assert_eq!(parse_ms("1,,2"), Err(NativeError::BadRoundMs));
-        assert_eq!(parse_ms("x"), Err(NativeError::BadRoundMs));
     }
 
     #[test]

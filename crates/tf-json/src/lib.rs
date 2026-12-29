@@ -4,8 +4,8 @@
 //! ordered objects, arbitrary-precision ints, WTF-8 strings (lone surrogates kept as bytes),
 //! `json.dumps` separators/escapes and `repr(float)` formatting.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
-use std::env;
 
 const MAX_DEPTH: usize = 900;
 const STRICT_MAX_DEPTH: usize = 64;
@@ -420,10 +420,21 @@ pub fn float_repr(f: f64) -> Vec<u8> {
 
 // -- parser -----------------------------------------------------------------------------------------------------------
 
+static STRICT_INPUT_LIMITS: AtomicBool = AtomicBool::new(false);
+
+/// Sets the strict-input-limits switch (`TENSORFOLD_HTTP_STRICT_INPUT_LIMITS=1`): the engine's `EngineConfig`
+/// loads it once at startup, the parser reads it here.
+pub fn set_strict_input_limits(on: bool) {
+    STRICT_INPUT_LIMITS.store(on, Ordering::Relaxed);
+}
+
+/// The strict-input-limits switch, off until `set_strict_input_limits(true)`.
+pub fn strict_input_limits() -> bool {
+    STRICT_INPUT_LIMITS.load(Ordering::Relaxed)
+}
+
 fn strict_enabled() -> bool {
-    env::var("TENSORFOLD_HTTP_STRICT_INPUT_LIMITS")
-        .map(|v| v == "1")
-        .unwrap_or(false)
+    strict_input_limits()
 }
 
 /// Decode `bytes` as UTF-8 (a BOM dropped, surrogates passed) and parse one JSON document.

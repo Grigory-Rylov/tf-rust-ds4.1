@@ -7,6 +7,8 @@ description = "Rust port of TensorFold's DeepSeek-V4.1-Flash config and CSA2 top
 
 [dependencies]
 tf-json = { path = "../tf-json" }
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 sha2 = "0.10"
+serde_json = "1"

@@ -174,6 +174,7 @@ pub struct Engine<'a> {
     pub plain: Rope,
     pub compressed: Rope,
     pub round_rows: usize,
+    pub config: &'a tf_config::EngineConfig,
 }
 
 impl<'a> Engine<'a> {
@@ -578,7 +579,7 @@ impl Chunk {
                     every: ch.every,
                 };
             }
-            if let Some(split_from) = split_from_env()? {
+            if let Some(split_from) = split_from(e.config) {
                 if ch.max_comp >= split_from && e.comm.world() > 1 {
                     ch.split_top = a.take(cap * c.index_topk as usize * 8)?;
                     ch.split_vis = a.take(cap * 8)?;
@@ -1263,39 +1264,25 @@ pub fn mm(
     mm_rows(e, ch, ch.n, l, x, ldx, out, out_type, os)
 }
 
-/// split_from from a TF_DS_IDX_SPLIT string: unset or 0 -> None (as served), 1 -> idx_split::DEFAULT_MIN, N -> N.
-fn parse_split(v: Option<&str>) -> Result<Option<usize>, EngineError> {
-    let Some(s) = v else {
-        return Ok(None);
-    };
-    let x: usize = s.parse().map_err(|_| EngineError::BadIdxSplit)?;
-    Ok(if x == 0 {
-        None
-    } else if x == 1 {
-        Some(idx_split::DEFAULT_MIN)
-    } else {
-        Some(x)
+/// split_from from the config's TF_DS_IDX_SPLIT: 1 from idx_split.default_min columns, a larger number from that
+/// many; unset or 0: as served.
+pub fn split_from(config: &tf_config::EngineConfig) -> Option<usize> {
+    config.idx_split.map(|x| {
+        if x == 1 {
+            idx_split::DEFAULT_MIN
+        } else {
+            x as usize
+        }
     })
 }
 
-/// split_from from TF_DS_IDX_SPLIT: 1 from idx_split.default_min columns, a larger number from that many; unset or 0:
-/// as served.
-pub fn split_from_env() -> Result<Option<usize>, EngineError> {
-    match std::env::var("TF_DS_IDX_SPLIT") {
-        Ok(v) => parse_split(Some(&v)),
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => Err(EngineError::BadIdxSplit),
-    }
-}
-
-/// Reads and validates TF_DS_IDX_SPLIT (the Zig `splitEnv`; the Rust port reads it where it is needed).
-pub fn split_env() -> Result<(), EngineError> {
-    if let Some(split_from) = split_from_env()? {
+/// Announces a configured TF_DS_IDX_SPLIT (the Zig `splitEnv`).
+pub fn split_env(config: &tf_config::EngineConfig) {
+    if let Some(split_from) = split_from(config) {
         eprintln!(
             "the keyed indexer layers' rows of {split_from} columns or more split over the nodes (TF_DS_IDX_SPLIT)"
         );
     }
-    Ok(())
 }
 
 /// attention_k: the partial pa [n, D] fp32 of this rank's heads; the chunk's keys go into the layer's window ring
@@ -1890,7 +1877,7 @@ fn indexer(
     }
     // TF_DS_IDX_SPLIT: a keyed layer's rows of split_from columns or more, each row seeing k of them, split by columns
     // over the run's nodes in the same row blocks (idx_split.rs): the same k keys, so the same columns out
-    let split_from = split_from_env()?.unwrap_or(0);
+    let split_from = split_from(e.config).unwrap_or(0);
     let world = e.comm.world() as usize;
     if keyed
         && split_from != 0
@@ -2987,18 +2974,24 @@ mod tests {
 
     #[test]
     fn split_env_parse() {
-        assert!(matches!(parse_split(None), Ok(None)));
-        assert!(matches!(parse_split(Some("0")), Ok(None)));
-        assert!(matches!(
-            parse_split(Some("1")),
-            Ok(Some(idx_split::DEFAULT_MIN))
-        ));
-        assert!(matches!(parse_split(Some("4096")), Ok(Some(4096))));
-        assert!(matches!(parse_split(Some("")), Err(EngineError::BadIdxSplit)));
-        assert!(matches!(
-            parse_split(Some("x")),
-            Err(EngineError::BadIdxSplit)
-        ));
+        let cfg = |raw: Option<&str>| {
+            tf_config::EngineConfig::from_env(|name| {
+                if name == "TF_DS_IDX_SPLIT" {
+                    raw.map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        };
+        assert_eq!(split_from(&cfg(None).unwrap()), None);
+        assert_eq!(split_from(&cfg(Some("0")).unwrap()), None);
+        assert_eq!(
+            split_from(&cfg(Some("1")).unwrap()),
+            Some(idx_split::DEFAULT_MIN)
+        );
+        assert_eq!(split_from(&cfg(Some("4096")).unwrap()), Some(4096));
+        assert!(cfg(Some("")).is_err());
+        assert!(cfg(Some("x")).is_err());
     }
 
     #[test]

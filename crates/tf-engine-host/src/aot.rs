@@ -137,7 +137,7 @@ pub struct Set<'a> {
 
 impl<'a> Set<'a> {
     /// Loads every cubin listed in `dir`/aot.json into its own module, opting kernels into shared memory above 48 KiB.
-    pub fn load(driver: &'a Driver, ctx: &Context<'_>, dir: &Path) -> Result<Set<'a>, AotError> {
+    pub fn load(driver: &'a Driver, ctx: &Context<'_>, dir: &Path, weakest: bool) -> Result<Set<'a>, AotError> {
         let json_path = dir.join("aot.json");
         let text = read_limited(&json_path, JSON_LIMIT)?;
         let parsed = aot_select::parse_set(&text).map_err(AotError::Json)?;
@@ -169,9 +169,6 @@ impl<'a> Set<'a> {
                 told: AtomicBool::new(false),
             });
         }
-        let weakest = std::env::var_os("TF_AOT_WEAKEST")
-            .map(|v| v == "1")
-            .unwrap_or(false);
         Ok(Set {
             specs,
             kernels,
