@@ -92,6 +92,7 @@ impl Default for Model {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Config {
     pub solo_head_overhead_ms: Option<f64>, // fixed overhead for a lone head window; null keeps the live estimate
     pub copy_proposals: bool,               // suffix-lookup copy windows; false opts a backend out

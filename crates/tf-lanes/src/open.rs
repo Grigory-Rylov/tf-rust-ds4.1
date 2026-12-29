@@ -32,7 +32,7 @@ pub fn is_cancelled(err: &BoxError) -> bool {
 }
 
 /// Prefill a stream, draw its first token and ask for its first drafts; it takes part from the next round.
-pub fn add(e: &mut Engine<'_>, s: &mut Stream) -> BackendResult<()> {
+pub fn add(e: &mut Engine, s: &mut Stream) -> BackendResult<()> {
     trail::event(
         e,
         &[f("ev", trail::str("add")), f("stream", trail::str(&s.id))],
@@ -47,7 +47,7 @@ pub fn add(e: &mut Engine<'_>, s: &mut Stream) -> BackendResult<()> {
 }
 
 /// After the prompt pass: the first token drawn and committed, the first drafts asked; rounds from the next.
-pub fn opened(e: &mut Engine<'_>, s: &mut Stream) -> BackendResult<()> {
+pub fn opened(e: &mut Engine, s: &mut Stream) -> BackendResult<()> {
     if s.is_cancelled() {
         // cancelled in its last chunk: no first token
         e.backend.release(s);
@@ -137,12 +137,12 @@ pub fn opened(e: &mut Engine<'_>, s: &mut Stream) -> BackendResult<()> {
 }
 
 /// Whether the backend can run a prompt pass a chunk at a time between rounds (`fillStream`).
-pub fn fills(e: &Engine<'_>) -> bool {
+pub fn fills(e: &Engine) -> bool {
     e.backend.has_prefill_step()
 }
 
 /// One chunk of a stream's prompt pass; true once the stream is opened and joins the next round.
-pub fn fill_stream(e: &mut Engine<'_>, s: &mut Stream, first: bool) -> BackendResult<bool> {
+pub fn fill_stream(e: &mut Engine, s: &mut Stream, first: bool) -> BackendResult<bool> {
     if first {
         trail::event(
             e,

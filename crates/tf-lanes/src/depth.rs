@@ -93,12 +93,12 @@ impl Default for Overhead {
     }
 }
 
-pub struct Rule<'a> {
+pub struct Rule {
     pub k: Constants,
-    pub prior: &'a [f64],
+    pub prior: Vec<f64>,
     pub most_drafts: u32,
-    pub family_costs: &'a Table,
-    pub shared_costs: &'a Table,
+    pub family_costs: Table,
+    pub shared_costs: Table,
     pub mtp_step_ms: f64,
     pub plain_guard: bool,
     pub node_probabilities: bool,
@@ -110,7 +110,7 @@ pub struct Rule<'a> {
     pub greedy_overhead: Vec<Overhead>, // overhead from rounds without a sampled stream
 }
 
-impl<'a> Rule<'a> {
+impl Rule {
     pub fn deinit(&mut self) {
         self.round_ms = Table::new();
         self.overhead = Vec::new();
@@ -361,7 +361,7 @@ impl<'a> Rule<'a> {
         let head = alloc::HeadCost { step_ms: self.mtp_step_ms, batched: self.batched_heads };
         let max_rows = std::cmp::max(whos.len() as u64, self.batch_rows as u64);
         let fixed = self.fixed_ms(whos.len(), sampled);
-        let mut counts = alloc::allocate_drafts(&ones, &probs, self.shared_costs, fixed, max_rows, head);
+        let mut counts = alloc::allocate_drafts(&ones, &probs, &self.shared_costs, fixed, max_rows, head);
         if self.plain_guard {
             // no draft where none pays; a probe after a growing run of plain rounds
             for (w, c) in whos.iter().zip(counts.iter_mut()) {
@@ -476,21 +476,21 @@ fn distance(a: u32, b: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn empty_rule<'a>(
-        prior: &'a [f64],
+    fn empty_rule(
+        prior: &[f64],
         most_drafts: u32,
-        family_costs: &'a Table,
-        shared_costs: &'a Table,
+        family_costs: &Table,
+        shared_costs: &Table,
         mtp_step_ms: f64,
         plain_guard: bool,
         batch_rows: u32,
-    ) -> Rule<'a> {
+    ) -> Rule {
         Rule {
             k: Constants::default(),
-            prior,
+            prior: prior.to_vec(),
             most_drafts,
-            family_costs,
-            shared_costs,
+            family_costs: family_costs.clone(),
+            shared_costs: shared_costs.clone(),
             mtp_step_ms,
             plain_guard,
             node_probabilities: false,

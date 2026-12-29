@@ -58,13 +58,13 @@ pub fn list(xs: Vec<Value>) -> Value {
     Value::List(xs)
 }
 
-pub fn event(e: &mut Engine<'_>, fields: &[Field]) {
+pub fn event(e: &mut Engine, fields: &[Field]) {
     if let Some(log) = e.log.as_mut() {
         log.add(fields);
     }
 }
 
-pub fn pipe(e: &mut Engine<'_>, s: &Stream, before: Option<Mode>, got: &[u32]) {
+pub fn pipe(e: &mut Engine, s: &Stream, before: Option<Mode>, got: &[u32]) {
     event(
         e,
         &[
@@ -88,7 +88,7 @@ pub fn mode_name(m: Option<Mode>) -> Value {
 }
 
 /// Fill in queued draws' tokens where the recorder reads them: the end of an admission or a step.
-pub fn resolve(e: &mut Engine<'_>) -> BackendResult<()> {
+pub fn resolve(e: &mut Engine) -> BackendResult<()> {
     if e.log.is_none() {
         return Ok(());
     }
@@ -105,7 +105,7 @@ pub fn resolve(e: &mut Engine<'_>) -> BackendResult<()> {
     Ok(())
 }
 
-pub fn finish(e: &mut Engine<'_>, s: &Stream) {
+pub fn finish(e: &mut Engine, s: &Stream) {
     event(
         e,
         &[
@@ -134,7 +134,7 @@ pub fn table(t: &Table) -> Value {
 }
 
 /// The loop's state after a step: the recorder's `state` event, field for field.
-pub fn state(e: &mut Engine<'_>) {
+pub fn state(e: &mut Engine) {
     if e.log.is_none() {
         return;
     }
@@ -266,7 +266,7 @@ mod tests {
         }
     }
 
-    fn engine(cfg: &Config) -> Engine<'_> {
+    fn engine(cfg: &Config) -> Engine {
         let mut e = Engine::init(cfg, Box::new(MockBackend), Box::new(MockClock));
         e.log = Some(Log::new());
         e

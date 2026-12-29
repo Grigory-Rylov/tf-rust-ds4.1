@@ -73,7 +73,7 @@ impl HostCondvar {
 
 pub struct LaneHost {
     /// The lane core (raw pointer: the caller keeps it alive for the host, and its cfg outlives it).
-    pub core: *mut engine::Engine<'static>,
+    pub core: *mut engine::Engine,
     pub info_: api::Info,
     pub min_match: i64,
     pub mutex: HostMutex,
@@ -290,13 +290,12 @@ impl proposer::Proposer for ProposerPtr {
 }
 
 impl LaneHost {
-    pub fn init(core: &mut engine::Engine<'_>, info: api::Info) -> LaneHost {
+    pub fn init(core: &mut engine::Engine, info: api::Info) -> LaneHost {
         let mut enforced = info;
         enforced.loop_guard = true;
-        // SAFETY: the caller keeps `core` alive for the host's lifetime, and the engine's cfg outlives `core`;
-        // the pointer is only used on the engine thread (or for read-only queries under the host lock).
-        let core: *mut engine::Engine<'static> =
-            core as *mut engine::Engine<'_> as *mut engine::Engine<'static>;
+        // SAFETY: the caller keeps `core` alive for the host's lifetime; the pointer is only used on the engine
+        // thread (or for read-only queries under the host lock).
+        let core: *mut engine::Engine = core as *mut engine::Engine;
         LaneHost {
             core,
             info_: enforced,

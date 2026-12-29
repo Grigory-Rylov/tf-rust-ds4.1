@@ -83,7 +83,7 @@ pub struct Copy {
 
 /// Forced tokens first, then a copied continuation, then the head's drafts (Python `_plan_window`).
 pub fn plan(
-    e: &mut Engine<'_>,
+    e: &mut Engine,
     s: &mut Stream,
     copied: Option<&Copy>,
 ) -> BackendResult<Plan> {
@@ -177,7 +177,7 @@ pub fn plan(
 }
 
 /// Suffix-match branches grafted onto the planned drafts, up to cfg.fill_lanes rows.
-fn fill_lanes(e: &mut Engine<'_>, s: &mut Stream, p: &mut Plan) -> BackendResult<()> {
+fn fill_lanes(e: &mut Engine, s: &mut Stream, p: &mut Plan) -> BackendResult<()> {
     let first = p.count();
     let room = (e.cfg.fill_lanes as usize)
         .saturating_sub(1 + first)
@@ -244,7 +244,7 @@ fn fill_lanes(e: &mut Engine<'_>, s: &mut Stream, p: &mut Plan) -> BackendResult
 
 /// Graft candidates: the context's while its rows land, then Recall's while its do (both on a probe round); own first.
 pub fn candidates(
-    e: &Engine<'_>,
+    e: &Engine,
     s: &Stream,
     room: usize,
     probe_round: bool,
@@ -278,7 +278,7 @@ pub fn candidates(
 
 /// The planned drafts' trunk of `levels` lanes: host drafts as they are, held ones with the head's ranks (null: unread).
 fn head_trunk(
-    e: &mut Engine<'_>,
+    e: &mut Engine,
     s: &mut Stream,
     p: &Plan,
     levels: usize,
@@ -302,7 +302,7 @@ fn head_trunk(
 
 /// A copy from the context backed by `enter_match` ids (Python `_copy_proposal`), else Recall's when it should pay.
 /// Without copy_proposals (TF_DS_NO_COPIES=1 on a drafted DeepSeek stream) the suffix-lookup copies are skipped.
-pub fn copy_proposal(e: &Engine<'_>, s: &mut Stream) -> Copy {
+pub fn copy_proposal(e: &Engine, s: &mut Stream) -> Copy {
     if e.cfg.max_copy == 0 || !s.force.is_empty() {
         return Copy::default();
     }
@@ -340,7 +340,7 @@ pub fn copy_proposal(e: &Engine<'_>, s: &mut Stream) -> Copy {
 
 pub fn copy_ahead(ptr: *mut c_void, w: *const depth::Who) -> bool {
     unsafe {
-        let e = &mut *(ptr as *mut Engine<'_>);
+        let e = &mut *(ptr as *mut Engine);
         let Some(sp) = (*w).stream else {
             return false;
         };
@@ -350,7 +350,7 @@ pub fn copy_ahead(ptr: *mut c_void, w: *const depth::Who) -> bool {
     }
 }
 
-pub fn probe(e: *mut Engine<'_>) -> depth::Probe {
+pub fn probe(e: *mut Engine) -> depth::Probe {
     depth::Probe {
         ptr: e as *mut c_void,
         copy: copy_ahead,
@@ -380,7 +380,7 @@ pub fn any_sampled(plans: &[Plan]) -> bool {
 }
 
 /// Trim draft prefixes by landing probability to the shared width with the most expected tokens a ms.
-pub fn allocate(e: &mut Engine<'_>, plans: &mut [Plan]) -> BackendResult<()> {
+pub fn allocate(e: &mut Engine, plans: &mut [Plan]) -> BackendResult<()> {
     let n = plans.len();
     let mut fixed = vec![0u32; n];
     let mut probs: Vec<Vec<f64>> = Vec::with_capacity(n);
@@ -457,7 +457,7 @@ pub fn allocate(e: &mut Engine<'_>, plans: &mut [Plan]) -> BackendResult<()> {
 }
 
 /// The head's chance for each held draft, else chain chances from the stream's per-depth acceptance.
-pub fn node_chances(e: &mut Engine<'_>, s: &mut Stream, n: usize) -> BackendResult<Vec<f64>> {
+pub fn node_chances(e: &mut Engine, s: &mut Stream, n: usize) -> BackendResult<Vec<f64>> {
     if e.cfg.node_probabilities {
         let mut out = vec![0.0f64; n];
         if e.backend.probabilities(s, &mut out)? {
@@ -469,7 +469,7 @@ pub fn node_chances(e: &mut Engine<'_>, s: &mut Stream, n: usize) -> BackendResu
 }
 
 /// Structured output: the rows an accepted path can use, each row's bits, and the grammar's drafts after a lone chain.
-pub fn constrain(e: &mut Engine<'_>, p: &mut Plan) -> BackendResult<()> {
+pub fn constrain(e: &mut Engine, p: &mut Plan) -> BackendResult<()> {
     let sp = p.stream;
     let s = unsafe { &mut *sp };
     let Some(gp) = s.grammar else {
@@ -571,7 +571,7 @@ pub fn parts(p: &Plan) -> Result<(Option<Vec<i32>>, Vec<u64>), accept::AcceptErr
 
 /// The window's rows, parents and keyed positions, ready for the backend.
 pub fn build<'a>(
-    _e: &Engine<'_>,
+    _e: &Engine,
     p: &'a Plan,
     early: bool,
     parents: &'a Option<Vec<i32>>,
@@ -590,7 +590,7 @@ pub fn build<'a>(
     }
 }
 
-pub fn row_parents(_e: &Engine<'_>, w: be::Window<'_>) -> Vec<i32> {
+pub fn row_parents(_e: &Engine, w: be::Window<'_>) -> Vec<i32> {
     match w.parents {
         Some(p) => p.to_vec(),
         None => accept::row_parents(w.rows(), None),
@@ -598,7 +598,7 @@ pub fn row_parents(_e: &Engine<'_>, w: be::Window<'_>) -> Vec<i32> {
 }
 
 /// The rows' tokens: the pending one, then the drafts (held drafts as the backend read them back).
-pub fn tokens(_e: &Engine<'_>, w: be::Window<'_>, o: &be::Verified<'_>) -> Vec<u32> {
+pub fn tokens(_e: &Engine, w: be::Window<'_>, o: &be::Verified<'_>) -> Vec<u32> {
     let mut out = vec![0u32; w.rows()];
     out[0] = w.pending;
     let held = w.held as usize;

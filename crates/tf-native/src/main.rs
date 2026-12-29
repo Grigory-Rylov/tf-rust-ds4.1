@@ -67,12 +67,6 @@ impl TokenizerTrait for Tok {
     }
 }
 
-/// The lane core's Engine with the Config it borrows (declared after the engine so the engine drops first).
-struct Core {
-    engine: LaneCore<'static>,
-    _cfg: Box<LaneConfig>,
-}
-
 struct CollectorState {
     tokens: Vec<u32>,
     prefilled: u32,
@@ -114,7 +108,7 @@ fn sink_event(ctx: *mut c_void, _id: api::Id, ev: *const api::Event<'_>) {
 /// The served engine: the lane host's queue, the tokenizer and the template.
 struct LaneEngine {
     host: Box<LaneHost>,
-    core: Option<Box<Core>>,
+    core: Option<Box<LaneCore>>,
     store: Option<Box<CacheStore>>,
     loaded: Option<Loaded>,
     api: api::Engine,
@@ -742,24 +736,14 @@ fn run(args: Args) -> Result<(), String> {
     .map_err(|e| format!("open: {e}"))?;
     let facts = loaded.facts.clone();
     let rows = loaded.rows.max(1);
-    let cfg_box = Box::new(
-        LaneConfig::init(facts.clone(), rows, facts.drafts.max(1))
-            .map_err(|e: ConfigError| format!("config: {e}"))?,
-    );
-    // SAFETY: `cfg_box` is stored beside the engine in `Core` and dropped after it (field order).
-    let cfg_ref: &'static LaneConfig = unsafe { &*(&*cfg_box as *const LaneConfig) };
+    let cfg = LaneConfig::init(facts.clone(), rows, facts.drafts.max(1))
+        .map_err(|e: ConfigError| format!("config: {e}"))?;
+    let mut loaded = loaded;
     let backend = loaded
         .backend
-        .as_ref()
+        .take()
         .ok_or_else(|| "open: no backend".to_string())?;
-    let _ = backend;
-    let mut loaded = loaded;
-    let backend = loaded.backend.take().expect("backend");
-    let core = Core {
-        engine: LaneCore::init(cfg_ref, backend, Box::new(WallClock::new())),
-        _cfg: cfg_box,
-    };
-    let mut core = Box::new(core);
+    let mut core = Box::new(LaneCore::init(&cfg, backend, Box::new(WallClock::new())));
     let info = api::Info {
         name: "lanes".to_string(),
         lanes: args.parallel as u32,
@@ -790,7 +774,7 @@ fn run(args: Args) -> Result<(), String> {
         greedy_only: false,
         admit: None,
     };
-    let mut host = Box::new(LaneHost::init(&mut core.engine, info.clone()));
+    let mut host = Box::new(LaneHost::init(&mut core, info.clone()));
     let mut store = loaded.snaps.map(|snaps| {
         Box::new(CacheStore::init(
             snaps,

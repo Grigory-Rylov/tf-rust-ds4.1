@@ -1,6 +1,8 @@
 //! The lane round loop (Python FamilyRounds and SharedRounds): every decision and cost update in Python's order.
 //! Port of `ref/lanes/engine.zig`.
 
+use std::sync::Arc;
+
 use crate::accept;
 use crate::backend::{
     Backend, BackendResult, Clock, DraftRequest, Feed, Mark, Verified, Window,
@@ -36,12 +38,12 @@ pub struct StepResult {
     pub got: Vec<u32>,
 }
 
-pub struct Engine<'a> {
-    pub cfg: &'a Config,
+pub struct Engine {
+    pub cfg: Arc<Config>,
     pub backend: Box<dyn Backend>,
     pub clock: Box<dyn Clock>,
     pub log: Option<Log>,
-    pub rule: Rule<'a>,
+    pub rule: Rule,
     /// admitted streams in admission order (Python `_live`)
     pub live: Vec<*mut Stream>,
     pub drafted: u64,
@@ -54,14 +56,14 @@ pub struct Engine<'a> {
     pub unread: Vec<Unread>,
 }
 
-impl<'a> Engine<'a> {
-    pub fn init(cfg: &'a Config, backend: Box<dyn Backend>, clock: Box<dyn Clock>) -> Engine<'a> {
+impl Engine {
+    pub fn init(cfg: &Config, backend: Box<dyn Backend>, clock: Box<dyn Clock>) -> Engine {
         let rule = Rule {
             k: cfg.k,
-            prior: &cfg.depth_prior,
+            prior: cfg.depth_prior.clone(),
             most_drafts: cfg.most_drafts,
-            family_costs: &cfg.family_costs,
-            shared_costs: &cfg.shared_costs,
+            family_costs: cfg.family_costs.clone(),
+            shared_costs: cfg.shared_costs.clone(),
             mtp_step_ms: cfg.mtp_step_ms,
             plain_guard: cfg.plain_guard,
             node_probabilities: cfg.node_probabilities,
@@ -73,7 +75,7 @@ impl<'a> Engine<'a> {
             greedy_overhead: Vec::new(),
         };
         Engine {
-            cfg,
+            cfg: Arc::new((*cfg).clone()),
             backend,
             clock,
             log: None,
