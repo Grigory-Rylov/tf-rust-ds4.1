@@ -387,8 +387,8 @@ fn usage() {
          \x20 [--no-drafts] [--parallel N] [--keep-warm SECONDS] [--prompt-cache-gib G] [--device N]\n\
          \x20 tensorfold-native follow MODEL [KIT] [--context N] [--no-drafts] [--streams N]\n\
          \x20 [--round-rows N] [--pool N] [--device N]\n\
-         \x20 tensorfold-native prepare MODEL --out DIR [--rank R] [--world W] [--kit SRC_KIT]\n\
-         \x20 [--assets SRC_ASSETS] [--engram SRC_ENGRAM] [--token-map FILE] [--context N]\n\
+         \x20 tensorfold-native prepare MODEL --out DIR [--rank R] [--world W] [--parity]\n\
+         \x20 [--no-dspark] [--kit SRC_KIT] [--rope-bin FILE] [--context N] [--rope-rows N]\n\
          \x20 tensorfold-native --version"
     );
 }
@@ -479,6 +479,157 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         return Err(format!("--parallel must be 1..{}", native::MAX_STREAMS));
     }
     Ok(out)
+}
+
+/// `prepare MODEL --out DIR`: builds this rank's TFDSRK01 rank cache and (with `--kit`) the kernel kit.
+struct PrepareArgs {
+    model: String,
+    out: String,
+    rank: Option<u32>,
+    world: Option<u32>,
+    parity: bool,
+    dspark: bool,
+    kit: Option<String>,
+    rope_bin: Option<String>,
+    context: usize,
+    rope_rows: Option<usize>,
+}
+
+fn parse_prepare_args(args: &[String]) -> Result<PrepareArgs, String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut out: Option<String> = None;
+    let mut rank = None;
+    let mut world = None;
+    let mut parity = false;
+    let mut dspark = true;
+    let mut kit = None;
+    let mut rope_bin = None;
+    let mut context = native::DEFAULT_CONTEXT as usize;
+    let mut rope_rows = None;
+    let mut i = 0;
+    let next = |i: &mut usize, args: &[String], flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} needs a value"))
+    };
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--out" => out = Some(next(&mut i, args, flag)?),
+            "--rank" => rank = Some(next(&mut i, args, flag)?.parse().map_err(|_| "bad --rank")?),
+            "--world" => world = Some(next(&mut i, args, flag)?.parse().map_err(|_| "bad --world")?),
+            "--parity" => parity = true,
+            "--no-dspark" => dspark = false,
+            "--kit" => kit = Some(next(&mut i, args, flag)?),
+            "--rope-bin" => rope_bin = Some(next(&mut i, args, flag)?),
+            "--context" => context = next(&mut i, args, flag)?.parse().map_err(|_| "bad --context")?,
+            "--rope-rows" => {
+                rope_rows = Some(next(&mut i, args, flag)?.parse().map_err(|_| "bad --rope-rows")?)
+            }
+            "-h" | "--help" => {
+                usage();
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
+            _ => positional.push(flag.to_string()),
+        }
+        i += 1;
+    }
+    let model = positional
+        .into_iter()
+        .next()
+        .ok_or_else(|| "prepare: MODEL required".to_string())?;
+    let out = out.ok_or_else(|| "prepare: --out DIR required".to_string())?;
+    Ok(PrepareArgs {
+        model,
+        out,
+        rank,
+        world,
+        parity,
+        dspark,
+        kit,
+        rope_bin,
+        context,
+        rope_rows,
+    })
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn run_prepare(args: PrepareArgs) -> Result<(), String> {
+    let rank = match args.rank {
+        Some(r) => r,
+        None => std::env::var("TF_TP_RANK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+    };
+    let world = match args.world {
+        Some(w) => w,
+        None => std::env::var("TF_TP_WORLD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2),
+    };
+    let model = Path::new(&args.model);
+    let out = Path::new(&args.out);
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let cache_dir = out.join("rank-cache");
+    let info = tf_engine_host::prepare::build_rank_cache(
+        model,
+        &cache_dir,
+        rank,
+        world,
+        args.parity,
+        args.dspark,
+    )
+    .map_err(|e| format!("rank cache: {e}"))?;
+    println!(
+        "{{\"rank_cache\": \"{}\", \"entries\": {}, \"data_bytes\": {}, \"index_bytes\": {}, \"rank\": {}, \"world\": {}, \"parity\": {}, \"dspark\": {}}}",
+        json_escape(&info.file),
+        info.entries,
+        info.data_bytes,
+        info.index_bytes,
+        info.rank,
+        info.world,
+        info.parity,
+        info.dspark
+    );
+    if let Some(kit_src) = &args.kit {
+        let rope_rows = args.rope_rows.unwrap_or(args.context + 65);
+        let kit = tf_engine_host::prepare::build_kit(
+            model,
+            out,
+            Path::new(kit_src),
+            args.rope_bin.as_deref().map(Path::new),
+            rope_rows,
+        )
+        .map_err(|e| format!("kit: {e}"))?;
+        println!(
+            "{{\"kit\": \"{}\", \"cubins\": {}, \"aot_kernels\": {}, \"rope_rows\": {}, \"rope_half\": {}, \"vision\": {}, \"grammar\": {}}}",
+            json_escape(&kit.dir.display().to_string()),
+            kit.cubins.len(),
+            kit.aot_kernels,
+            kit.rope_rows,
+            kit.rope_half,
+            kit.vision,
+            kit.grammar
+        );
+    }
+    Ok(())
 }
 
 /// `follow MODEL [KIT]`: rank 1's settings; the flags override TF_DS_STREAMS, TF_DS_ROUND_ROWS and TF_DS_WINDOW.
@@ -800,6 +951,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_prepare_args() {
+        let a = parse_prepare_args(&argv(&[
+            "/model", "--out", "/data/rust", "--rank", "1", "--world", "2", "--parity",
+            "--no-dspark", "--kit", "/src/kit", "--rope-bin", "/assets/rope.bin", "--context",
+            "524288",
+        ]))
+        .unwrap();
+        assert_eq!(a.model, "/model");
+        assert_eq!(a.out, "/data/rust");
+        assert_eq!(a.rank, Some(1));
+        assert_eq!(a.world, Some(2));
+        assert!(a.parity);
+        assert!(!a.dspark);
+        assert_eq!(a.kit.as_deref(), Some("/src/kit"));
+        assert_eq!(a.rope_bin.as_deref(), Some("/assets/rope.bin"));
+        assert_eq!(a.context, 524288);
+        assert_eq!(a.rope_rows, None);
+
+        let b = parse_prepare_args(&argv(&["/model", "--out", "/o"])).unwrap();
+        assert_eq!(b.rank, None);
+        assert!(b.dspark);
+        assert_eq!(b.context, native::DEFAULT_CONTEXT as usize);
+        assert!(parse_prepare_args(&argv(&["/model"])).is_err());
+        assert!(parse_prepare_args(&argv(&["--out", "/o"])).is_err());
+        assert!(parse_prepare_args(&argv(&["/model", "--out", "/o", "--bogus"])).is_err());
+        assert!(parse_prepare_args(&argv(&["/model", "--out", "/o", "--rank", "x"])).is_err());
+    }
+
+    #[test]
     fn parses_follow_args_and_positionals() {
         let a = parse_follow_args(&argv(&[
             "/model", "/assets", "--context", "524288", "--no-drafts", "--streams", "4",
@@ -875,6 +1055,20 @@ fn main() {
                 }
             };
             if let Err(e) = run_follow(parsed) {
+                eprintln!("tensorfold-native: {e}");
+                std::process::exit(1);
+            }
+        }
+        "prepare" => {
+            let parsed = match parse_prepare_args(&args[1..]) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("tensorfold-native: {e}");
+                    usage();
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = run_prepare(parsed) {
                 eprintln!("tensorfold-native: {e}");
                 std::process::exit(1);
             }

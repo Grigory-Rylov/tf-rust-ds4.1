@@ -105,6 +105,7 @@ pub mod picture;
 pub mod pil;
 pub mod plan;
 pub mod plan_release;
+pub mod prepare;
 pub mod prepared;
 pub mod prepared_geometry;
 pub mod prepared_json;

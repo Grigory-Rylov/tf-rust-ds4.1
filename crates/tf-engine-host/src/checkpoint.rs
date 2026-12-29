@@ -255,6 +255,16 @@ impl Shards {
         self.tensors.clear();
     }
 
+    /// Reads `sp`'s bytes whole into `out` (its length must equal `sp.len`), for `read_from`'s whole-tensor path.
+    pub fn read_span(&self, sp: Span, out: &mut [u8]) -> Result<(), CheckpointError> {
+        if out.len() != sp.len {
+            return Err(CheckpointError::BadSize);
+        }
+        self.files[sp.file]
+            .read_exact_at(out, sp.offset)
+            .map_err(|_| CheckpointError::BadSize)
+    }
+
     pub fn get(&self, name: &str) -> Option<TensorRef> {
         self.tensors.get(name).copied()
     }
