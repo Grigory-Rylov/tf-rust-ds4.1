@@ -463,10 +463,10 @@ fn tool_function(r: &mut R, tool: &Value) -> Result<Value, Error> {
         }
     }
     let mut out = Object::with_capacity(3);
-    out.insert(b"name".to_vec(), Value::String(name));
-    out.insert(b"description".to_vec(), description);
-    out.insert(
-        b"parameters".to_vec(),
+    out.insert_static(b"name", Value::String(name));
+    out.insert_static(b"description", description);
+    out.insert_static(
+        b"parameters",
         src_obj
             .get(b"parameters")
             .cloned()
@@ -509,8 +509,8 @@ fn arguments_of(raw: Option<&Value>) -> Object {
         Value::Object(o) => o,
         _ => {
             let mut o = Object::new();
-            o.insert(
-                b"arguments".to_vec(),
+            o.insert_static(
+                b"arguments",
                 raw.cloned().unwrap_or(Value::Null),
             );
             o
@@ -1010,7 +1010,7 @@ mod tests {
                 .unwrap()
                 .as_object_mut()
                 .unwrap()
-                .insert(b"name".to_vec(), Value::String(name.to_vec()));
+                .insert_static(b"name", Value::String(name.to_vec()));
             messages
                 .as_array_mut()
                 .unwrap()[1]
@@ -1022,7 +1022,7 @@ mod tests {
                 .unwrap()
                 .as_object_mut()
                 .unwrap()
-                .insert(b"name".to_vec(), Value::String(name.to_vec()));
+                .insert_static(b"name", Value::String(name.to_vec()));
             let mut o = Options::new();
             o.tools = tools.as_array().unwrap();
             let out = render(&messages, &o, &mut problem).unwrap();

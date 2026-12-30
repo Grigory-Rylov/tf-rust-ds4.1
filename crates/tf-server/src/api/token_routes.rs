@@ -91,16 +91,16 @@ pub fn tokenize_body(
     };
 
     let mut o = Object::new();
-    o.insert(b"count".to_vec(), int_value(ids.len() as i64));
-    o.insert(
-        b"max_model_len".to_vec(),
+    o.insert_static(b"count", int_value(ids.len() as i64));
+    o.insert_static(
+        b"max_model_len",
         match max_model_len {
             Some(limit) if limit > 0 => int_value(limit as i64),
             _ => Value::Null,
         },
     );
-    o.insert(
-        b"tokens".to_vec(),
+    o.insert_static(
+        b"tokens",
         Value::Array(ids.iter().map(|&id| int_value(id as i64)).collect()),
     );
     if strings {
@@ -111,7 +111,7 @@ pub fn tokenize_body(
                 Value::String(String::from_utf8_lossy(&bytes).into_owned().into_bytes())
             })
             .collect();
-        o.insert(b"token_strs".to_vec(), Value::Array(strs));
+        o.insert_static(b"token_strs", Value::Array(strs));
     }
     Ok(Value::Object(o))
 }
@@ -156,22 +156,22 @@ pub fn detokenize_body(body: &Value, tok: &dyn Tokenizer) -> Result<Value, Cx> {
     }
     let text = tok.decode(&ids).map_err(decode_error)?;
     let mut o = Object::new();
-    o.insert(b"prompt".to_vec(), Value::String(text));
+    o.insert_static(b"prompt", Value::String(text));
     Ok(Value::Object(o))
 }
 
 fn error_response(cx: &Cx) -> Response {
     let mut error = Object::new();
-    error.insert(
-        b"message".to_vec(),
+    error.insert_static(
+        b"message",
         Value::String(cx.message.as_bytes().to_vec()),
     );
-    error.insert(
-        b"type".to_vec(),
+    error.insert_static(
+        b"type",
         Value::String(b"invalid_request_error".to_vec()),
     );
     let mut wrapped = Object::new();
-    wrapped.insert(b"error".to_vec(), Value::Object(error));
+    wrapped.insert_static(b"error", Value::Object(error));
     let status = if cx.kind == Kind::Capacity { 503 } else { 400 };
     Response::json(
         status,

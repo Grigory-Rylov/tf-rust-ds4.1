@@ -153,15 +153,15 @@ mod tests {
         // Oversized array stops before the part that would exceed 4 MiB.
         let big = vec![b'a'; 4 * 1024 * 1024];
         let mut obj = Object::new();
-        obj.insert(b"type".to_vec(), Value::String(b"content".to_vec()));
+        obj.insert_static(b"type", Value::String(b"content".to_vec()));
         let mut first = Object::new();
-        first.insert(b"type".to_vec(), Value::String(b"text".to_vec()));
-        first.insert(b"text".to_vec(), Value::String(big.clone()));
+        first.insert_static(b"type", Value::String(b"text".to_vec()));
+        first.insert_static(b"text", Value::String(big.clone()));
         let mut second = Object::new();
-        second.insert(b"type".to_vec(), Value::String(b"text".to_vec()));
-        second.insert(b"text".to_vec(), Value::String(b"b".to_vec()));
-        obj.insert(
-            b"content".to_vec(),
+        second.insert_static(b"type", Value::String(b"text".to_vec()));
+        second.insert_static(b"text", Value::String(b"b".to_vec()));
+        obj.insert_static(
+            b"content",
             Value::Array(vec![Value::Object(first), Value::Object(second)]),
         );
         assert_eq!(parse_prediction(Some(&Value::Object(obj))), vec![big]);

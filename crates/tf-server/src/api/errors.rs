@@ -116,20 +116,20 @@ pub fn fail_status(cx: &Cx) -> u16 {
 /// `error_body`: OpenAI's error object, with param and code where clients key on them.
 pub fn error_body(cx: &Cx, param: Option<&str>) -> Value {
     let mut o = Object::new();
-    o.insert(
-        b"message".to_vec(),
+    o.insert_static(
+        b"message",
         Value::String(cx.message.as_bytes().to_vec()),
     );
     if cx.kind == Kind::Other || cx.kind == Kind::Server {
         return Value::Object(o);
     }
-    o.insert(
-        b"type".to_vec(),
+    o.insert_static(
+        b"type",
         Value::String(b"invalid_request_error".to_vec()),
     );
     if cx.kind == Kind::ContextLength {
-        o.insert(
-            b"param".to_vec(),
+        o.insert_static(
+            b"param",
             match param {
                 Some(p) => Value::String(p.as_bytes().to_vec()),
                 None => Value::Null,
@@ -145,8 +145,8 @@ pub fn error_body(cx: &Cx, param: Option<&str>) -> Value {
             None
         });
     if let Some(code) = code {
-        o.insert(
-            b"code".to_vec(),
+        o.insert_static(
+            b"code",
             Value::String(code.as_bytes().to_vec()),
         );
     }
@@ -155,7 +155,7 @@ pub fn error_body(cx: &Cx, param: Option<&str>) -> Value {
 
 pub fn wrap_error(body: Value) -> Value {
     let mut o = Object::new();
-    o.insert(b"error".to_vec(), body);
+    o.insert_static(b"error", body);
     Value::Object(o)
 }
 

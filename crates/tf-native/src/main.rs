@@ -535,27 +535,27 @@ impl ServerEngine for LaneEngine {
         };
 
         let mut runtime = Object::new();
-        runtime.insert(b"enable_thinking".to_vec(), Value::Bool(thinking));
-        runtime.insert(
-            b"reasoning_effort".to_vec(),
+        runtime.insert_static(b"enable_thinking", Value::Bool(thinking));
+        runtime.insert_static(
+            b"reasoning_effort",
             if thinking {
                 Value::Null
             } else {
                 json_str("none")
             },
         );
-        runtime.insert(b"engine".to_vec(), json_str(&self.info.name));
-        runtime.insert(
-            b"tokens_per_second".to_vec(),
+        runtime.insert_static(b"engine", json_str(&self.info.name));
+        runtime.insert_static(
+            b"tokens_per_second",
             Value::Float(tokens_per_second),
         );
-        runtime.insert(b"seconds".to_vec(), Value::Float(decode_s));
-        runtime.insert(
-            b"prefill_seconds".to_vec(),
+        runtime.insert_static(b"seconds", Value::Float(decode_s));
+        runtime.insert_static(
+            b"prefill_seconds",
             prefill_seconds.map(Value::Float).unwrap_or(Value::Null),
         );
-        runtime.insert(
-            b"prefill_widths".to_vec(),
+        runtime.insert_static(
+            b"prefill_widths",
             Value::Array(
                 stats
                     .prefill_widths
@@ -564,41 +564,41 @@ impl ServerEngine for LaneEngine {
                     .collect(),
             ),
         );
-        runtime.insert(
-            b"prefill_raised".to_vec(),
+        runtime.insert_static(
+            b"prefill_raised",
             Value::Array(stats.prefill_raised.iter().map(|&b| Value::Bool(b)).collect()),
         );
-        runtime.insert(
-            b"time_to_first_token".to_vec(),
+        runtime.insert_static(
+            b"time_to_first_token",
             ttft_seconds.map(Value::Float).unwrap_or(Value::Null),
         );
-        runtime.insert(b"sampling".to_vec(), json_str("exact"));
-        runtime.insert(b"drafts".to_vec(), Value::Bool(self.drafts));
-        runtime.insert(
-            b"token_sha".to_vec(),
+        runtime.insert_static(b"sampling", json_str("exact"));
+        runtime.insert_static(b"drafts", Value::Bool(self.drafts));
+        runtime.insert_static(
+            b"token_sha",
             json_str(&tf_server::token_routes::token_sha(&tokens)),
         );
-        runtime.insert(b"min_rows".to_vec(), json_int(stats.min_rows as u64));
+        runtime.insert_static(b"min_rows", json_int(stats.min_rows as u64));
         if let Some(period) = stats.loop_period {
             let mut loop_field = Object::new();
-            loop_field.insert(b"period".to_vec(), json_int(period as u64));
-            runtime.insert(b"loop".to_vec(), Value::Object(loop_field));
+            loop_field.insert_static(b"period", json_int(period as u64));
+            runtime.insert_static(b"loop", Value::Object(loop_field));
         }
 
         let mut speculative = Object::new();
-        speculative.insert(b"rounds".to_vec(), json_int(stats.rounds));
-        speculative.insert(b"drafted".to_vec(), json_int(stats.drafted));
-        speculative.insert(b"accepted".to_vec(), json_int(stats.accepted));
-        speculative.insert(
-            b"acceptance_rate".to_vec(),
+        speculative.insert_static(b"rounds", json_int(stats.rounds));
+        speculative.insert_static(b"drafted", json_int(stats.drafted));
+        speculative.insert_static(b"accepted", json_int(stats.accepted));
+        speculative.insert_static(
+            b"acceptance_rate",
             Value::Float(if stats.drafted > 0 {
                 stats.accepted as f64 / stats.drafted as f64
             } else {
                 0.0
             }),
         );
-        speculative.insert(
-            b"tokens_per_round".to_vec(),
+        speculative.insert_static(
+            b"tokens_per_round",
             Value::Float(if stats.rounds > 0 {
                 tokens.len() as f64 / stats.rounds as f64
             } else {
@@ -607,7 +607,7 @@ impl ServerEngine for LaneEngine {
         );
         if !stats.telemetry_json.is_empty() {
             if let Ok(v) = tf_json::parse(&stats.telemetry_json) {
-                speculative.insert(b"proposer".to_vec(), v);
+                speculative.insert_static(b"proposer", v);
             }
         }
 

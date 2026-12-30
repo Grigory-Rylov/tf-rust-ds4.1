@@ -27,7 +27,7 @@ fn field<'a>(v: &'a Value, key: &[u8]) -> Option<&'a Value> {
 
 fn node(kind: &str, entries: Vec<(&str, Value)>) -> Value {
     let mut o = Object::new();
-    o.insert(b"type".to_vec(), Value::String(kind.as_bytes().to_vec()));
+    o.insert_static(b"type", Value::String(kind.as_bytes().to_vec()));
     for (k, v) in entries {
         o.insert(k.as_bytes().to_vec(), v);
     }

@@ -50,8 +50,8 @@ mod tests {
 
     fn sample() -> Value {
         let mut o = Object::new();
-        o.insert(b"id".to_vec(), Value::String(b"x".to_vec()));
-        o.insert(b"n".to_vec(), Value::Int(b"2".to_vec()));
+        o.insert_static(b"id", Value::String(b"x".to_vec()));
+        o.insert_static(b"n", Value::Int(b"2".to_vec()));
         Value::Object(o)
     }
 

@@ -219,22 +219,22 @@ pub fn plan(body: &Value, is_chat: bool, config: &PlanConfig) -> Result<Plan, Cx
     }
     grammar_refusal(&body)?;
     if !input.tools.is_empty() && tool_specs::choice_requires_call(body.get(b"tool_choice")) {
-        sampling.insert(b"tool_call_required".to_vec(), Value::Bool(true));
+        sampling.insert_static(b"tool_call_required", Value::Bool(true));
     }
     if let Some(p) = field(&body, b"parallel_tool_calls") {
         if matches!(p, Value::Bool(false)) {
-            sampling.insert(b"tool_call_single".to_vec(), Value::Bool(true));
+            sampling.insert_static(b"tool_call_single", Value::Bool(true));
         }
     }
     let thinking = fields::thinking_fields(&body, &config.effort_levels)?;
     if let Some(effort) = thinking.effort {
-        sampling.insert(
-            b"reasoning_effort".to_vec(),
+        sampling.insert_static(
+            b"reasoning_effort",
             Value::String(effort.into_bytes()),
         );
     }
     if let Some(on) = thinking.enable {
-        sampling.insert(b"enable_thinking".to_vec(), Value::Bool(on));
+        sampling.insert_static(b"enable_thinking", Value::Bool(on));
     }
     input.fields = Value::Object(sampling);
 
@@ -516,7 +516,7 @@ pub fn normalize_messages(
             }
         }
         let mut first = with_field(&instructions[0], b"role", Value::String(b"system".to_vec()));
-        first.insert(b"content".to_vec(), Value::String(joined));
+        first.insert_static(b"content", Value::String(joined));
         out.insert(0, Value::Object(first));
     }
     if needs_user_after_tool {
@@ -541,9 +541,9 @@ pub fn normalize_messages(
         if !has_query {
             let at = last_tool.map_or(out.len(), |i| i + 1);
             let mut turn = Object::new();
-            turn.insert(b"role".to_vec(), Value::String(b"user".to_vec()));
-            turn.insert(
-                b"content".to_vec(),
+            turn.insert_static(b"role", Value::String(b"user".to_vec()));
+            turn.insert_static(
+                b"content",
                 Value::String(b"(tool results above)".to_vec()),
             );
             out.insert(at, Value::Object(turn));

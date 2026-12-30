@@ -171,9 +171,9 @@ impl Default for EngineConfig {
             round_rows: ROUND_DEFAULT_ROWS,
             round_ms: None,
             streams: MAX_STREAMS_DEFAULT,
-            graphs: false,
+            graphs: true,
             side: false,
-            prefetch: false,
+            prefetch: true,
             engram_aio: false,
             rdma_devices: None,
             rdma_kernels: None,
@@ -217,6 +217,11 @@ impl Default for EngineConfig {
 
 fn flag(get: &impl Fn(&str) -> Option<String>, name: &str) -> bool {
     get(name).is_some_and(|v| v != "0")
+}
+
+/// A flag that defaults to on when unset: `TF_DS_GRAPHS`, `TF_DS_L2_PREFETCH` (the served Zig stack runs both on).
+fn flag_default_on(get: &impl Fn(&str) -> Option<String>, name: &str) -> bool {
+    get(name).is_none_or(|v| v != "0")
 }
 
 fn path(value: Option<String>) -> Option<PathBuf> {
@@ -344,9 +349,9 @@ impl EngineConfig {
             Some(v) => v.parse::<usize>().map_err(|_| EngineConfigError::BadStreams)?,
             None => MAX_STREAMS_DEFAULT,
         };
-        c.graphs = flag(&get, "TF_DS_GRAPHS");
+        c.graphs = flag_default_on(&get, "TF_DS_GRAPHS");
         c.side = flag(&get, "TF_DS_HC_SIDE");
-        c.prefetch = flag(&get, "TF_DS_L2_PREFETCH");
+        c.prefetch = flag_default_on(&get, "TF_DS_L2_PREFETCH");
         c.engram_aio = flag(&get, "TF_DS_ENGRAM_AIO");
         c.neighbor_rdma = match get("TF_DS_NEIGHBOR_RDMA").as_deref() {
             None | Some("0") => false,

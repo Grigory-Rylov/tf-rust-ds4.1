@@ -46,8 +46,16 @@ restore_zig() {
   say "stopping any rust engine"
   timeout 30 ssh -o BatchMode=yes "$R0" 'pkill -f "[t]ensorfold-native serve" || true' >>"$LOG" 2>&1
   timeout 30 ssh -o BatchMode=yes "$R1" 'pkill -f "[t]ensorfold-native follow" || true' >>"$LOG" 2>&1
+  # The rust engine frees ~105 GiB of unified memory on exit; wait for it (SIGKILL if stuck) so the
+  # zig boot's memory check (PoolDoesNotFit) sees the freed RAM.
+  for i in $(seq 1 30); do
+    timeout 10 ssh -o BatchMode=yes "$R0" 'pgrep -f "[t]ensorfold-native serve" >/dev/null' || break
+    sleep 1
+  done
+  timeout 30 ssh -o BatchMode=yes "$R0" 'pkill -9 -f "[t]ensorfold-native serve" || true' >>"$LOG" 2>&1
+  timeout 30 ssh -o BatchMode=yes "$R1" 'pkill -9 -f "[t]ensorfold-native follow" || true' >>"$LOG" 2>&1
   local attempt i
-  for attempt in 1 2; do
+  for attempt in 1 2 3; do
     say "restoring the zig stack: ./start.sh on 213 (attempt $attempt)"
     timeout 600 ssh -o BatchMode=yes "$R0" 'cd /home/g/dsv41-zig && ./start.sh' >>"$LOG" 2>&1
     for i in $(seq 1 60); do
@@ -58,6 +66,7 @@ restore_zig() {
       sleep 3
     done
     say "WARN: zig did not answer on :8888 within 3 min (attempt $attempt)"
+    sleep 20
   done
   say "FATAL: ZIG IS NOT BACK on :8888 - START IT MANUALLY: ssh g@192.168.1.213 'cd /home/g/dsv41-zig && ./start.sh'"
   return 1

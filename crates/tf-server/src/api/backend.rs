@@ -218,7 +218,7 @@ impl<E: Engine> ServerBackend<E> {
             return response;
         }
 
-        let whole = whole_body(is_chat, &id, created, &plan.named, &reply);
+        let whole = whole_body(is_chat, &id, created, &plan.named, reply);
         Response::json(200, tf_json::stringify(&whole, Options::default()))
     }
 
@@ -265,7 +265,7 @@ impl<E: Engine> ServerBackend<E> {
         )?;
         if is_chat {
             let mut role = Object::new();
-            role.insert(b"role".to_vec(), Value::String(b"assistant".to_vec()));
+            role.insert_static(b"role", Value::String(b"assistant".to_vec()));
             let chunk = stream_chunk(
                 &id,
                 is_chat,
@@ -321,15 +321,15 @@ fn append_stream_tail(
     if let Value::Object(o) = &mut last {
         add_extras(o, reply);
         if !plan.separate_usage {
-            o.insert(b"usage".to_vec(), usage_value(reply));
+            o.insert_static(b"usage", usage_value(reply));
         }
     }
     body.extend_from_slice(&sse::data_line(&last));
     if plan.separate_usage {
         let mut usage_chunk = stream_chunk(id, is_chat, created, &plan.named, None, None);
         if let Value::Object(o) = &mut usage_chunk {
-            o.insert(b"choices".to_vec(), Value::Array(Vec::new()));
-            o.insert(b"usage".to_vec(), usage_value(reply));
+            o.insert_static(b"choices", Value::Array(Vec::new()));
+            o.insert_static(b"usage", usage_value(reply));
         }
         body.extend_from_slice(&sse::data_line(&usage_chunk));
     }
@@ -357,119 +357,115 @@ fn value_int(n: u64) -> Value {
 
 fn usage_value(reply: &Reply) -> Value {
     let mut cached = Object::new();
-    cached.insert(b"cached_tokens".to_vec(), value_int(reply.cached_tokens));
+    cached.insert_static(b"cached_tokens", value_int(reply.cached_tokens));
     let mut thought = Object::new();
-    thought.insert(
-        b"reasoning_tokens".to_vec(),
+    thought.insert_static(
+        b"reasoning_tokens",
         value_int(reply.reasoning_tokens),
     );
     let mut o = Object::new();
-    o.insert(b"prompt_tokens".to_vec(), value_int(reply.prompt_tokens));
-    o.insert(
-        b"completion_tokens".to_vec(),
+    o.insert_static(b"prompt_tokens", value_int(reply.prompt_tokens));
+    o.insert_static(
+        b"completion_tokens",
         value_int(reply.completion_tokens),
     );
-    o.insert(
-        b"total_tokens".to_vec(),
+    o.insert_static(
+        b"total_tokens",
         value_int(reply.prompt_tokens + reply.completion_tokens),
     );
-    o.insert(
-        b"prompt_tokens_details".to_vec(),
+    o.insert_static(
+        b"prompt_tokens_details",
         Value::Object(cached),
     );
-    o.insert(
-        b"completion_tokens_details".to_vec(),
+    o.insert_static(
+        b"completion_tokens_details",
         Value::Object(thought),
     );
     Value::Object(o)
 }
 
 fn add_extras(o: &mut Object, reply: &Reply) {
-    o.insert(b"exact_mode".to_vec(), Value::String(b"exact".to_vec()));
+    o.insert_static(b"exact_mode", Value::String(b"exact".to_vec()));
     if let Some(stop) = &reply.stop_sequence {
-        o.insert(
-            b"stop_sequence".to_vec(),
+        o.insert_static(
+            b"stop_sequence",
             Value::String(stop.as_bytes().to_vec()),
         );
     }
     if let Some(runtime) = &reply.runtime {
-        o.insert(b"tensorfold".to_vec(), runtime.clone());
+        o.insert_static(b"tensorfold", runtime.clone());
     }
     if let Some(speculative) = &reply.speculative {
-        o.insert(b"speculative".to_vec(), speculative.clone());
+        o.insert_static(b"speculative", speculative.clone());
     }
     if let (Some(prefill), Some(decode)) = (reply.prefill_seconds, reply.decode_seconds) {
         let prompt_n = reply.prompt_tokens;
         let predicted_n = reply.completion_tokens;
         let mut t = Object::new();
-        t.insert(b"prompt_n".to_vec(), value_int(prompt_n));
-        t.insert(b"prompt_ms".to_vec(), Value::Float(prefill * 1000.0));
-        t.insert(
-            b"prompt_per_second".to_vec(),
+        t.insert_static(b"prompt_n", value_int(prompt_n));
+        t.insert_static(b"prompt_ms", Value::Float(prefill * 1000.0));
+        t.insert_static(
+            b"prompt_per_second",
             Value::Float(if prefill > 0.0 {
                 prompt_n as f64 / prefill
             } else {
                 0.0
             }),
         );
-        t.insert(b"predicted_n".to_vec(), value_int(predicted_n));
-        t.insert(b"predicted_ms".to_vec(), Value::Float(decode * 1000.0));
-        t.insert(
-            b"predicted_per_second".to_vec(),
+        t.insert_static(b"predicted_n", value_int(predicted_n));
+        t.insert_static(b"predicted_ms", Value::Float(decode * 1000.0));
+        t.insert_static(
+            b"predicted_per_second",
             Value::Float(if decode > 0.0 {
                 predicted_n as f64 / decode
             } else {
                 0.0
             }),
         );
-        t.insert(b"cache_n".to_vec(), value_int(reply.cached_tokens));
-        t.insert(b"draft_n".to_vec(), value_int(reply.drafted));
-        t.insert(b"draft_n_accepted".to_vec(), value_int(reply.accepted));
-        o.insert(b"timings".to_vec(), Value::Object(t));
+        t.insert_static(b"cache_n", value_int(reply.cached_tokens));
+        t.insert_static(b"draft_n", value_int(reply.drafted));
+        t.insert_static(b"draft_n_accepted", value_int(reply.accepted));
+        o.insert_static(b"timings", Value::Object(t));
     }
 }
 
-fn whole_body(is_chat: bool, id: &str, created: i64, model: &str, reply: &Reply) -> Value {
+fn whole_body(is_chat: bool, id: &str, created: i64, model: &str, mut reply: Reply) -> Value {
+    let content = std::mem::take(&mut reply.content);
+    let reasoning = std::mem::take(&mut reply.reasoning);
+    let finish_reason = std::mem::take(&mut reply.finish_reason);
     let mut choice = Object::new();
-    choice.insert(b"index".to_vec(), value_int(0));
+    choice.insert_static(b"index", value_int(0));
     if is_chat {
         let mut message = Object::new();
-        message.insert(b"role".to_vec(), Value::String(b"assistant".to_vec()));
-        message.insert(b"content".to_vec(), Value::String(reply.content.clone()));
-        if !reply.reasoning.is_empty() {
-            message.insert(
-                b"reasoning_content".to_vec(),
-                Value::String(reply.reasoning.clone()),
-            );
+        message.insert_static(b"role", Value::String(b"assistant".to_vec()));
+        message.insert_static(b"content", Value::String(content));
+        if !reasoning.is_empty() {
+            message.insert_static(b"reasoning_content", Value::String(reasoning));
         }
-        choice.insert(b"message".to_vec(), Value::Object(message));
-        choice.insert(
-            b"finish_reason".to_vec(),
-            Value::String(reply.finish_reason.as_bytes().to_vec()),
-        );
+        choice.insert_static(b"message", Value::Object(message));
     } else {
-        choice.insert(b"text".to_vec(), Value::String(reply.content.clone()));
-        choice.insert(
-            b"finish_reason".to_vec(),
-            Value::String(reply.finish_reason.as_bytes().to_vec()),
-        );
-        choice.insert(b"logprobs".to_vec(), Value::Null);
+        choice.insert_static(b"text", Value::String(content));
+        choice.insert_static(b"logprobs", Value::Null);
     }
+    choice.insert_static(
+        b"finish_reason",
+        Value::String(finish_reason.into_bytes()),
+    );
     let mut o = Object::new();
-    o.insert(b"id".to_vec(), Value::String(id.as_bytes().to_vec()));
-    o.insert(
-        b"object".to_vec(),
+    o.insert_static(b"id", Value::String(id.as_bytes().to_vec()));
+    o.insert_static(
+        b"object",
         Value::String(if is_chat {
             b"chat.completion".to_vec()
         } else {
             b"text_completion".to_vec()
         }),
     );
-    o.insert(b"created".to_vec(), Value::Int(created.to_string().into_bytes()));
-    o.insert(b"model".to_vec(), Value::String(model.as_bytes().to_vec()));
-    o.insert(b"choices".to_vec(), Value::Array(vec![Value::Object(choice)]));
-    o.insert(b"usage".to_vec(), usage_value(reply));
-    add_extras(&mut o, reply);
+    o.insert_static(b"created", Value::Int(created.to_string().into_bytes()));
+    o.insert_static(b"model", Value::String(model.as_bytes().to_vec()));
+    o.insert_static(b"choices", Value::Array(vec![Value::Object(choice)]));
+    o.insert_static(b"usage", usage_value(&reply));
+    add_extras(&mut o, &reply);
     Value::Object(o)
 }
 
@@ -482,20 +478,20 @@ fn stream_chunk(
     finish: Option<&str>,
 ) -> Value {
     let mut choice = Object::new();
-    choice.insert(b"index".to_vec(), value_int(0));
+    choice.insert_static(b"index", value_int(0));
     if is_chat {
         let d = match delta {
             Some(Value::Object(o)) => o,
             Some(other) => {
                 let mut o = Object::new();
-                o.insert(b"content".to_vec(), other);
+                o.insert_static(b"content", other);
                 o
             }
             None => Object::new(),
         };
-        choice.insert(b"delta".to_vec(), Value::Object(d));
-        choice.insert(
-            b"finish_reason".to_vec(),
+        choice.insert_static(b"delta", Value::Object(d));
+        choice.insert_static(
+            b"finish_reason",
             match finish {
                 Some(f) => Value::String(f.as_bytes().to_vec()),
                 None => Value::Null,
@@ -511,29 +507,29 @@ fn stream_chunk(
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
-        choice.insert(b"text".to_vec(), Value::String(text));
-        choice.insert(
-            b"finish_reason".to_vec(),
+        choice.insert_static(b"text", Value::String(text));
+        choice.insert_static(
+            b"finish_reason",
             match finish {
                 Some(f) => Value::String(f.as_bytes().to_vec()),
                 None => Value::Null,
             },
         );
-        choice.insert(b"logprobs".to_vec(), Value::Null);
+        choice.insert_static(b"logprobs", Value::Null);
     }
     let mut o = Object::new();
-    o.insert(b"id".to_vec(), Value::String(id.as_bytes().to_vec()));
-    o.insert(
-        b"object".to_vec(),
+    o.insert_static(b"id", Value::String(id.as_bytes().to_vec()));
+    o.insert_static(
+        b"object",
         Value::String(if is_chat {
             b"chat.completion.chunk".to_vec()
         } else {
             b"text_completion".to_vec()
         }),
     );
-    o.insert(b"created".to_vec(), Value::Int(created.to_string().into_bytes()));
-    o.insert(b"model".to_vec(), Value::String(model.as_bytes().to_vec()));
-    o.insert(b"choices".to_vec(), Value::Array(vec![Value::Object(choice)]));
+    o.insert_static(b"created", Value::Int(created.to_string().into_bytes()));
+    o.insert_static(b"model", Value::String(model.as_bytes().to_vec()));
+    o.insert_static(b"choices", Value::Array(vec![Value::Object(choice)]));
     Value::Object(o)
 }
 
@@ -548,7 +544,7 @@ fn delta_chunk(
         Delta::Content(bytes) => {
             if is_chat {
                 let mut o = Object::new();
-                o.insert(b"content".to_vec(), Value::String(bytes.clone()));
+                o.insert_static(b"content", Value::String(bytes.clone()));
                 Some(stream_chunk(
                     id,
                     is_chat,
@@ -573,7 +569,7 @@ fn delta_chunk(
                 return None;
             }
             let mut o = Object::new();
-            o.insert(b"reasoning_content".to_vec(), Value::String(bytes.clone()));
+            o.insert_static(b"reasoning_content", Value::String(bytes.clone()));
             Some(stream_chunk(
                 id,
                 is_chat,
@@ -596,7 +592,7 @@ fn stream_prefix(
     let mut body = Vec::new();
     if is_chat {
         let mut role = Object::new();
-        role.insert(b"role".to_vec(), Value::String(b"assistant".to_vec()));
+        role.insert_static(b"role", Value::String(b"assistant".to_vec()));
         let chunk = stream_chunk(id, is_chat, created, model, Some(Value::Object(role)), None);
         body.extend_from_slice(&sse::data_line(&chunk));
     }

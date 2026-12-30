@@ -9,7 +9,7 @@ pub fn schema_for(rf: &Value) -> Option<Value> {
     let kind = kind.as_str()?;
     if kind == b"json_object" {
         let mut o = Object::new();
-        o.insert(b"type".to_vec(), Value::String(b"object".to_vec()));
+        o.insert_static(b"type", Value::String(b"object".to_vec()));
         return Some(Value::Object(o));
     }
     if kind != b"json_schema" {

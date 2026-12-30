@@ -14,10 +14,10 @@ pub fn error_body(period: u32) -> Value {
         "the loop guard ended the reply in its reasoning, which repeated a {period}-token cycle: no answer or tool calls follow (--loop-guard-stop)"
     );
     let mut o = Object::new();
-    o.insert(b"message".to_vec(), Value::String(message.into_bytes()));
-    o.insert(b"type".to_vec(), Value::String(b"server_error".to_vec()));
-    o.insert(b"param".to_vec(), Value::Null);
-    o.insert(b"code".to_vec(), Value::String(CODE.as_bytes().to_vec()));
+    o.insert_static(b"message", Value::String(message.into_bytes()));
+    o.insert_static(b"type", Value::String(b"server_error".to_vec()));
+    o.insert_static(b"param", Value::Null);
+    o.insert_static(b"code", Value::String(CODE.as_bytes().to_vec()));
     Value::Object(o)
 }
 

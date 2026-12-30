@@ -4,6 +4,7 @@
 //! ordered objects, arbitrary-precision ints, WTF-8 strings (lone surrogates kept as bytes),
 //! `json.dumps` separators/escapes and `repr(float)` formatting.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::collections::HashMap;
 
@@ -28,8 +29,8 @@ pub enum Value {
 
 #[derive(Clone, Debug, Default)]
 pub struct Object {
-    entries: Vec<(Vec<u8>, Value)>,
-    index: HashMap<Vec<u8>, usize>,
+    entries: Vec<(Cow<'static, [u8]>, Value)>,
+    index: HashMap<Cow<'static, [u8]>, usize>,
 }
 
 impl Object {
@@ -57,14 +58,20 @@ impl Object {
     }
 
     /// A repeated key keeps its first place and its last value, as `dict()` does.
-    pub fn insert(&mut self, key: Vec<u8>, value: Value) {
-        if let Some(&i) = self.index.get(&key) {
+    pub fn insert(&mut self, key: impl Into<Cow<'static, [u8]>>, value: Value) {
+        let key = key.into();
+        if let Some(&i) = self.index.get(key.as_ref()) {
             self.entries[i].1 = value;
             return;
         }
         let i = self.entries.len();
         self.index.insert(key.clone(), i);
         self.entries.push((key, value));
+    }
+
+    /// Inserts a static key without allocating: the entry and the index share the `&'static [u8]`.
+    pub fn insert_static(&mut self, key: &'static [u8], value: Value) {
+        self.insert(Cow::Borrowed(key), value);
     }
 
     pub fn len(&self) -> usize {
@@ -76,10 +83,10 @@ impl Object {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], &Value)> {
-        self.entries.iter().map(|(k, v)| (k.as_slice(), v))
+        self.entries.iter().map(|(k, v)| (k.as_ref(), v))
     }
 
-    pub fn entries(&self) -> &[(Vec<u8>, Value)] {
+    pub fn entries(&self) -> &[(Cow<'static, [u8]>, Value)] {
         &self.entries
     }
 }

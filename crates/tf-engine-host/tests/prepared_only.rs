@@ -641,7 +641,7 @@ fn nested_outer_and_decoded_config_json_and_manifest_size_refuse() {
     let nested = format!("{}{}", "[".repeat(65), "]".repeat(65));
     let mut v = manifest_value(&c);
     let top = v.as_object_mut().unwrap();
-    top.insert(b"config_json".to_vec(), Value::String(nested.clone().into_bytes()));
+    top.insert_static(b"config_json", Value::String(nested.clone().into_bytes()));
     save_manifest(&c, &v);
     assert_eq!(
         prepared_only::open(&root, 0, 1, None).unwrap_err(),
@@ -677,11 +677,11 @@ fn bad_manifest_tensors_and_files_refuse_cleanly() {
             0 => {
                 let info = info_obj_mut(top, idx);
                 let n = get_u64(info.get(b"nbytes").unwrap());
-                info.insert(b"nbytes".to_vec(), int(n + 1));
+                info.insert_static(b"nbytes", int(n + 1));
             }
             1 => {
                 let info = info_obj_mut(top, idx);
-                info.insert(b"start".to_vec(), int(u64::MAX));
+                info.insert_static(b"start", int(u64::MAX));
             }
             2 => {
                 let fsize = {
@@ -689,16 +689,16 @@ fn bad_manifest_tensors_and_files_refuse_cleanly() {
                     get_u64(files[0].get(b"size").unwrap())
                 };
                 let info = info_obj_mut(top, idx);
-                info.insert(b"start".to_vec(), int(fsize));
+                info.insert_static(b"start", int(fsize));
             }
             3 => {
                 let flen = top.get(b"files").unwrap().as_array().unwrap().len() as u64;
                 let info = info_obj_mut(top, idx);
-                info.insert(b"file".to_vec(), int(flen));
+                info.insert_static(b"file", int(flen));
             }
             4 => {
                 let info = info_obj_mut(top, idx);
-                info.insert(b"rank".to_vec(), int(6));
+                info.insert_static(b"rank", int(6));
             }
             5 => {
                 let info = info_obj_mut(top, idx);
@@ -706,7 +706,7 @@ fn bad_manifest_tensors_and_files_refuse_cleanly() {
             }
             6 => {
                 let info = info_obj_mut(top, idx);
-                info.insert(b"dtype".to_vec(), Value::String(b"f32".to_vec()));
+                info.insert_static(b"dtype", Value::String(b"f32".to_vec()));
             }
             7 => {
                 let (start, nbytes) = {
@@ -717,11 +717,11 @@ fn bad_manifest_tensors_and_files_refuse_cleanly() {
                     )
                 };
                 let f = file_obj_mut(top, 0);
-                f.insert(b"size".to_vec(), int(start + nbytes - 1));
+                f.insert_static(b"size", int(start + nbytes - 1));
             }
             8 => {
                 let info = info_obj_mut(top, idx);
-                info.insert(b"start".to_vec(), int(0));
+                info.insert_static(b"start", int(0));
             }
             9 => {
                 let info = info_obj_mut(top, idx);
@@ -729,7 +729,7 @@ fn bad_manifest_tensors_and_files_refuse_cleanly() {
             }
             10 => {
                 let t = tensor_obj_mut(top, idx);
-                t.insert(b"name".to_vec(), Value::String(b"norm.weight".to_vec()));
+                t.insert_static(b"name", Value::String(b"norm.weight".to_vec()));
             }
             11 => {
                 let info = info_obj_mut(top, idx);
@@ -737,35 +737,35 @@ fn bad_manifest_tensors_and_files_refuse_cleanly() {
             }
             12 => {
                 let f = file_obj_mut(top, 0);
-                f.insert(b"name".to_vec(), Value::String(b"../weights".to_vec()));
+                f.insert_static(b"name", Value::String(b"../weights".to_vec()));
             }
             13 => {
                 let t = tensor_obj_mut(top, idx);
-                t.insert(b"name".to_vec(), Value::String(b"norm.weight".to_vec()));
+                t.insert_static(b"name", Value::String(b"norm.weight".to_vec()));
                 let info = t.get_mut(b"info").unwrap().as_object_mut().unwrap();
                 set_shape(info, 0, 2);
                 set_shape(info, 1, 4);
-                info.insert(b"rank".to_vec(), int(2));
-                info.insert(b"dtype".to_vec(), Value::String(b"u8".to_vec()));
+                info.insert_static(b"rank", int(2));
+                info.insert_static(b"dtype", Value::String(b"u8".to_vec()));
             }
             14 => {
                 let t = tensor_obj_mut(top, idx);
-                t.insert(b"name".to_vec(), Value::String(b"head.weight".to_vec()));
+                t.insert_static(b"name", Value::String(b"head.weight".to_vec()));
                 let info = t.get_mut(b"info").unwrap().as_object_mut().unwrap();
                 set_shape(info, 0, 2);
                 set_shape(info, 1, 2);
-                info.insert(b"rank".to_vec(), int(2));
+                info.insert_static(b"rank", int(2));
             }
             15 => {
                 let t = tensor_obj_mut(top, idx);
-                t.insert(
-                    b"name".to_vec(),
+                t.insert_static(
+                    b"name",
                     Value::String(b"layers.0.ffn.experts.0.w1.weight".to_vec()),
                 );
                 let info = t.get_mut(b"info").unwrap().as_object_mut().unwrap();
                 set_shape(info, 0, 2);
                 set_shape(info, 1, 2);
-                info.insert(b"rank".to_vec(), int(2));
+                info.insert_static(b"rank", int(2));
             }
             16 => {
                 let other = if idx == 0 { 1 } else { 0 };
@@ -780,13 +780,13 @@ fn bad_manifest_tensors_and_files_refuse_cleanly() {
                     get_u64(files[0].get(b"size").unwrap())
                 };
                 let info = info_obj_mut(top, idx);
-                info.insert(b"start".to_vec(), int(other_start));
+                info.insert_static(b"start", int(other_start));
                 let f = file_obj_mut(top, 0);
-                f.insert(b"size".to_vec(), int(size + 8));
+                f.insert_static(b"size", int(size + 8));
             }
             17 => {
                 let info = info_obj_mut(top, idx);
-                info.insert(b"rank".to_vec(), int(3));
+                info.insert_static(b"rank", int(3));
                 set_shape(info, 0, u32::MAX as u64);
                 set_shape(info, 1, u32::MAX as u64);
                 set_shape(info, 2, u32::MAX as u64);
@@ -833,7 +833,7 @@ fn marker_snapshots_resist_writes_and_truncation_and_marker_validation_holds() {
         for t in tensors.iter_mut() {
             let o = t.as_object_mut().unwrap();
             if o.get(b"name").unwrap().as_str() == Some(b"head.mul1") {
-                o.insert(b"marker".to_vec(), Value::Null);
+                o.insert_static(b"marker", Value::Null);
             }
         }
         save_manifest(&c, &v);
@@ -848,7 +848,7 @@ fn marker_snapshots_resist_writes_and_truncation_and_marker_validation_holds() {
         let top = v.as_object_mut().unwrap();
         let idx = tensor_index(top, "head.mul1");
         let t = tensor_obj_mut(top, idx);
-        t.insert(b"marker".to_vec(), int(0));
+        t.insert_static(b"marker", int(0));
         save_manifest(&c, &v);
     }
     assert_eq!(
