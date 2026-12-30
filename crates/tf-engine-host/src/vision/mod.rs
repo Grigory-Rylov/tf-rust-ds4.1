@@ -14,9 +14,9 @@ use crate::cuda_runtime::Stream;
 use crate::exact::Exact;
 use crate::cublas::Blas;
 use crate::fmha;
-use crate::picture::{self, Config, Grid, Rgb};
-use crate::pil::{Decoded, Pil};
-use crate::vit::{self, Tower, VitError};
+use self::picture::{Config, Grid, Rgb};
+use self::pil::{Decoded, Pil};
+use self::vit::{Tower, VitError};
 
 /// A prepared image's payload: its grid (six u32, little-endian: best_h, best_w, n_vit_h, n_vit_w, n_llm_h, n_llm_w)
 /// then its patches (bf16, `picture::patchify`'s order).
@@ -273,3 +273,12 @@ mod tests {
         assert_eq!(PLACEHOLDER, "<\u{ff5c}deepseek_image\u{ff5c}>");
     }
 }
+
+// Domain submodules.
+pub mod image_opts;
+pub mod picture;
+pub mod pil;
+pub mod vision_payload;
+pub mod vision_plan;
+pub mod vit;
+pub mod vit_plan;

@@ -734,3 +734,8 @@ mod tests {
         assert!(valid_key("caf\u{e9}".as_bytes()));
     }
 }
+
+// Domain submodules.
+pub mod auth_gate;
+pub mod identity;
+pub mod key_store;

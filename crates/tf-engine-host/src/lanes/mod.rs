@@ -15,16 +15,15 @@ use tf_lanes::prompt_cache;
 use tf_lanes::stream::{LaneImage, Stream};
 
 use crate::cuda_memory::DeviceBuffer;
-use crate::draft_plan::{self, DRAFT_MS, MAX_BLOCK, MAX_STREAMS as DRAFT_STREAMS};
-use crate::lanes_plan::{
+use self::draft_plan::{DRAFT_MS, MAX_BLOCK, MAX_STREAMS as DRAFT_STREAMS};
+use self::lanes_plan::{
     draw, draw_masked, mask_words, place_soft, room_after, survivals, LanesError as PlanError,
     CHUNK_ROWS, GROWTH_ROWS, IMAGE_PIECE, PASS_FROM_DEFAULT, WINDOW_ROWS,
 };
-use crate::lanes_wire::{Body, Frame, WindowWire};
-use crate::model::{self, Model};
-use crate::model_plan::{Rows, Window as RoundWindow};
-use crate::prompt::Span;
-use crate::round;
+use self::lanes_wire::{Body, Frame, WindowWire};
+use self::model::{Model};
+use self::model_plan::{Rows, Window as RoundWindow};
+use self::prompt::Span;
 use crate::sampling::Sampling;
 use crate::vision::Vision;
 
@@ -2025,3 +2024,41 @@ mod tests {
         assert_eq!(ln.first_of, None);
     }
 }
+
+// Domain submodules.
+pub mod draft;
+pub mod draft_plan;
+pub mod engine;
+pub mod env_validate;
+pub mod environment;
+pub mod environment_rules;
+pub mod forward_follow;
+pub mod forward_stage;
+pub mod forward_types;
+pub mod graphs;
+pub mod http_conn;
+pub mod idx_split;
+pub mod knob_types;
+pub mod kv_state;
+pub mod lanes_follow;
+pub mod lanes_plan;
+pub mod lanes_wire;
+pub mod model;
+pub mod model_host;
+pub mod model_plan;
+pub mod native;
+pub mod prompt;
+pub mod prompt_plan;
+pub mod round;
+pub mod round_glue;
+pub mod round_graph;
+pub mod round_plan;
+pub mod round_progress;
+pub mod sched_verdict;
+pub mod serve_knobs;
+pub mod serve_line;
+pub mod session_codec;
+pub mod session_identity;
+pub mod session_protocol;
+pub mod session_snapshot;
+pub mod slots;

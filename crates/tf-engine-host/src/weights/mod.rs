@@ -11,12 +11,10 @@ use std::time::Instant;
 
 use tf_config::Config;
 
-use crate::checkpoint;
 use crate::cuda_driver::{CudaError, Driver};
 use crate::cuda_memory::DeviceBuffer;
-use crate::pack_read;
-use crate::rank_cache::{DType, Index};
-use crate::rank_wants::{part_key, plain_key, rest_pair, Split, WantError};
+use self::rank_cache::{DType, Index};
+use self::rank_wants::{part_key, plain_key, rest_pair, Split, WantError};
 use crate::strips::strips;
 
 /// The largest stretch of the rank cache read whole for one layer's experts.
@@ -1878,3 +1876,41 @@ mod tests {
         assert_eq!(narrow_half(f32::NEG_INFINITY), 0xfc00);
     }
 }
+
+// Domain submodules.
+pub mod carveout;
+pub mod catalog;
+pub mod checkpoint;
+pub mod checkpoint_drop;
+pub mod checkpoint_metadata;
+pub mod engram;
+pub mod engram_aio;
+pub mod engram_io;
+pub mod engram_manifest;
+pub mod engram_pack;
+pub mod engram_tables;
+pub mod ex_stacks;
+pub mod exl3_layout;
+pub mod float_linear;
+pub mod load;
+pub mod mesh_shard;
+pub mod named;
+pub mod names;
+pub mod pack;
+pub mod pack_read;
+pub mod partition;
+pub mod plan;
+pub mod plan_release;
+pub mod prepare;
+pub mod prepared;
+pub mod prepared_geometry;
+pub mod prepared_json;
+pub mod prepared_only;
+pub mod projection;
+pub mod rank_cache;
+pub mod rank_wants;
+pub mod release_shard;
+pub mod release_split;
+pub mod stage;
+pub mod stage_range;
+pub mod stage_release;

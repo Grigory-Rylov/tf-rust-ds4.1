@@ -1,55 +1,62 @@
 //! The lane engine's host core: the round loop, streams, drafting, grammar and recall.
 //! Mirrors `zig/src/core/lanes/` (the model-agnostic lane engine behind `backend.Backend`).
 
-pub mod accept;
-pub mod allocate;
-pub mod backend;
-pub mod config;
-pub mod cost_cache;
-pub mod cost_rule;
-pub mod depth;
-pub mod drafted;
-pub mod drafter;
+// Domains.
+pub mod draft;
 pub mod engine;
-pub mod events;
-pub mod fake;
-pub mod fill;
-pub mod gpu_full;
-pub mod gpu_rule;
-pub mod grammar;
-pub mod keepalive;
-pub mod learned_disk;
-pub mod learned_dirs;
-pub mod logprob;
-pub mod novelty;
-pub mod open;
-pub mod plan_lanes;
-pub mod proposer;
+pub mod prompt;
 pub mod recall;
-pub mod recall_record;
-pub mod recall_store;
-pub mod recorder;
-pub mod shape;
-pub mod stream;
-pub mod table;
-pub mod trail;
-pub mod windows;
-pub mod wyhash;
-pub mod cache_modes;
-pub mod learned_plan;
-pub mod prompt_cache;
-pub mod prompt_cache_lifetime;
-pub mod prompt_cache_policy;
-pub mod prompt_cuts;
-pub mod prompt_imprint;
-pub mod prompt_learn;
-pub mod rows_chain;
-pub mod rows_file;
-pub mod rows_image;
-pub mod rows_read;
-pub mod rows_store;
-pub mod rows_verify;
-pub mod rows_write;
+pub mod rows;
+
+// The crate-root paths the rest of the workspace imports.
+pub use engine::allocate;
+pub use engine::backend;
+pub use engine::cache_modes;
+pub use engine::config;
+pub use engine::cost_cache;
+pub use engine::cost_rule;
+pub use engine::depth;
+pub use engine::gpu_full;
+pub use engine::gpu_rule;
+pub use engine::open;
+pub use engine::shape;
+pub use engine::stream;
+pub use engine::table;
+pub use engine::windows;
+pub use engine::wyhash;
+pub use draft::accept;
+pub use draft::drafted;
+pub use draft::drafter;
+pub use draft::events;
+pub use draft::fake;
+pub use draft::fill;
+pub use draft::grammar;
+pub use draft::logprob;
+pub use draft::novelty;
+pub use draft::plan_lanes;
+pub use draft::prompt_imprint;
+pub use draft::prompt_learn;
+pub use draft::proposer;
+pub use prompt::prompt_cache;
+pub use prompt::prompt_cache_lifetime;
+pub use prompt::prompt_cache_policy;
+pub use prompt::prompt_cuts;
+pub use rows::rows_chain;
+pub use rows::rows_file;
+pub use rows::rows_image;
+pub use rows::rows_read;
+pub use rows::rows_store;
+pub use rows::rows_verify;
+pub use rows::rows_write;
+pub use recall::keepalive;
+pub use recall::learned_dirs;
+pub use recall::learned_disk;
+pub use recall::learned_plan;
+pub use recall::recall_record;
+pub use recall::recall_store;
+pub use recall::recorder;
+pub use recall::trail;
+
 
 /// The keyed host sampler (Zig's `core/lanes/sampling.zig`, ported in `tf-sampling`).
 pub mod sampling {

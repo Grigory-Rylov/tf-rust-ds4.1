@@ -6,35 +6,49 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+// Domains.
+pub mod api;
 pub mod auth;
-pub mod api_server;
-pub mod auth_gate;
-pub mod backend;
-pub mod chat_input;
-pub mod chunk_plan;
-pub mod completion_echo;
-pub mod choices;
-pub mod clock;
-pub mod errors;
-pub mod fields;
-pub mod vision_markers;
-pub mod loop_stop;
-pub mod identity;
-pub mod openai_fields;
-pub mod openai_plan;
-pub mod grammar_pure;
-pub mod deepseek_schema;
-pub mod chat_delta;
-pub mod cached_tokens;
-pub mod json_body;
-pub mod key_store;
-pub mod metrics;
-pub mod router;
-pub mod sse;
-pub mod status;
-pub mod status_routes;
-pub mod token_routes;
-pub mod tokens;
+pub mod openai;
+
+// The crate-root paths the rest of the workspace imports.
+pub use api::api_server;
+pub use api::backend;
+pub use api::clock;
+pub use api::errors;
+pub use api::loop_stop;
+pub use api::metrics;
+pub use api::router;
+pub use api::sse;
+pub use api::status;
+pub use api::status_routes;
+pub use api::token_routes;
+pub use auth::auth_gate;
+pub use auth::identity;
+pub use auth::key_store;
+pub use openai::cached_tokens;
+pub use openai::chat_delta;
+pub use openai::chat_input;
+pub use openai::choices;
+pub use openai::chunk_plan;
+pub use openai::completion_echo;
+pub use openai::deepseek_schema;
+pub use openai::fields;
+pub use openai::gguf_refusal;
+pub use openai::grammar_budget;
+pub use openai::grammar_pure;
+pub use openai::json_body;
+pub use openai::openai_fields;
+pub use openai::openai_plan;
+pub use openai::prompt_budget;
+pub use openai::py_str;
+pub use openai::schema_normalize;
+pub use openai::structural_tag;
+pub use openai::thinking;
+pub use openai::tokens;
+pub use openai::tool_specs;
+pub use openai::vision_markers;
+
 
 use tf_engine_host::http_conn::{
     self, BodyPlan, BodyRefusal, HeadRefusal, RequestHead, BODY_LIMIT, METADATA_LIMIT, MAX_LINE,
@@ -809,14 +823,6 @@ mod tests {
         assert!(text.contains("Connection: close"));
     }
 }
-pub mod prompt_budget;
-pub mod py_str;
-pub mod schema_normalize;
-pub mod tool_specs;
-pub mod structural_tag;
-pub mod thinking;
-pub mod gguf_refusal;
-pub mod grammar_budget;
 
 /// The crate's single error type: every module error converts into it.
 #[derive(Debug, thiserror::Error)]

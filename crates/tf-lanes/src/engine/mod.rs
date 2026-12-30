@@ -4,20 +4,20 @@
 use std::sync::Arc;
 
 use crate::accept;
-use crate::backend::{
+use self::backend::{
     Backend, BackendResult, Clock, DraftRequest, Feed, Mark, Verified, Window,
 };
-use crate::config::Config;
-use crate::depth::{Rule, Who};
+use self::config::Config;
+use self::depth::{Rule, Who};
 use crate::events::{f, Log, Value};
 use crate::fill;
 use crate::logprob::Row as LogRow;
 use crate::plan_lanes::{self, Costs, Grafts};
-use crate::shape::{self, Odds, Shape};
-use crate::stream::{self, Held, Mode, Reason, Stream};
-use crate::table::Table;
+use self::shape::{Odds, Shape};
+use self::stream::{Held, Mode, Reason, Stream};
+use self::table::Table;
 use crate::trail;
-use crate::windows::{self as win, Copy, Kind, Plan};
+use self::windows::{self as win, Copy, Kind, Plan};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unread {
@@ -1183,3 +1183,20 @@ mod smoke_tests {
         assert!(drafted[0].len() > 0);
     }
 }
+
+// Domain submodules.
+pub mod allocate;
+pub mod backend;
+pub mod cache_modes;
+pub mod config;
+pub mod cost_cache;
+pub mod cost_rule;
+pub mod depth;
+pub mod gpu_full;
+pub mod gpu_rule;
+pub mod open;
+pub mod shape;
+pub mod stream;
+pub mod table;
+pub mod windows;
+pub mod wyhash;

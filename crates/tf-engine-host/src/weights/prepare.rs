@@ -533,7 +533,7 @@ mod tests {
     }
 
     fn write_min_config(dir: &Path) {
-        let json = include_bytes!("../../tf-config/tests/fixtures/config.json");
+        let json = include_bytes!("../../../tf-config/tests/fixtures/config.json");
         fs::write(dir.join("config.json"), json).unwrap();
     }
 

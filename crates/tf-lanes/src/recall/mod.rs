@@ -2,8 +2,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::fill;
-use crate::recall_record as record;
-pub use crate::recall_record::Record;
+use self::recall_record as record;
+pub use self::recall_record::Record;
 
 /// Match lengths that open each band: a band's copies land at their own learned rate.
 pub const BANDS: [u32; 3] = [16, 32, 64];
@@ -501,3 +501,13 @@ mod tests {
         f.deinit();
     }
 }
+
+// Domain submodules.
+pub mod keepalive;
+pub mod learned_dirs;
+pub mod learned_disk;
+pub mod learned_plan;
+pub mod recall_record;
+pub mod recall_store;
+pub mod recorder;
+pub mod trail;
