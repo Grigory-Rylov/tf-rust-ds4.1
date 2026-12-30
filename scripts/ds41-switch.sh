@@ -114,6 +114,14 @@ for r in 0 1; do
   timeout 30 ssh -o BatchMode=yes "$host" "ls $DATA/rank-cache/rank${r}of2-*.bin >/dev/null 2>&1 && test -f $DATA/kit/aot/aot.json && test -f $DATA/kit/rope.json" \
     || fail "prepare artifacts missing on rank $r"
 done
+if [ -n "$CB_CUBIN" ]; then
+  for r in 0 1; do
+    host="$R0"; (( r )) && host="$R1"
+    timeout 30 ssh -o BatchMode=yes "$host" "test -f $DATA/kit/cubins/$CB_CUBIN" \
+      || fail "CB_CUBIN $CB_CUBIN is missing in $DATA/kit/cubins on rank $r"
+  done
+  say "CB_CUBIN $CB_CUBIN present on both ranks"
+fi
 say "prepare artifacts present on both ranks"
 
 # 2. Stop the zig stack.
