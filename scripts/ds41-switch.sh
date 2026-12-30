@@ -43,8 +43,10 @@ PROFILE="${PROFILE:-0}"                     # TF_DS_PROFILE=1: per-round forward
 DECODE="${DECODE:-fused}"                   # TF_EXL3_DECODE: fused (grouped_cp_kernel) or old (grouped_kernel + epilogues)
 ENGRAM_AIO="${ENGRAM_AIO:-1}"               # TF_DS_ENGRAM_AIO: 1 = Engram reads by Linux AIO on O_DIRECT (measured +2-4%)
 HC_SIDE="${HC_SIDE:-1}"                     # TF_DS_HC_SIDE: 1 = the mHC mixes' side work on a stream of its own (measured +1-2%)
+FIX_K="${FIX_K:-}"                          # TF_DS_FIX_K: force the draft depth k (2..5); empty = the depth rule
 ROUND_ENV=""; [ -n "$ROUND_ROWS" ] && ROUND_ENV="TF_DS_ROUND_ROWS=$ROUND_ROWS"
-PROFILE_ENV="TF_DS_PROFILE=$PROFILE TF_EXL3_DECODE=$DECODE TF_DS_ENGRAM_AIO=$ENGRAM_AIO TF_DS_HC_SIDE=$HC_SIDE"
+FIXK_ENV=""; [ -n "$FIX_K" ] && FIXK_ENV="TF_DS_FIX_K=$FIX_K"
+PROFILE_ENV="TF_DS_PROFILE=$PROFILE TF_EXL3_DECODE=$DECODE TF_DS_ENGRAM_AIO=$ENGRAM_AIO TF_DS_HC_SIDE=$HC_SIDE $FIXK_ENV"
 COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_ENGRAM=$ENGRAM TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $PROFILE_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
 
 RESTORED=0
