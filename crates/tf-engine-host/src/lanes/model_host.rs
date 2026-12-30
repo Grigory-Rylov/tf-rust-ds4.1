@@ -211,39 +211,7 @@ impl ModelHostConfig {
     }
 }
 
-#[repr(align(16))]
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-struct Align16([u8; 16]);
-
-/// A 16-byte aligned cubin image: `Module::load` requires an 8-byte aligned image pointer, and the reference kit
-/// allocates cubins 16-aligned.
-pub(crate) struct AlignedImage {
-    blocks: Vec<Align16>,
-    len: usize,
-}
-
-impl AlignedImage {
-    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
-        let n = (bytes.len() + 15) / 16;
-        let mut blocks = vec![Align16([0u8; 16]); n];
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                bytes.as_ptr(),
-                blocks.as_mut_ptr() as *mut u8,
-                bytes.len(),
-            );
-        }
-        Self {
-            blocks,
-            len: bytes.len(),
-        }
-    }
-
-    pub(crate) fn bytes(&self) -> &[u8] {
-        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr() as *const u8, self.len) }
-    }
-}
+pub(crate) use crate::cuda_runtime::AlignedImage;
 
 struct NamedModule<'a> {
     name: String,
@@ -1242,8 +1210,8 @@ mod tests {
         let src: Vec<u8> = (0..37).map(|i| (i * 3 + 1) as u8).collect();
         let img = AlignedImage::from_bytes(&src);
         assert_eq!(img.bytes(), src.as_slice());
-        assert_eq!(img.blocks.as_ptr() as usize % 16, 0);
-        assert_eq!(AlignedImage::from_bytes(&[]).bytes(), b"");
+        assert_eq!(img.bytes().as_ptr() as usize % 16, 0);
+        assert!(AlignedImage::from_bytes(&[]).bytes().is_empty());
         assert_eq!(
             cubin_path(Path::new("/k"), "norms.cubin"),
             PathBuf::from("/k/cubins/norms.cubin")

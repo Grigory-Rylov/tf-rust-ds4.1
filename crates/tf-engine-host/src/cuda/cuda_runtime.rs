@@ -226,17 +226,59 @@ pub struct Global {
     pub len: usize,
 }
 
+#[repr(align(16))]
+#[derive(Clone, Copy)]
+struct Align16(#[allow(dead_code)] [u8; 16]);
+
+/// A 16-byte aligned copy of a cubin or fatbin image: the driver's `cuModuleLoadData` wants the image pointer
+/// 8-byte aligned, while `include_bytes!` statics (the embedded fatbins) and some file buffers are only
+/// 1-byte aligned.
+pub(crate) struct AlignedImage {
+    blocks: Vec<Align16>,
+    len: usize,
+}
+
+impl AlignedImage {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Self {
+        let n = (bytes.len() + 15) / 16;
+        let mut blocks = vec![Align16([0u8; 16]); n];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                blocks.as_mut_ptr() as *mut u8,
+                bytes.len(),
+            );
+        }
+        Self {
+            blocks,
+            len: bytes.len(),
+        }
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.blocks.as_ptr() as *const u8, self.len) }
+    }
+}
+
 pub struct Module<'a> {
     d: &'a Driver,
     handle: ModuleHandle,
 }
 
 impl<'a> Module<'a> {
-    /// A cubin or fatbin image (8-byte aligned); the driver picks the SASS for this device.
+    /// A cubin or fatbin image; the driver picks the SASS for this device. An image the caller did not align
+    /// 8-byte (an `include_bytes!` fatbin, say) is copied into an aligned buffer first.
     pub fn load(d: &'a Driver, image: &[u8]) -> Result<Self, CudaError> {
-        if image.is_empty() || (image.as_ptr() as usize) % 8 != 0 {
+        if image.is_empty() {
             return Err(CudaError::Invalid);
         }
+        let aligned;
+        let image = if (image.as_ptr() as usize) % 8 == 0 {
+            image
+        } else {
+            aligned = AlignedImage::from_bytes(image);
+            aligned.bytes()
+        };
         let mut m: ModuleHandle = null_mut();
         d.check(
             unsafe { (d.api.cuModuleLoadData)(&mut m, image.as_ptr() as *const c_void) },
@@ -673,5 +715,15 @@ mod tests {
         assert!(graph_config_ok(Config { cooperative: true, ..base }).is_err());
         assert!(graph_config_ok(Config { cluster: Some(Dim3 { x: 2, y: 1, z: 1 }), ..base }).is_err());
         assert!(graph_config_ok(Config { grid: Dim3 { x: 0, y: 1, z: 1 }, ..base }).is_err());
+    }
+
+    #[test]
+    fn aligned_image_copies_an_unaligned_slice_16_aligned() {
+        let src: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let odd = &src[1..];
+        assert_ne!(odd.as_ptr() as usize % 8, 0);
+        let img = AlignedImage::from_bytes(odd);
+        assert_eq!(img.bytes().as_ptr() as usize % 16, 0);
+        assert_eq!(img.bytes(), odd);
     }
 }
