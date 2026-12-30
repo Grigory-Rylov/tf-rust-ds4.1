@@ -176,6 +176,8 @@ pub enum EngineError {
     BadChunk,
     #[error("bad round costs")]
     BadRoundMs,
+    #[error("bad TF_DSV41_DSPARK_WIDTH: expected 0 (checkpoint default) or 1..=dspark_block")]
+    BadDsparkWidth,
     #[error("no compressed token map")]
     NoTokenMap,
     #[error("bad stream count")]

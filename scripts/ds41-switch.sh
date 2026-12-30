@@ -30,7 +30,11 @@ WATCHDOG_SECS="${WATCHDOG_SECS:-1500}"
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-900}"
 
 NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=4 NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4 NCCL_BUFFSIZE=2097152 NCCL_CUMEM_ENABLE=0 NCCL_CUMEM_HOST_ENABLE=0"
-COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_ENGRAM=$ENGRAM TF_DS_TOKEN_MAP=$TOKEN_MAP LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
+GRAPHS="${GRAPHS:-1}"            # TF_DS_GRAPHS (piecewise stretches cut before each Engram layer)
+PREFETCH="${PREFETCH:-1}"        # TF_DS_L2_PREFETCH (paced L2 prefetch on its own stream)
+PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-64}"  # like zig (--prompt-cache-gib 64)
+DSPARK_WIDTH="${DSPARK_WIDTH:-0}"           # TF_DSV41_DSPARK_WIDTH: 0 = checkpoint default (5), 1..=5
+COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_ENGRAM=$ENGRAM TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
 
 RESTORED=0
 zig_up() { curl -s --max-time 3 "$ZIG_API/v1/models" >/dev/null 2>&1; }
@@ -87,7 +91,7 @@ say "zig stopped, :8888 free"
 
 # 3. Start rank 0 on 213.
 say "starting rust rank 0 on 213:8889"
-timeout 30 ssh -o BatchMode=yes "$R0" "cd $DATA && rm -f serve.log && setsid nohup env $COMMON_ENV TF_TP_RANK=0 $BIN0 serve $MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 --parallel 4 > $DATA/serve.log 2>&1 < /dev/null & echo started" >>"$LOG" 2>&1
+timeout 30 ssh -o BatchMode=yes "$R0" "cd $DATA && rm -f serve.log && setsid nohup env $COMMON_ENV TF_TP_RANK=0 $BIN0 serve $MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 --parallel 4 --prompt-cache-gib $PROMPT_CACHE_GIB > $DATA/serve.log 2>&1 < /dev/null & echo started" >>"$LOG" 2>&1
 
 listening=0
 for i in $(seq 1 120); do

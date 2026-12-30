@@ -23,6 +23,7 @@ use crate::cuda_nccl::{Library, UniqueId};
 use crate::cuda_runtime::{Context, Stream};
 use crate::draft::{self, Drafter};
 use crate::engram::{self, Hasher};
+use crate::environment;
 use crate::engram_aio::Aio;
 use crate::engram_io::{Pool, Tables};
 use crate::engine::EngineError;
@@ -309,6 +310,26 @@ fn json_i64(v: &tf_json::Value) -> Option<i64> {
     }
 }
 
+/// Applies `TF_DSV41_DSPARK_WIDTH`: 0 or unset keeps the checkpoint's `dspark_block_size`, 1..=dspark_block
+/// overrides the DSpark block width (the draft tokens a pass proposes).
+fn apply_dspark_width(cfg: &mut Config, raw: Option<&str>) -> Result<(), EngineError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    let width = environment::parse("TF_DSV41_DSPARK_WIDTH", Some(raw))
+        .map_err(|_| EngineError::BadDsparkWidth)?
+        .unwrap_or(0) as u32;
+    if width == 0 {
+        return Ok(());
+    }
+    if width > cfg.dspark_block {
+        return Err(EngineError::BadDsparkWidth);
+    }
+    cfg.dspark_block = width;
+    eprintln!("dspark: block width overridden to {width} (TF_DSV41_DSPARK_WIDTH)");
+    Ok(())
+}
+
 /// `config.json`'s top-level `image_token_id` and `vision_config` presence (not exposed by `tf_config::Config`).
 fn vision_info(model_dir: &Path) -> (Option<u32>, bool) {
     let Ok(bytes) = std::fs::read(model_dir.join("config.json")) else {
@@ -453,8 +474,9 @@ impl<'a> Model<'a> {
         };
 
         let ctx = Context::new(driver, o.device)?;
-        let cfg = Config::read(&o.model_dir)?;
+        let mut cfg = Config::read(&o.model_dir)?;
         cfg.validate()?;
+        apply_dspark_width(&mut cfg, std::env::var("TF_DSV41_DSPARK_WIDTH").ok().as_deref())?;
         let (image_token, has_vision) = vision_info(&o.model_dir);
         let stream = Stream::new(driver, true)?;
 
@@ -1536,5 +1558,25 @@ mod tests {
             model_plan::fill_chunk_kind(4097, 0, 4097, false),
             Err(ModelPlanError::BadChunk)
         );
+    }
+
+    #[test]
+    fn dspark_width_overrides_the_checkpoint_default() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.dspark_block, 5);
+        apply_dspark_width(&mut cfg, None).unwrap();
+        assert_eq!(cfg.dspark_block, 5);
+        apply_dspark_width(&mut cfg, Some("0")).unwrap();
+        assert_eq!(cfg.dspark_block, 5);
+        assert!(matches!(
+            apply_dspark_width(&mut cfg, Some("6")),
+            Err(EngineError::BadDsparkWidth)
+        ));
+        assert!(matches!(
+            apply_dspark_width(&mut cfg, Some("x")),
+            Err(EngineError::BadDsparkWidth)
+        ));
+        apply_dspark_width(&mut cfg, Some("3")).unwrap();
+        assert_eq!(cfg.dspark_block, 3);
     }
 }
