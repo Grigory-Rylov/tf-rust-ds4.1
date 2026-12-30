@@ -2,6 +2,7 @@
 //! Mirrors the handler half of `server.zig` (`openai.zig` chat/completions, token and status routes).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use tf_json::{Object, Options, Value};
@@ -92,7 +93,7 @@ pub trait Engine: EngineStatus {
     ) -> Result<Vec<u32>, Cx>;
 
     fn complete(
-        &mut self,
+        &self,
         input: &ChatInput,
         stream: bool,
         emit: &mut dyn FnMut(Delta),
@@ -103,7 +104,7 @@ pub trait Engine: EngineStatus {
 pub struct ServerBackend<E: Engine> {
     pub engine: E,
     pub config: ServerConfig,
-    pub metrics: metrics::Metrics,
+    pub metrics: Mutex<metrics::Metrics>,
     pub keys_enabled: bool,
     pub created: i64,
     pub logprobs: bool,
@@ -125,7 +126,7 @@ impl<E: Engine> ServerBackend<E> {
         Self {
             engine,
             config,
-            metrics,
+            metrics: Mutex::new(metrics),
             keys_enabled,
             created,
             logprobs: true,
@@ -153,18 +154,23 @@ impl<E: Engine> ServerBackend<E> {
     }
 
     fn handle_chat(
-        &mut self,
+        &self,
         is_chat: bool,
         request: &Request,
         key_label: Option<&str>,
     ) -> Response {
         let label = key_label.unwrap_or("");
         let response = self.chat_response(is_chat, request);
-        self.metrics.http_request(label, response.status);
+        self.note_http(label, response.status);
         response
     }
 
-    fn chat_response(&mut self, is_chat: bool, request: &Request) -> Response {
+    fn note_http(&self, label: &str, status: u16) {
+        let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        m.http_request(label, status);
+    }
+
+    fn chat_response(&self, is_chat: bool, request: &Request) -> Response {
         let plan = match self.chat_plan(is_chat, request) {
             Ok(plan) => plan,
             Err(response) => return response,
@@ -181,7 +187,7 @@ impl<E: Engine> ServerBackend<E> {
             .map_err(|cx| errors::error_response(&cx, Some(field)))
     }
 
-    fn chat_response_plan(&mut self, is_chat: bool, mut plan: openai_plan::Plan) -> Response {
+    fn chat_response_plan(&self, is_chat: bool, mut plan: openai_plan::Plan) -> Response {
         let field = if is_chat { "messages" } else { "prompt" };
         let id = make_id(is_chat);
         plan.input.id = Some(id.as_bytes().to_vec());
@@ -222,8 +228,9 @@ impl<E: Engine> ServerBackend<E> {
         Response::json(200, tf_json::stringify(&whole, Options::default()))
     }
 
-    fn note_reply(&mut self, reply: &Reply) {
-        self.metrics.note(
+    fn note_reply(&self, reply: &Reply) {
+        let mut m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+        m.note(
             reply.prompt_tokens as usize,
             reply.cached_tokens as usize,
             reply.completion_tokens as usize,
@@ -237,7 +244,7 @@ impl<E: Engine> ServerBackend<E> {
             reply.tpot_seconds,
         );
         if !reply.depths.is_empty() {
-            self.metrics.note_depths(&reply.depths);
+            m.note_depths(&reply.depths);
         }
     }
 
@@ -245,7 +252,7 @@ impl<E: Engine> ServerBackend<E> {
     /// role chunk, each delta as it arrives, then the finish chunk (extras and usage), an optional
     /// usage chunk and `[DONE]`. The connection closes after the stream.
     fn stream_reply(
-        &mut self,
+        &self,
         is_chat: bool,
         mut plan: openai_plan::Plan,
         out: &mut dyn std::io::Write,
@@ -606,7 +613,7 @@ fn stream_prefix(
 
 impl<E: Engine> ApiBackend for ServerBackend<E> {
     fn handle_with(
-        &mut self,
+        &self,
         route: Route,
         request: &Request,
         key: Option<&Matched>,
@@ -619,17 +626,17 @@ impl<E: Engine> ApiBackend for ServerBackend<E> {
                 let plan = match self.chat_plan(is_chat, request) {
                     Ok(plan) => plan,
                     Err(response) => {
-                        self.metrics.http_request(label, response.status);
+                        self.note_http(label, response.status);
                         return Ok(Some(response));
                     }
                 };
                 if plan.stream {
                     self.stream_reply(is_chat, plan, out)?;
-                    self.metrics.http_request(label, 200);
+                    self.note_http(label, 200);
                     Ok(None)
                 } else {
                     let response = self.chat_response_plan(is_chat, plan);
-                    self.metrics.http_request(label, response.status);
+                    self.note_http(label, response.status);
                     Ok(Some(response))
                 }
             }
@@ -637,7 +644,7 @@ impl<E: Engine> ApiBackend for ServerBackend<E> {
         }
     }
 
-    fn handle(&mut self, route: Route, request: &Request, key: Option<&Matched>) -> Response {
+    fn handle(&self, route: Route, request: &Request, key: Option<&Matched>) -> Response {
         match route {
             Route::Health => {
                 let reset_peak = request
@@ -652,23 +659,25 @@ impl<E: Engine> ApiBackend for ServerBackend<E> {
                 )
             }
             Route::Models => status_routes::models_response(&self.config, &self.engine, self.created),
-            Route::Metrics => metrics::metrics_response(
-                &self.metrics,
-                &self.engine,
-                self.engine.info().context_window,
-            ),
-            Route::Stats => status_routes::stats_response(
-                &self.config,
-                &self.engine,
-                &StatsCounters {
-                    prompt: self.metrics.prompt,
-                    cached: self.metrics.cached,
-                    generation: self.metrics.generation,
-                    drafted: self.metrics.drafted,
-                    accepted: self.metrics.accepted,
-                    rounds: self.metrics.rounds,
-                },
-            ),
+            Route::Metrics => {
+                let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+                metrics::metrics_response(&m, &self.engine, self.engine.info().context_window)
+            }
+            Route::Stats => {
+                let m = self.metrics.lock().unwrap_or_else(|e| e.into_inner());
+                status_routes::stats_response(
+                    &self.config,
+                    &self.engine,
+                    &StatsCounters {
+                        prompt: m.prompt,
+                        cached: m.cached,
+                        generation: m.generation,
+                        drafted: m.drafted,
+                        accepted: m.accepted,
+                        rounds: m.rounds,
+                    },
+                )
+            }
             Route::Tokenize | Route::Detokenize => {
                 let body = match json_body::read_json(&request.body) {
                     Ok(body) => body,
@@ -810,7 +819,7 @@ mod tests {
         }
 
         fn complete(
-            &mut self,
+            &self,
             _input: &ChatInput,
             _stream: bool,
             emit: &mut dyn FnMut(Delta),
@@ -942,11 +951,14 @@ mod tests {
     #[test]
     fn metrics_and_stats_expose_counters() {
         let mut backend = backend(FakeEngine::new());
-        backend.metrics.prompt = 10;
-        backend.metrics.generation = 20;
-        backend.metrics.drafted = 3;
-        backend.metrics.accepted = 2;
-        backend.metrics.rounds = 4;
+        {
+            let mut m = backend.metrics.lock().unwrap();
+            m.prompt = 10;
+            m.generation = 20;
+            m.drafted = 3;
+            m.accepted = 2;
+            m.rounds = 4;
+        }
 
         let metrics_response = backend.handle(Route::Metrics, &request("GET", "/metrics", ""), None);
         assert_eq!(metrics_response.status, 200);
@@ -1396,6 +1408,8 @@ mod tests {
         );
         assert!(backend
             .metrics
+            .lock()
+            .unwrap()
             .requests
             .contains(&("cli-1".to_string(), 200, 2)));
     }

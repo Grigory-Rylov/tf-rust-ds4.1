@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::io::Write as _;
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -32,6 +32,7 @@ use tf_server::{serve_connection_with, Request, Response};
 use tf_template::{self as template, Problem};
 
 static STOP: AtomicBool = AtomicBool::new(false);
+static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Release);
@@ -139,9 +140,11 @@ struct LaneEngine {
     drafts: bool,
 }
 
-// SAFETY: every access to the engine is serialized by the mutex around the `ApiServer`; the lane host's own
-// thread owns the lane core (the `api::Engine` methods are thread-safe by design).
+// SAFETY: the lane host's own thread owns the lane core and every `api::Engine` method takes the host's
+// lock (submit/cancel/status/memory); the tokenizer, template and info are read-only after open.
+// Concurrent `complete` calls submit independent jobs that the lane host serves as separate streams.
 unsafe impl Send for LaneEngine {}
+unsafe impl Sync for LaneEngine {}
 
 impl Drop for LaneEngine {
     fn drop(&mut self) {
@@ -332,7 +335,7 @@ impl ServerEngine for LaneEngine {
     }
 
     fn complete(
-        &mut self,
+        &self,
         input: &tf_server::openai_plan::ChatInput,
         _stream: bool,
         emit: &mut dyn FnMut(Delta),
@@ -418,10 +421,7 @@ impl ServerEngine for LaneEngine {
             ctx: Arc::as_ptr(&collector) as *mut c_void,
             event: sink_event,
         };
-        let id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(1);
+        let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed);
         self.api
             .submit(id, &request as *const api::Request<'_>, sink)
             .map_err(|e| Cx::new(Kind::Capacity, e.to_string()))?;
@@ -1110,11 +1110,11 @@ fn run(args: Args) -> Result<(), String> {
         keys_enabled,
         created,
     );
-    let api_server = Arc::new(Mutex::new(ApiServer::new(
+    let api_server = Arc::new(ApiServer::new(
         backend,
         if keys_enabled { Some(keys) } else { None },
         false,
-    )));
+    ));
     let listener = TcpListener::bind((args.host.as_str(), args.port))
         .map_err(|e| format!("bind {}:{}: {e}", args.host, args.port))?;
     listener
@@ -1137,8 +1137,7 @@ fn run(args: Args) -> Result<(), String> {
                 std::thread::spawn(move || {
                     let mut handler =
                         |req: Request, out: &mut std::net::TcpStream| -> std::io::Result<Option<Response>> {
-                            let mut srv = server.lock().unwrap_or_else(|e| e.into_inner());
-                            srv.handle_with(req, out)
+                            server.handle_with(req, out)
                         };
                     if let Err(e) = serve_connection_with(stream, &mut handler) {
                         eprintln!("tensorfold-native: connection error: {e}");

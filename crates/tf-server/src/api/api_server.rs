@@ -8,13 +8,13 @@ use crate::{Request, Response};
 
 /// The engine/server implementation behind the API layer; all known routes reach this after the key gate.
 pub trait ApiBackend {
-    fn handle(&mut self, route: Route, request: &Request, key: Option<&Matched>) -> Response;
+    fn handle(&self, route: Route, request: &Request, key: Option<&Matched>) -> Response;
 
     /// Like [`ApiBackend::handle`], with the connection's writer: a streaming route writes its head
     /// and frames to `out` and returns `Ok(None)` (the connection closes); a plain route delegates
     /// to [`ApiBackend::handle`].
     fn handle_with(
-        &mut self,
+        &self,
         route: Route,
         request: &Request,
         key: Option<&Matched>,
@@ -52,7 +52,7 @@ impl<B: ApiBackend> ApiServer<B> {
         self.store.as_ref()
     }
 
-    pub fn handle(&mut self, request: Request) -> Response {
+    pub fn handle(&self, request: Request) -> Response {
         let key = match admit_with_switch(self.store.as_ref(), &request, self.has_switch) {
             Admit::Allowed(key) => key,
             Admit::Denied(response) => return response,
@@ -68,7 +68,7 @@ impl<B: ApiBackend> ApiServer<B> {
     /// Like [`ApiServer::handle`], but a streaming route may write its head and frames to `out`;
     /// `Ok(None)` means it did and the connection closes.
     pub fn handle_with<W: std::io::Write>(
-        &mut self,
+        &self,
         request: Request,
         out: &mut W,
     ) -> std::io::Result<Option<Response>> {
@@ -96,18 +96,22 @@ mod tests {
     use tf_engine_host::http_conn::{Header, RequestHead};
 
     struct FakeBackend {
-        last: Option<(Route, Option<String>, Option<Scopes>)>,
+        last: std::cell::RefCell<Option<(Route, Option<String>, Option<Scopes>)>>,
     }
 
     impl FakeBackend {
         fn new() -> Self {
-            Self { last: None }
+            Self { last: std::cell::RefCell::new(None) }
+        }
+
+        fn last(&self) -> Option<(Route, Option<String>, Option<Scopes>)> {
+            self.last.borrow().clone()
         }
     }
 
     impl ApiBackend for FakeBackend {
-        fn handle(&mut self, route: Route, _request: &Request, key: Option<&Matched>) -> Response {
-            self.last = Some((
+        fn handle(&self, route: Route, _request: &Request, key: Option<&Matched>) -> Response {
+            *self.last.borrow_mut() = Some((
                 route,
                 key.map(|k| k.label.clone()),
                 key.map(|k| k.scopes),
@@ -154,7 +158,7 @@ mod tests {
         let response = server.handle(request("GET", "/v1/models", &[]));
         assert_eq!(response.status, 200);
         assert_eq!(
-            server.backend().last,
+            server.backend().last(),
             Some((Route::Models, None, None))
         );
 
@@ -163,7 +167,7 @@ mod tests {
             200
         );
         assert_eq!(
-            server.backend().last.as_ref().unwrap().0,
+            server.backend().last().as_ref().unwrap().0,
             Route::Health
         );
 
@@ -196,14 +200,14 @@ mod tests {
 
         let missing = server.handle(request("GET", "/v1/models", &[]));
         assert_eq!(missing.status, 401);
-        assert!(server.backend().last.is_none());
+        assert!(server.backend().last().is_none());
 
         // Public health ignores the key and does not need one.
         assert_eq!(
             server.handle(request("GET", "/health", &[])).status,
             200
         );
-        assert_eq!(server.backend().last.as_ref().unwrap().1, None);
+        assert_eq!(server.backend().last().as_ref().unwrap().1, None);
 
         // Unknown paths are gated too: 401 without a key, 404 with one.
         assert_eq!(server.handle(request("GET", "/nope", &[])).status, 401);
@@ -221,7 +225,7 @@ mod tests {
         ));
         assert_eq!(ok.status, 200);
         assert_eq!(
-            server.backend().last,
+            server.backend().last(),
             Some((Route::ChatCompletions, Some("cli-1".to_string()), Some(FULL)))
         );
     }
@@ -249,7 +253,7 @@ mod tests {
             &[("x-api-key", "sk-read")],
         ));
         assert_eq!(denied.status, 403);
-        assert!(server.backend().last.is_none());
+        assert!(server.backend().last().is_none());
 
         let ok = server.handle(request(
             "GET",
@@ -257,7 +261,8 @@ mod tests {
             &[("x-api-key", "sk-read")],
         ));
         assert_eq!(ok.status, 200);
-        let (route, label, scopes) = server.backend().last.as_ref().unwrap();
+        let last = server.backend().last();
+        let (route, label, scopes) = last.as_ref().unwrap();
         assert_eq!(route, &Route::Models);
         assert_eq!(label.as_deref(), Some("ro"));
         assert_eq!(
