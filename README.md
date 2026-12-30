@@ -86,7 +86,7 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 | `TF_DS_ROUND_ROWS`, `TF_DS_STREAMS`, `TF_DS_WINDOW` | 16, 4, — | round/stream/pool sizing |
 | `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
 | `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = checkpoint `dspark_block_size`; 1..=dspark_block overrides the draft block width |
-| `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit |
+| `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit; 2 = also the per-phase round/prefill timers (CUDA events, eager rounds: graphs off) |
 
 `TF_DS_GRAPHS` and `TF_DS_L2_PREFETCH` are on by default (the served Zig stack runs both on).
 
