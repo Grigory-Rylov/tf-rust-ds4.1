@@ -532,7 +532,8 @@ impl<'a> Model<'a> {
         let lin = exl3_linear::Kernels::load(driver, grouped_img.bytes())?;
         let experts = read_kit(&o.kit_dir, "experts.cubin")?;
         let experts_img = AlignedImage::from_bytes(&experts);
-        let experts_cb = read_kit(&o.kit_dir, "experts_cb.cubin")?;
+        let cb_cubin = std::env::var("TF_EXL3_CB_CUBIN").unwrap_or_else(|_| "experts_cb.cubin".to_string());
+        let experts_cb = read_kit(&o.kit_dir, &cb_cubin)?;
         let experts_cb_img = AlignedImage::from_bytes(&experts_cb);
         let exk = exl3_experts::Kernels::load(
             driver,

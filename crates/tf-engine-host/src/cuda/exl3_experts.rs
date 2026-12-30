@@ -30,6 +30,18 @@ pub const PREP_THREADS: usize = 256; // experts.cu PREP_THREADS
 pub const DECODE_STAGES: usize = 3; // DECODE_STAGES: each warp's ring of trellis copies in grouped_cp_kernel (its S)
 pub const GROUP_THREADS: usize = 1024; // experts.cu GROUP_THREADS (group_kernel)
 
+/// The fused decode kernel's ring stages (grouped_cp_kernel's S; TF_EXL3_DECODE_STAGES, default DECODE_STAGES).
+pub fn decode_stages() -> usize {
+    static STAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *STAGES.get_or_init(|| {
+        std::env::var("TF_EXL3_DECODE_STAGES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&s| (1..=8).contains(&s))
+            .unwrap_or(DECODE_STAGES)
+    })
+}
+
 #[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum ExpertsError {
     #[error("not a cubin with symbols")]
@@ -232,7 +244,7 @@ impl<'a> Kernels<'a> {
                 if t[0] != codebook as i64
                     || t[1] != 8
                     || t[2] != 4
-                    || t[3] != DECODE_STAGES as i64
+                    || t[3] != decode_stages() as i64
                     || t[6] < 1
                     || t[6] > 2
                 {
