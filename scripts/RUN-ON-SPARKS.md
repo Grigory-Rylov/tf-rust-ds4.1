@@ -71,3 +71,15 @@ Sync + rebuild after code changes:
 rsync -a --delete --exclude target crates/ g@192.168.1.213:/home/g/ds41-rust/crates/
 ssh g@192.168.1.213 'cd /home/g/ds41-rust && PATH=$HOME/.cargo/bin:$PATH cargo build --release --offline -p tf-native && rsync -a target/release/tensorfold-native g@10.100.80.2:/home/g/ds41-rust/bin/'
 ```
+
+## 8k-context / 512-token prefill+decode bench
+
+`MODE=8k` runs `scripts/bench-8k.py` instead of `bench-real-prefill.sh`: it sizes the prompt
+with the engine's own `/tokenize` to `PROMPT_TOKENS` (default 8000), sends a streaming
+completion with `MAX_TOKENS` (default 512), thinking off, and prints prefill/decode rates
+client-side (TTFT, wall) and engine-side (`/metrics` `request_prefill_seconds` /
+`request_decode_seconds` deltas). Zig is restored the same way.
+
+```bash
+MODE=8k bash /home/grishberg/projects/rust/ds41-rust/scripts/ds41-switch.sh; echo "EXIT=$?"
+```

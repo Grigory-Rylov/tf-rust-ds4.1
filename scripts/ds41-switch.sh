@@ -24,6 +24,8 @@ ZIG_API=http://192.168.1.213:8888
 BIN0=/home/g/ds41-rust/target/release/tensorfold-native
 BIN1=/home/g/ds41-rust/bin/tensorfold-native
 BENCH=/home/grishberg/projects/py/llm-bench/bench-real-prefill.sh
+BENCH8K=/home/grishberg/projects/rust/ds41-rust/scripts/bench-8k.py
+MODE="${MODE:-prefill}"   # prefill = bench-real-prefill.sh, 8k = bench-8k.py (PROMPT_TOKENS/MAX_TOKENS)
 
 NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=4 NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4 NCCL_BUFFSIZE=2097152 NCCL_CUMEM_ENABLE=0 NCCL_CUMEM_HOST_ENABLE=0"
 COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_ENGRAM=$ENGRAM TF_DS_TOKEN_MAP=$TOKEN_MAP LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
@@ -125,12 +127,22 @@ RESP=$(curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: appli
   -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"2+2=?"}],"max_tokens":256}')
 say "response: $(echo "$RESP" | head -c 800)"
 
-# 7. bench-real-prefill.sh.
-say "running bench-real-prefill.sh (RUNS=1, DEPTHS=40000,150000,200000, DECODE_PROBE=0)"
-if URL="$API" RUNS=1 DEPTHS=40000,150000,200000 DECODE_PROBE=0 timeout 900 bash "$BENCH" >>"$LOG" 2>&1; then
-  say "bench-real-prefill.sh OK"
+# 7. Bench: 8k-context/512-token prefill+decode (MODE=8k) or bench-real-prefill.sh (default).
+if [ "$MODE" = "8k" ]; then
+  say "running bench-8k.py (PROMPT_TOKENS=${PROMPT_TOKENS:-8000}, MAX_TOKENS=${MAX_TOKENS:-512})"
+  if URL="$API" PROMPT_TOKENS="${PROMPT_TOKENS:-8000}" MAX_TOKENS="${MAX_TOKENS:-512}" \
+      timeout 1800 python3 "$BENCH8K" >>"$LOG" 2>&1; then
+    say "bench-8k OK"
+  else
+    say "bench-8k FAILED (exit $?)"
+  fi
 else
-  say "bench-real-prefill.sh FAILED (exit $?)"
+  say "running bench-real-prefill.sh (RUNS=1, DEPTHS=40000,150000,200000, DECODE_PROBE=0)"
+  if URL="$API" RUNS=1 DEPTHS=40000,150000,200000 DECODE_PROBE=0 timeout 900 bash "$BENCH" >>"$LOG" 2>&1; then
+    say "bench-real-prefill.sh OK"
+  else
+    say "bench-real-prefill.sh FAILED (exit $?)"
+  fi
 fi
 
 # 8. Stop the rust engine.
