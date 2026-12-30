@@ -81,15 +81,15 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 | `TF_DS_ENGRAM`, `TF_DS_TOKEN_MAP` | — | Engram tables and token map |
 | `TF_DS_GRAPHS` | 1 | rounds' stretches as CUDA graphs (`=0` off) |
 | `TF_DS_L2_PREFETCH` | 1 | paced L2 prefetch on its own stream (`=0` off) |
-| `TF_DS_HC_SIDE` | 0 | mHC side stream |
-| `TF_DS_ENGRAM_AIO` | 0 | Engram reads by Linux AIO |
+| `TF_DS_HC_SIDE` | 1 | mHC side stream (measured +1-2%; `0` disables) |
+| `TF_DS_ENGRAM_AIO` | 1 | Engram reads by Linux AIO (measured +2-4%; `0` disables) |
 | `TF_DS_ROUND_ROWS`, `TF_DS_STREAMS`, `TF_DS_WINDOW` | 16, 4, — | round/stream/pool sizing |
 | `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
 | `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = checkpoint `dspark_block_size`; 1..=dspark_block overrides the draft block width |
 | `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit; 2 = also the per-phase round/prefill timers (CUDA events, eager rounds: graphs off) |
 | `TF_EXL3_DECODE` | fused | `fused` = routed()'s fused decode (decode_prep + grouped_cp_kernel x2, PDL); `old` = the six-launch path (group, rot_in, grouped_kernel gate/up, gateup_epilogue, grouped_kernel down, down_combine) — same bits, measured slower (see Measurements) |
 
-`TF_DS_GRAPHS` and `TF_DS_L2_PREFETCH` are on by default (the served Zig stack runs both on).
+`TF_DS_GRAPHS`, `TF_DS_L2_PREFETCH`, `TF_DS_HC_SIDE` and `TF_DS_ENGRAM_AIO` are on by default.
 
 ## Scripts
 
@@ -115,8 +115,7 @@ engine timings, cold prefill), Rust with graphs + L2 prefetch + 64 GiB prompt ca
 | 200k | 2171.7 | 75.3 | 91.3 s | 76.0% |
 
 Zig on the same bench: 2575.1 / 2313.0 tok/s prefill at 40k / 200k, 50.8 / 61.5 tok/s decode.
-Rust is ~10-13% slower on prefill and comparable on decode; per-request parallelism saturates
-earlier than Zig (C=4: 47.0 vs 79.2 tok/s system).
+Rust is ~10-13% slower on prefill and comparable on decode.
 
 `bench-8k.py` (7974 prompt, 512 generated, k=5): prefill 2052.7 tok/s, decode 47.8 tok/s,
 speculative rounds=295 drafted=396 accepted=217 (55%), 1.74 tokens/round.
@@ -157,6 +156,16 @@ sweep on 2 ranks: Simple 51.9 system tok/s at C=4, LL128 51.2 (parity), LL 46.0 
 the same kernel family Zig carries) is bit-identical to fused (greedy response byte-identical) but
 slower: C=1 system 33.7 vs 34.7 tok/s, ITL 20.0 vs 19.1 ms; C=4 system 50.6 vs 51.9, ITL 58.7 vs
 57.4 ms. Fused stays the default.
+
+Same bench (`bench-parallel-decode.py`, chunk 10000, MAX_TOKENS=512, PRUNS=2) on the freshly
+restored Zig stack (:8888): C=1 system 17.9 / decode 29.7 tok/s / ITL 33.6 ms; C=4 system 26.2-31.5
+/ decode 76.3-77.2 / ITL 51.7-61.4 ms (two runs, second warmer). The earlier 79.2 tok/s Zig figure
+was a warm-stack measurement; on the same cold-stack protocol Rust is ahead at C=1 (35.5 system /
+54.6 decode / ITL 18.3) and at C=4 on system TPS (52.5 vs 31.5), decode comparable (74.7 vs 76.3).
+
+`TF_DS_ENGRAM_AIO=1` + `TF_DS_HC_SIDE=1` (now defaults; set `0` to disable): C=1 system 34.7 ->
+35.5 (+2.3%), decode 52.4 -> 54.6 (+4.2%), ITL 19.1 -> 18.3 ms, MTP 64% -> 67%; C=4 system
+51.9 -> 52.5 (+1.2%), decode 73.8 -> 74.7, ITL 57.4 -> 56.5 ms.
 
 ## Known limitations
 

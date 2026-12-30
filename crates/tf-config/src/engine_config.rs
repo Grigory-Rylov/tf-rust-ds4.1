@@ -172,9 +172,9 @@ impl Default for EngineConfig {
             round_ms: None,
             streams: MAX_STREAMS_DEFAULT,
             graphs: true,
-            side: false,
+            side: true,
             prefetch: true,
-            engram_aio: false,
+            engram_aio: true,
             rdma_devices: None,
             rdma_kernels: None,
             rdma_gid: DEFAULT_GID_INDEX,
@@ -350,9 +350,9 @@ impl EngineConfig {
             None => MAX_STREAMS_DEFAULT,
         };
         c.graphs = flag_default_on(&get, "TF_DS_GRAPHS");
-        c.side = flag(&get, "TF_DS_HC_SIDE");
+        c.side = flag_default_on(&get, "TF_DS_HC_SIDE");
         c.prefetch = flag_default_on(&get, "TF_DS_L2_PREFETCH");
-        c.engram_aio = flag(&get, "TF_DS_ENGRAM_AIO");
+        c.engram_aio = flag_default_on(&get, "TF_DS_ENGRAM_AIO");
         c.neighbor_rdma = match get("TF_DS_NEIGHBOR_RDMA").as_deref() {
             None | Some("0") => false,
             Some("1") => true,
