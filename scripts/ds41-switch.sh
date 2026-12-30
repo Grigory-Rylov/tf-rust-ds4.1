@@ -136,7 +136,7 @@ say "zig stopped, :8888 free"
 
 # 3. Start rank 0 on 213.
 say "starting rust rank 0 on 213:8889"
-timeout 30 ssh -o BatchMode=yes "$R0" "cd $DATA && rm -f serve.log && setsid nohup env $COMMON_ENV TF_TP_RANK=0 $BIN0 serve $MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 --parallel 4 --prompt-cache-gib $PROMPT_CACHE_GIB > $DATA/serve.log 2>&1 < /dev/null & echo started" >>"$LOG" 2>&1
+timeout 30 ssh -o BatchMode=yes "$R0" "{ cd $DATA && rm -f serve.log && setsid nohup env $COMMON_ENV TF_TP_RANK=0 $BIN0 serve $MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 --parallel 4 --prompt-cache-gib $PROMPT_CACHE_GIB > $DATA/serve.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
 
 listening=0
 for i in $(seq 1 120); do
@@ -153,7 +153,7 @@ say "rank 0 listening on :$TP_PORT"
 
 # 4. Start rank 1 (follow) on 214.
 say "starting rust rank 1 (follow) on 214"
-timeout 30 ssh -o BatchMode=yes "$R1" "cd $DATA && rm -f follow.log && setsid nohup env $COMMON_ENV TF_TP_RANK=1 $BIN1 follow $MODEL $DATA/kit --context 524288 --pool 524288 --streams 4 > $DATA/follow.log 2>&1 < /dev/null & echo started" >>"$LOG" 2>&1
+timeout 30 ssh -o BatchMode=yes "$R1" "{ cd $DATA && rm -f follow.log && setsid nohup env $COMMON_ENV TF_TP_RANK=1 $BIN1 follow $MODEL $DATA/kit --context 524288 --pool 524288 --streams 4 > $DATA/follow.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
 
 # 5. Wait for the HTTP API on 213:8889.
 up=0
