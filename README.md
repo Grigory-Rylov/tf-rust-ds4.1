@@ -167,6 +167,18 @@ was a warm-stack measurement; on the same cold-stack protocol Rust is ahead at C
 35.5 (+2.3%), decode 52.4 -> 54.6 (+4.2%), ITL 19.1 -> 18.3 ms, MTP 64% -> 67%; C=4 system
 51.9 -> 52.5 (+1.2%), decode 73.8 -> 74.7, ITL 57.4 -> 56.5 ms.
 
+Other knob experiments (C=1 / C=4, same bench):
+
+- `TF_DS_FIX_K` (force the draft depth k): fixed k loses to the adaptive depth rule on both levels —
+  C=1 k=3/4/5: system 33.2/31.5/30.0, MTP 34/27/22% vs 35.5 / 67% default; C=4 k=2/3: 49.9/48.5
+  vs 52.5. The adaptive allocator stays.
+- `NCCL_GRAPH_MIXING_SUPPORT=0` (`NCCL_MIX=0`): parity (C=4 ITL 55.0 vs 56.5 ms, system 52.4 vs
+  52.5) — the in-graph all-gather is not on the critical path. Default unchanged.
+- Chunked prefill (`FILL_CHUNKS=2 FILL_FIRST=5 FILL_MANY=1 FILL_ROUNDS=7`): C=4 TTFT p50 10.5 s ->
+  5.3 s and per-user 13.6 -> 14.5 tok/s, but decode 74.7 -> 69.9 and ITL 56.5 -> 59.3 ms; system
+  TPS unchanged (52.5). Trade-off: better median TTFT for short interactive requests, worse decode
+  throughput. Default stays one-shot prefill.
+
 ## Known limitations
 
 - **AOT kit variant coverage.** The Triton kernel variants come from the Zig-built kit
