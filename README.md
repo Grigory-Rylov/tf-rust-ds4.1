@@ -187,9 +187,12 @@ Other knob experiments (C=1 / C=4, same bench):
   `TF_DSV41_DSPARK_WIDTH=2/4` fails on `_hc_mix_part` (posted RB=2 missing), `=3` fails on
   `_rowmm_parts` (N=128 RB=3 missing); only the checkpoint default 5 works, and a 3-stream
   draft pass (rows=15, N=128 RB=15) is likewise not in the kit.
-- **DSML tool calls are not parsed by `tf-server`.** `tf-tools` implements the DSML parser
-  (whole and streamed), but the server does not wire it: DSML markup goes to the client raw
-  and tool parsing happens on the omp/Go side. This is a design decision, not a regression.
+- **Tool calls are parsed natively.** With `tools` in the request the engine renders them into
+  the prompt and parses DSML replies with `tf-tools`: `message.tool_calls`
+  (`{id, type: "function", function: {name, arguments}}`), `finish_reason: "tool_calls"`, and
+  streamed `delta.tool_calls` deltas (name, then argument fragments); DSML markup does not
+  reach `content`. Verified on the live engine (non-stream and stream). `parallel_tool_calls`
+  (`single_tool_call`) is not enforced yet.
 - **Prompt cache** is host-side and budgeted by `--prompt-cache-gib` (64 GiB, as Zig);
   no disk tier is wired (`--learn`/`--prompt-cache-disk` from Zig are not exposed by the CLI).
 - **Graphs** are piecewise: stretches cut before each Engram layer (the round's Engram reads
