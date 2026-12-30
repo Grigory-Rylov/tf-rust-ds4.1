@@ -100,6 +100,7 @@ fn sink_event(ctx: *mut c_void, _id: api::Id, ev: *const api::Event<'_>) {
             }
             st.last_token = Some(now);
             st.tokens.extend_from_slice(tokens);
+            c.cv.notify_all();
         }
         api::Event::Prefilled(n) => {
             let mut st = c.mu.lock().unwrap_or_else(|e| e.into_inner());
