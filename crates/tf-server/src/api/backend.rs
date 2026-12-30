@@ -165,16 +165,24 @@ impl<E: Engine> ServerBackend<E> {
     }
 
     fn chat_response(&mut self, is_chat: bool, request: &Request) -> Response {
-        let field = if is_chat { "messages" } else { "prompt" };
-        let body = match json_body::read_json(&request.body) {
-            Ok(body) => body,
-            Err(cx) => return errors::error_response(&cx, Some(field)),
-        };
-        let plan_config = self.plan_config();
-        let mut plan = match openai_plan::plan(&body, is_chat, &plan_config) {
+        let plan = match self.chat_plan(is_chat, request) {
             Ok(plan) => plan,
-            Err(cx) => return errors::error_response(&cx, Some(field)),
+            Err(response) => return response,
         };
+        self.chat_response_plan(is_chat, plan)
+    }
+
+    fn chat_plan(&self, is_chat: bool, request: &Request) -> Result<openai_plan::Plan, Response> {
+        let field = if is_chat { "messages" } else { "prompt" };
+        let body = json_body::read_json(&request.body)
+            .map_err(|cx| errors::error_response(&cx, Some(field)))?;
+        let plan_config = self.plan_config();
+        openai_plan::plan(&body, is_chat, &plan_config)
+            .map_err(|cx| errors::error_response(&cx, Some(field)))
+    }
+
+    fn chat_response_plan(&mut self, is_chat: bool, mut plan: openai_plan::Plan) -> Response {
+        let field = if is_chat { "messages" } else { "prompt" };
         let id = make_id(is_chat);
         plan.input.id = Some(id.as_bytes().to_vec());
         let created = self.created;
@@ -200,6 +208,21 @@ impl<E: Engine> ServerBackend<E> {
             }
         };
 
+        self.note_reply(&reply);
+
+        if plan.stream {
+            let mut body = stream_prefix(is_chat, &id, created, &plan.named, &deltas);
+            append_stream_tail(&mut body, is_chat, &id, created, &plan, &reply);
+            let mut response = sse::open();
+            response.body = body;
+            return response;
+        }
+
+        let whole = whole_body(is_chat, &id, created, &plan.named, &reply);
+        Response::json(200, tf_json::stringify(&whole, Options::default()))
+    }
+
+    fn note_reply(&mut self, reply: &Reply) {
         self.metrics.note(
             reply.prompt_tokens as usize,
             reply.cached_tokens as usize,
@@ -216,46 +239,101 @@ impl<E: Engine> ServerBackend<E> {
         if !reply.depths.is_empty() {
             self.metrics.note_depths(&reply.depths);
         }
+    }
 
-        if plan.stream {
-            let mut body = stream_prefix(is_chat, &id, created, &plan.named, &deltas);
-            let finish = if reply.finish_reason.is_empty() {
-                "length"
-            } else {
-                reply.finish_reason.as_str()
-            };
-            let mut last = stream_chunk(
+    /// Streams a reply's SSE frames to the connection as the engine produces them: the head, the
+    /// role chunk, each delta as it arrives, then the finish chunk (extras and usage), an optional
+    /// usage chunk and `[DONE]`. The connection closes after the stream.
+    fn stream_reply(
+        &mut self,
+        is_chat: bool,
+        mut plan: openai_plan::Plan,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<()> {
+        let field = if is_chat { "messages" } else { "prompt" };
+        let id = make_id(is_chat);
+        plan.input.id = Some(id.as_bytes().to_vec());
+        let created = self.created;
+        crate::write_stream_head(
+            out,
+            200,
+            &[
+                ("Content-Type", "text/event-stream"),
+                ("Cache-Control", "no-cache"),
+                ("Connection", "close"),
+            ],
+        )?;
+        if is_chat {
+            let mut role = Object::new();
+            role.insert(b"role".to_vec(), Value::String(b"assistant".to_vec()));
+            let chunk = stream_chunk(
                 &id,
                 is_chat,
                 created,
                 &plan.named,
+                Some(Value::Object(role)),
                 None,
-                Some(finish),
             );
-            if let Value::Object(o) = &mut last {
-                add_extras(o, &reply);
-                if !plan.separate_usage {
-                    o.insert(b"usage".to_vec(), usage_value(&reply));
-                }
-            }
-            body.extend_from_slice(&sse::data_line(&last));
-            if plan.separate_usage {
-                let mut usage_chunk = stream_chunk(&id, is_chat, created, &plan.named, None, None);
-                if let Value::Object(o) = &mut usage_chunk {
-                    o.insert(b"choices".to_vec(), Value::Array(Vec::new()));
-                    o.insert(b"usage".to_vec(), usage_value(&reply));
-                }
-                body.extend_from_slice(&sse::data_line(&usage_chunk));
-            }
-            body.extend_from_slice(sse::done_line());
-            let mut response = sse::open();
-            response.body = body;
-            return response;
+            out.write_all(&sse::data_line(&chunk))?;
+            out.flush()?;
         }
-
-        let whole = whole_body(is_chat, &id, created, &plan.named, &reply);
-        Response::json(200, tf_json::stringify(&whole, Options::default()))
+        let result = self.engine.complete(&plan.input, true, &mut |delta| {
+            if let Some(chunk) = delta_chunk(is_chat, &id, created, &plan.named, &delta) {
+                let _ = out.write_all(&sse::data_line(&chunk));
+                let _ = out.flush();
+            }
+        });
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(cx) => {
+                let _ = out.write_all(&sse::data_line(&errors::wrap_error(
+                    errors::error_body(&cx, Some(field)),
+                )));
+                let _ = out.write_all(sse::done_line());
+                let _ = out.flush();
+                return Ok(());
+            }
+        };
+        self.note_reply(&reply);
+        let mut tail = Vec::new();
+        append_stream_tail(&mut tail, is_chat, &id, created, &plan, &reply);
+        out.write_all(&tail)?;
+        out.flush()
     }
+}
+
+/// The stream's end frames: the finish chunk (extras and usage), an optional usage-only chunk and
+/// `[DONE]`.
+fn append_stream_tail(
+    body: &mut Vec<u8>,
+    is_chat: bool,
+    id: &str,
+    created: i64,
+    plan: &openai_plan::Plan,
+    reply: &Reply,
+) {
+    let finish = if reply.finish_reason.is_empty() {
+        "length"
+    } else {
+        reply.finish_reason.as_str()
+    };
+    let mut last = stream_chunk(id, is_chat, created, &plan.named, None, Some(finish));
+    if let Value::Object(o) = &mut last {
+        add_extras(o, reply);
+        if !plan.separate_usage {
+            o.insert(b"usage".to_vec(), usage_value(reply));
+        }
+    }
+    body.extend_from_slice(&sse::data_line(&last));
+    if plan.separate_usage {
+        let mut usage_chunk = stream_chunk(id, is_chat, created, &plan.named, None, None);
+        if let Value::Object(o) = &mut usage_chunk {
+            o.insert(b"choices".to_vec(), Value::Array(Vec::new()));
+            o.insert(b"usage".to_vec(), usage_value(reply));
+        }
+        body.extend_from_slice(&sse::data_line(&usage_chunk));
+    }
+    body.extend_from_slice(sse::done_line());
 }
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -319,6 +397,35 @@ fn add_extras(o: &mut Object, reply: &Reply) {
     }
     if let Some(speculative) = &reply.speculative {
         o.insert(b"speculative".to_vec(), speculative.clone());
+    }
+    if let (Some(prefill), Some(decode)) = (reply.prefill_seconds, reply.decode_seconds) {
+        let prompt_n = reply.prompt_tokens;
+        let predicted_n = reply.completion_tokens;
+        let mut t = Object::new();
+        t.insert(b"prompt_n".to_vec(), value_int(prompt_n));
+        t.insert(b"prompt_ms".to_vec(), Value::Float(prefill * 1000.0));
+        t.insert(
+            b"prompt_per_second".to_vec(),
+            Value::Float(if prefill > 0.0 {
+                prompt_n as f64 / prefill
+            } else {
+                0.0
+            }),
+        );
+        t.insert(b"predicted_n".to_vec(), value_int(predicted_n));
+        t.insert(b"predicted_ms".to_vec(), Value::Float(decode * 1000.0));
+        t.insert(
+            b"predicted_per_second".to_vec(),
+            Value::Float(if decode > 0.0 {
+                predicted_n as f64 / decode
+            } else {
+                0.0
+            }),
+        );
+        t.insert(b"cache_n".to_vec(), value_int(reply.cached_tokens));
+        t.insert(b"draft_n".to_vec(), value_int(reply.drafted));
+        t.insert(b"draft_n_accepted".to_vec(), value_int(reply.accepted));
+        o.insert(b"timings".to_vec(), Value::Object(t));
     }
 }
 
@@ -502,6 +609,38 @@ fn stream_prefix(
 }
 
 impl<E: Engine> ApiBackend for ServerBackend<E> {
+    fn handle_with(
+        &mut self,
+        route: Route,
+        request: &Request,
+        key: Option<&Matched>,
+        out: &mut dyn std::io::Write,
+    ) -> std::io::Result<Option<Response>> {
+        match route {
+            Route::ChatCompletions | Route::Completions => {
+                let is_chat = matches!(route, Route::ChatCompletions);
+                let label = key.map(|k| k.label.as_str()).unwrap_or("");
+                let plan = match self.chat_plan(is_chat, request) {
+                    Ok(plan) => plan,
+                    Err(response) => {
+                        self.metrics.http_request(label, response.status);
+                        return Ok(Some(response));
+                    }
+                };
+                if plan.stream {
+                    self.stream_reply(is_chat, plan, out)?;
+                    self.metrics.http_request(label, 200);
+                    Ok(None)
+                } else {
+                    let response = self.chat_response_plan(is_chat, plan);
+                    self.metrics.http_request(label, response.status);
+                    Ok(Some(response))
+                }
+            }
+            _ => Ok(Some(self.handle(route, request, key))),
+        }
+    }
+
     fn handle(&mut self, route: Route, request: &Request, key: Option<&Matched>) -> Response {
         match route {
             Route::Health => {
@@ -740,6 +879,13 @@ mod tests {
         }
     }
 
+    fn float(v: &Value) -> f64 {
+        match v {
+            Value::Float(f) => *f,
+            _ => panic!("expected float, got {v:?}"),
+        }
+    }
+
     fn matched(label: &str) -> Matched {
         Matched {
             label: label.to_string(),
@@ -867,6 +1013,80 @@ mod tests {
         ] {
             assert!(text.contains(line), "missing {line} in:\n{text}");
         }
+    }
+
+    #[test]
+    fn streaming_reply_writes_the_head_and_frames_to_the_writer() {
+        let mut engine = FakeEngine::new();
+        engine.deltas = vec![Delta::Content(b"hello".to_vec())];
+        engine.reply = Reply {
+            content: b"hello".to_vec(),
+            prompt_tokens: 3,
+            completion_tokens: 1,
+            prefill_seconds: Some(0.25),
+            decode_seconds: Some(0.5),
+            ..Reply::default()
+        };
+        let mut backend = backend(engine);
+        let mut out: Vec<u8> = Vec::new();
+        let response = backend
+            .handle_with(
+                Route::ChatCompletions,
+                &request(
+                    "POST",
+                    "/v1/chat/completions",
+                    r#"{"model":"served","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+                ),
+                None,
+                &mut out,
+            )
+            .unwrap();
+        assert!(response.is_none());
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(text.contains("Content-Type: text/event-stream"));
+        assert!(text.contains("Connection: close"));
+        assert!(text.contains("\"role\": \"assistant\""));
+        assert!(text.contains("\"content\": \"hello\""));
+        assert!(text.contains("\"finish_reason\": \"stop\""));
+        assert!(text.contains("\"timings\""));
+        assert!(text.contains("\"prompt_n\": 3"));
+        assert!(text.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[test]
+    fn reply_extras_carry_the_llama_style_timings_block() {
+        let mut engine = FakeEngine::new();
+        engine.reply = Reply {
+            content: b"ok".to_vec(),
+            prompt_tokens: 100,
+            completion_tokens: 4,
+            cached_tokens: 10,
+            prefill_seconds: Some(0.5),
+            decode_seconds: Some(1.0),
+            drafted: 6,
+            accepted: 4,
+            ..Reply::default()
+        };
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"model":"served","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            None,
+        );
+        let body = parse(&response);
+        let timings = body.get(b"timings").unwrap();
+        assert_eq!(int(timings.get(b"prompt_n").unwrap()), 100);
+        assert_eq!(float(timings.get(b"prompt_ms").unwrap()), 500.0);
+        assert_eq!(int(timings.get(b"predicted_n").unwrap()), 4);
+        assert_eq!(float(timings.get(b"predicted_ms").unwrap()), 1000.0);
+        assert_eq!(int(timings.get(b"cache_n").unwrap()), 10);
+        assert_eq!(int(timings.get(b"draft_n").unwrap()), 6);
+        assert_eq!(int(timings.get(b"draft_n_accepted").unwrap()), 4);
     }
 
     #[test]

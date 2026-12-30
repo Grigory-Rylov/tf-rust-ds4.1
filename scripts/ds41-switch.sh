@@ -26,6 +26,8 @@ BIN1=/home/g/ds41-rust/bin/tensorfold-native
 BENCH=/home/grishberg/projects/py/llm-bench/bench-real-prefill.sh
 BENCH8K=/home/grishberg/projects/rust/ds41-rust/scripts/bench-8k.py
 MODE="${MODE:-prefill}"   # prefill = bench-real-prefill.sh, 8k = bench-8k.py (PROMPT_TOKENS/MAX_TOKENS)
+WATCHDOG_SECS="${WATCHDOG_SECS:-1500}"
+BENCH_TIMEOUT="${BENCH_TIMEOUT:-900}"
 
 NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=4 NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4 NCCL_BUFFSIZE=2097152 NCCL_CUMEM_ENABLE=0 NCCL_CUMEM_HOST_ENABLE=0"
 COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_ENGRAM=$ENGRAM TF_DS_TOKEN_MAP=$TOKEN_MAP LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
@@ -60,7 +62,7 @@ trap 'say "exit trap"; restore_zig' EXIT
 trap 'say "signal trap"; exit 1' INT TERM
 
 # Watchdog: whatever happens, restore zig after 25 minutes.
-( sleep 1500; echo "[$(date +%H:%M:%S)] WATCHDOG: 25 min elapsed, restoring zig" >>"$LOG"; kill -TERM "$$" 2>/dev/null ) &
+( sleep "$WATCHDOG_SECS"; echo "[$(date +%H:%M:%S)] WATCHDOG: ${WATCHDOG_SECS}s elapsed, restoring zig" >>"$LOG"; kill -TERM "$$" 2>/dev/null ) &
 WATCHDOG=$!
 
 fail() { say "RESULT: FAILED - $*"; exit 1; }
@@ -137,8 +139,17 @@ if [ "$MODE" = "8k" ]; then
     say "bench-8k FAILED (exit $?)"
   fi
 else
-  say "running bench-real-prefill.sh (RUNS=1, DEPTHS=40000,150000,200000, DECODE_PROBE=0)"
-  if URL="$API" RUNS=1 DEPTHS=40000,150000,200000 DECODE_PROBE=0 timeout 900 bash "$BENCH" >>"$LOG" 2>&1; then
+  say "running bench-real-prefill.sh (URL=$API, DEPTHS=${DEPTHS:-40000,150000,200000}, RUNS=${RUNS:-3}, MAX_TOKENS=${MAX_TOKENS:-16}, DECODE_PROBE=${DECODE_PROBE:-1}, DECODE_TOKENS=${DECODE_TOKENS:-2048}, DECODE_RUNS=${DECODE_RUNS:-3}, CLIENT=${CLIENT:-0}, QUIET=${QUIET:-1})"
+  if URL="$API" \
+      DEPTHS="${DEPTHS:-40000,150000,200000}" \
+      RUNS="${RUNS:-3}" \
+      MAX_TOKENS="${MAX_TOKENS:-16}" \
+      DECODE_PROBE="${DECODE_PROBE:-1}" \
+      DECODE_TOKENS="${DECODE_TOKENS:-2048}" \
+      DECODE_RUNS="${DECODE_RUNS:-3}" \
+      CLIENT="${CLIENT:-0}" \
+      QUIET="${QUIET:-1}" \
+      timeout "$BENCH_TIMEOUT" bash "$BENCH" >>"$LOG" 2>&1; then
     say "bench-real-prefill.sh OK"
   else
     say "bench-real-prefill.sh FAILED (exit $?)"

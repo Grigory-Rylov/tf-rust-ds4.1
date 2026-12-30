@@ -28,7 +28,7 @@ use tf_server::status_routes::{
     Status as ServerStatus,
 };
 use tf_server::token_routes::{TokenizeError, Tokenizer as TokenizerTrait};
-use tf_server::{serve_connection, Request, Response};
+use tf_server::{serve_connection_with, Request, Response};
 use tf_template::{self as template, Problem};
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -222,6 +222,101 @@ fn field_f64(fields: &Value, key: &[u8]) -> Option<f64> {
     }
 }
 
+impl LaneEngine {
+    /// Renders `messages` with the given thinking switch (the server's default or the request's).
+    fn render_messages_with(
+        &self,
+        messages: &Value,
+        add_generation_prompt: bool,
+        thinking: bool,
+    ) -> Result<Vec<u32>, Cx> {
+        let mut problem = Problem::default();
+        let mut o = template::Options::new();
+        o.thinking = thinking;
+        o.add_generation_prompt = add_generation_prompt;
+        let text = template::render(messages, &o, &mut problem)
+            .map_err(|_| Cx::refuse(problem.message))?;
+        Ok(self.tok.0.encode_alloc(&text))
+    }
+}
+
+/// The reply's text as tokens arrive: with thinking on, the bytes before `THINK_END` are reasoning
+/// and the rest (after an optional leading newline) is content.
+struct StreamText {
+    thinking: bool,
+    /// Bytes already emitted (reasoning, then content).
+    emitted: usize,
+    /// Byte index of `THINK_END` in the decoded text, once seen.
+    marker: Option<usize>,
+    /// Byte index where content starts, once the marker and its newline are passed.
+    content_at: Option<usize>,
+}
+
+impl StreamText {
+    fn new(thinking: bool) -> Self {
+        Self {
+            thinking,
+            emitted: 0,
+            marker: None,
+            content_at: None,
+        }
+    }
+
+    fn advance(&mut self, bytes: &[u8], emit: &mut dyn FnMut(Delta)) {
+        if !self.thinking {
+            if bytes.len() > self.emitted {
+                emit(Delta::Content(bytes[self.emitted..].to_vec()));
+                self.emitted = bytes.len();
+            }
+            return;
+        }
+        let marker = template::constants::THINK_END;
+        if self.marker.is_none() {
+            self.marker = find_subslice(bytes, marker);
+        }
+        match self.marker {
+            Some(pos) => {
+                if self.emitted < pos {
+                    emit(Delta::Reasoning(bytes[self.emitted..pos].to_vec()));
+                    self.emitted = pos;
+                }
+                if self.content_at.is_none() && bytes.len() > pos + marker.len() {
+                    let mut start = pos + marker.len();
+                    if bytes[start] == b'\n' {
+                        start += 1;
+                    }
+                    self.content_at = Some(start);
+                    self.emitted = self.emitted.max(start);
+                }
+                if let Some(start) = self.content_at {
+                    let from = self.emitted.max(start);
+                    if bytes.len() > from {
+                        emit(Delta::Content(bytes[from..].to_vec()));
+                        self.emitted = bytes.len();
+                    }
+                }
+            }
+            None => {
+                // Hold back a possible partial marker at the tail.
+                let safe = bytes.len().saturating_sub(marker.len().saturating_sub(1));
+                if safe > self.emitted {
+                    emit(Delta::Reasoning(bytes[self.emitted..safe].to_vec()));
+                    self.emitted = safe;
+                }
+            }
+        }
+    }
+
+    /// Emits what is left once the reply has ended: a held-back marker prefix stays reasoning.
+    fn finish(&mut self, bytes: &[u8], emit: &mut dyn FnMut(Delta)) {
+        self.advance(bytes, emit);
+        if self.thinking && self.marker.is_none() && bytes.len() > self.emitted {
+            emit(Delta::Reasoning(bytes[self.emitted..].to_vec()));
+            self.emitted = bytes.len();
+        }
+    }
+}
+
 impl ServerEngine for LaneEngine {
     fn tokenizer(&self) -> &dyn TokenizerTrait {
         &self.tok
@@ -232,13 +327,7 @@ impl ServerEngine for LaneEngine {
         messages: &Value,
         add_generation_prompt: bool,
     ) -> Result<Vec<u32>, Cx> {
-        let mut problem = Problem::default();
-        let mut o = template::Options::new();
-        o.thinking = self.thinking;
-        o.add_generation_prompt = add_generation_prompt;
-        let text = template::render(messages, &o, &mut problem)
-            .map_err(|_| Cx::refuse(problem.message))?;
-        Ok(self.tok.0.encode_alloc(&text))
+        self.render_messages_with(messages, add_generation_prompt, self.thinking)
     }
 
     fn complete(
@@ -248,10 +337,14 @@ impl ServerEngine for LaneEngine {
         emit: &mut dyn FnMut(Delta),
     ) -> Result<Reply, Cx> {
         let received = Instant::now();
+        let thinking = match input.fields.get(b"enable_thinking") {
+            Some(Value::Bool(on)) => *on,
+            _ => self.thinking,
+        };
         let prompt: Vec<u32> = match &input.prompt {
             Some(tf_server::openai_plan::Prompt::Ids(ids)) => ids.clone(),
             Some(tf_server::openai_plan::Prompt::Text(text)) => self.tok.0.encode_alloc(text),
-            None => self.render_messages(&input.messages, true)?,
+            None => self.render_messages_with(&input.messages, true, thinking)?,
         };
         if prompt.is_empty() {
             return Err(Cx::refuse("the prompt is empty"));
@@ -331,6 +424,10 @@ impl ServerEngine for LaneEngine {
         self.api
             .submit(id, &request as *const api::Request<'_>, sink)
             .map_err(|e| Cx::new(Kind::Capacity, e.to_string()))?;
+        let mut stream_text = StreamText::new(thinking);
+        let mut detok = tf_tokenizer::Detokenizer::new();
+        let mut text: Vec<u8> = Vec::new();
+        let mut consumed = 0usize;
         let (
             reason,
             message,
@@ -341,31 +438,50 @@ impl ServerEngine for LaneEngine {
             first_token,
             last_token,
             finished_at,
-        ) = {
-            let mut st = collector.mu.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if let Some((reason, message, stats)) = st.finished.take() {
-                    break (
-                        reason,
-                        message,
-                        stats,
-                        std::mem::take(&mut st.tokens),
-                        st.prefilled,
-                        st.prefilled_at,
-                        st.first_token,
-                        st.last_token,
-                        st.finished_at,
-                    );
+        ) = loop {
+            let (batch, finished) = {
+                let mut st = collector.mu.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if st.tokens.len() > consumed || st.finished.is_some() {
+                        break (st.tokens[consumed..].to_vec(), st.finished.is_some());
+                    }
+                    let (guard, timeout) = collector
+                        .cv
+                        .wait_timeout(st, Duration::from_secs(600))
+                        .unwrap_or_else(|e| e.into_inner());
+                    st = guard;
+                    if timeout.timed_out() {
+                        self.api.cancel(id);
+                        return Err(Cx::new(Kind::Server, "the request timed out"));
+                    }
                 }
-                let (guard, timeout) = collector
-                    .cv
-                    .wait_timeout(st, Duration::from_secs(600))
-                    .unwrap_or_else(|e| e.into_inner());
-                st = guard;
-                if timeout.timed_out() {
-                    self.api.cancel(id);
-                    return Err(Cx::new(Kind::Server, "the request timed out"));
+            };
+            if !batch.is_empty() {
+                consumed += batch.len();
+                for tok in batch {
+                    if tok != eos_id {
+                        detok.push(&self.tok.0, tok, &mut text);
+                    }
                 }
+                stream_text.advance(&text, emit);
+            }
+            if finished {
+                detok.flush(&mut text);
+                stream_text.finish(&text, emit);
+                let mut st = collector.mu.lock().unwrap_or_else(|e| e.into_inner());
+                let (reason, message, stats) =
+                    st.finished.take().expect("the finished event was recorded");
+                break (
+                    reason,
+                    message,
+                    stats,
+                    std::mem::take(&mut st.tokens),
+                    st.prefilled,
+                    st.prefilled_at,
+                    st.first_token,
+                    st.last_token,
+                    st.finished_at,
+                );
             }
         };
         if reason == api::Reason::Failed {
@@ -377,7 +493,7 @@ impl ServerEngine for LaneEngine {
             return Err(Cx::new(Kind::Server, message));
         }
         let bytes = self.tok.0.decode_alloc(strip_trailing_eos(&tokens, eos_id));
-        let (content, reasoning) = if self.thinking {
+        let (content, reasoning) = if thinking {
             match find_subslice(&bytes, template::constants::THINK_END) {
                 Some(pos) => {
                     let mut content = bytes[pos + template::constants::THINK_END.len()..].to_vec();
@@ -391,12 +507,6 @@ impl ServerEngine for LaneEngine {
         } else {
             (bytes, Vec::new())
         };
-        if !reasoning.is_empty() {
-            emit(Delta::Reasoning(reasoning.clone()));
-        }
-        if !content.is_empty() {
-            emit(Delta::Content(content.clone()));
-        }
         let finish_reason = match reason {
             api::Reason::Length => "length",
             _ => "stop",
@@ -424,10 +534,10 @@ impl ServerEngine for LaneEngine {
         };
 
         let mut runtime = Object::new();
-        runtime.insert(b"enable_thinking".to_vec(), Value::Bool(self.thinking));
+        runtime.insert(b"enable_thinking".to_vec(), Value::Bool(thinking));
         runtime.insert(
             b"reasoning_effort".to_vec(),
-            if self.thinking {
+            if thinking {
                 Value::Null
             } else {
                 json_str("none")
@@ -1024,12 +1134,12 @@ fn run(args: Args) -> Result<(), String> {
                 let _ = stream.set_nodelay(true);
                 let server = Arc::clone(&api_server);
                 std::thread::spawn(move || {
-                    let mut stream = stream;
-                    let mut handler = |req: Request| -> Response {
-                        let mut srv = server.lock().unwrap_or_else(|e| e.into_inner());
-                        srv.handle(req)
-                    };
-                    if let Err(e) = serve_connection(&mut stream, &mut handler) {
+                    let mut handler =
+                        |req: Request, out: &mut std::net::TcpStream| -> std::io::Result<Option<Response>> {
+                            let mut srv = server.lock().unwrap_or_else(|e| e.into_inner());
+                            srv.handle_with(req, out)
+                        };
+                    if let Err(e) = serve_connection_with(stream, &mut handler) {
                         eprintln!("tensorfold-native: connection error: {e}");
                     }
                 });
@@ -1052,6 +1162,63 @@ mod tests {
 
     fn argv(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn collect_deltas(deltas: Vec<Delta>) -> (Vec<u8>, Vec<u8>) {
+        let mut reasoning = Vec::new();
+        let mut content = Vec::new();
+        for d in deltas {
+            match d {
+                Delta::Reasoning(b) => reasoning.extend_from_slice(&b),
+                Delta::Content(b) => content.extend_from_slice(&b),
+            }
+        }
+        (reasoning, content)
+    }
+
+    #[test]
+    fn stream_text_splits_reasoning_and_content_across_every_prefix() {
+        let whole = [
+            b"abc".as_slice(),
+            template::constants::THINK_END,
+            b"\nanswer",
+        ]
+        .concat();
+        let mut st = StreamText::new(true);
+        let mut out = Vec::new();
+        for end in 1..=whole.len() {
+            st.advance(&whole[..end], &mut |d| out.push(d));
+        }
+        st.finish(&whole, &mut |d| out.push(d));
+        let (reasoning, content) = collect_deltas(out);
+        assert_eq!(reasoning, b"abc");
+        assert_eq!(content, b"answer");
+    }
+
+    #[test]
+    fn stream_text_with_thinking_off_streams_everything_as_content() {
+        let mut st = StreamText::new(false);
+        let mut out = Vec::new();
+        st.advance(b"hel", &mut |d| out.push(d));
+        st.advance(b"hello", &mut |d| out.push(d));
+        st.finish(b"hello", &mut |d| out.push(d));
+        let (reasoning, content) = collect_deltas(out);
+        assert!(reasoning.is_empty());
+        assert_eq!(content, b"hello");
+    }
+
+    #[test]
+    fn stream_text_without_a_marker_keeps_everything_as_reasoning() {
+        let mut st = StreamText::new(true);
+        let mut out = Vec::new();
+        let text = b"still thinking about it";
+        for end in 1..=text.len() {
+            st.advance(&text[..end], &mut |d| out.push(d));
+        }
+        st.finish(text, &mut |d| out.push(d));
+        let (reasoning, content) = collect_deltas(out);
+        assert_eq!(reasoning, text);
+        assert!(content.is_empty());
     }
 
     #[test]

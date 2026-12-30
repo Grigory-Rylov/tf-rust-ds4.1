@@ -9,6 +9,19 @@ use crate::{Request, Response};
 /// The engine/server implementation behind the API layer; all known routes reach this after the key gate.
 pub trait ApiBackend {
     fn handle(&mut self, route: Route, request: &Request, key: Option<&Matched>) -> Response;
+
+    /// Like [`ApiBackend::handle`], with the connection's writer: a streaming route writes its head
+    /// and frames to `out` and returns `Ok(None)` (the connection closes); a plain route delegates
+    /// to [`ApiBackend::handle`].
+    fn handle_with(
+        &mut self,
+        route: Route,
+        request: &Request,
+        key: Option<&Matched>,
+        _out: &mut dyn std::io::Write,
+    ) -> std::io::Result<Option<Response>> {
+        Ok(Some(self.handle(route, request, key)))
+    }
 }
 
 /// Key gate + dispatcher over a pluggable backend.
@@ -49,6 +62,25 @@ impl<B: ApiBackend> ApiServer<B> {
             Route::Unknown => router::unknown_response(request.path()),
             Route::UnsupportedMethod => router::unsupported_method_response(request.method()),
             route => self.backend.handle(route, &request, key.as_ref()),
+        }
+    }
+
+    /// Like [`ApiServer::handle`], but a streaming route may write its head and frames to `out`;
+    /// `Ok(None)` means it did and the connection closes.
+    pub fn handle_with<W: std::io::Write>(
+        &mut self,
+        request: Request,
+        out: &mut W,
+    ) -> std::io::Result<Option<Response>> {
+        let key = match admit_with_switch(self.store.as_ref(), &request, self.has_switch) {
+            Admit::Allowed(key) => key,
+            Admit::Denied(response) => return Ok(Some(response)),
+        };
+        let route = router::classify(request.method(), request.path());
+        match route {
+            Route::Unknown => Ok(Some(router::unknown_response(request.path()))),
+            Route::UnsupportedMethod => Ok(Some(router::unsupported_method_response(request.method()))),
+            route => self.backend.handle_with(route, &request, key.as_ref(), out),
         }
     }
 }

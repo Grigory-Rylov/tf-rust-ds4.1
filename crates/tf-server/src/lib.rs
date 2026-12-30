@@ -495,11 +495,40 @@ fn write_response<S: Write>(
     stream.flush()
 }
 
-/// Serves one connection until close or EOF. Generic over the stream so tests can drive it in memory.
-pub fn serve_connection<S: Read + Write, F: FnMut(Request) -> Response>(
-    stream: S,
-    handler: &mut F,
+/// Writes an HTTP/1.1 head for a streaming body: no Content-Length and `Connection: close`; the
+/// caller writes the body frames and the connection closes when its handler returns `None`.
+pub(crate) fn write_stream_head<S: Write + ?Sized>(
+    stream: &mut S,
+    status: u16,
+    headers: &[(&str, &str)],
 ) -> io::Result<()> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(
+        format!("HTTP/1.1 {} {}\r\n", status, http_conn::reason(status)).as_bytes(),
+    );
+    out.extend_from_slice(b"Server: TensorFold\r\n");
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    out.extend_from_slice(format!("Date: {}\r\n", http_conn::http_date(now)).as_bytes());
+    for (name, value) in headers {
+        out.extend_from_slice(format!("{name}: {value}\r\n").as_bytes());
+    }
+    out.extend_from_slice(b"\r\n");
+    stream.write_all(&out)?;
+    stream.flush()
+}
+
+/// Serves one connection until close or EOF, handing the handler the connection's writer: a
+/// streaming route writes its own head and frames there and returns `None` (the connection then
+/// closes); `Some(response)` is written as an ordinary response. Generic over the stream so tests
+/// can drive it in memory.
+pub fn serve_connection_with<S, F>(stream: S, handler: &mut F) -> io::Result<()>
+where
+    S: Read + Write,
+    F: FnMut(Request, &mut S) -> io::Result<Option<Response>>,
+{
     let mut conn = ConnIo::new(stream);
     loop {
         let head_bytes = conn.read_head()?;
@@ -529,7 +558,10 @@ pub fn serve_connection<S: Read + Write, F: FnMut(Request) -> Response>(
         let method = head.method.clone();
         let mut close = head.close || version == "HTTP/0.9";
         let request = Request { head, body };
-        let response = handler(request);
+        let outcome = handler(request, &mut conn.stream)?;
+        let Some(response) = outcome else {
+            return Ok(());
+        };
         for (name, value) in &response.headers {
             if !name.eq_ignore_ascii_case("Connection") {
                 continue;
@@ -545,6 +577,14 @@ pub fn serve_connection<S: Read + Write, F: FnMut(Request) -> Response>(
             return Ok(());
         }
     }
+}
+
+/// Serves one connection until close or EOF. Generic over the stream so tests can drive it in memory.
+pub fn serve_connection<S: Read + Write, F: FnMut(Request) -> Response>(
+    stream: S,
+    handler: &mut F,
+) -> io::Result<()> {
+    serve_connection_with(stream, &mut |request, _out: &mut S| Ok(Some(handler(request))))
 }
 
 /// Accepts connections and serves each on its own thread.
