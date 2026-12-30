@@ -30,7 +30,10 @@ MODE="${MODE:-prefill}"   # prefill = bench-real-prefill.sh, 8k = bench-8k.py, p
 WATCHDOG_SECS="${WATCHDOG_SECS:-1500}"
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-900}"
 
-NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=4 NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4 NCCL_BUFFSIZE=2097152 NCCL_CUMEM_ENABLE=0 NCCL_CUMEM_HOST_ENABLE=0"
+PROTO="${PROTO:-Simple}"                   # NCCL_PROTO (Simple | LL | LL128)
+ALGO="${ALGO:-}"                           # NCCL_ALGO (Ring | Tree | ...; empty = NCCL default)
+ALGO_ENV=""; [ -n "$ALGO" ] && ALGO_ENV="NCCL_ALGO=$ALGO"
+NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=4 NCCL_PROTO=$PROTO $ALGO_ENV NCCL_MAX_NCHANNELS=4 NCCL_BUFFSIZE=2097152 NCCL_CUMEM_ENABLE=0 NCCL_CUMEM_HOST_ENABLE=0"
 GRAPHS="${GRAPHS:-1}"            # TF_DS_GRAPHS (piecewise stretches cut before each Engram layer)
 PREFETCH="${PREFETCH:-1}"        # TF_DS_L2_PREFETCH (paced L2 prefetch on its own stream)
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-64}"  # like zig (--prompt-cache-gib 64)
