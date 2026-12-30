@@ -178,6 +178,11 @@ Other knob experiments (C=1 / C=4, same bench):
   5.3 s and per-user 13.6 -> 14.5 tok/s, but decode 74.7 -> 69.9 and ITL 56.5 -> 59.3 ms; system
   TPS unchanged (52.5). Trade-off: better median TTFT for short interactive requests, worse decode
   throughput. Default stays one-shot prefill.
+- MoE decode kernel ring depth (`grouped_cp_kernel`'s S, rebuilt `experts_cb2.cu` with S=2/S=4
+  cubins, `TF_EXL3_CB_CUBIN` + `TF_EXL3_DECODE_STAGES`): parity with S=3 on both levels
+  (S=2: C=1 35.4/54.1, C=4 52.5/74.9; S=4: C=1 35.9/55.1, C=4 52.4/74.9 vs S=3 35.5/54.6 and
+  52.5/74.7). The ring depth is not the limit; S=3 stays. (Rebuilt cubins are bit-identical in
+  SASS to the kit's; the variant knobs remain for future kernel experiments.)
 
 ## Known limitations
 

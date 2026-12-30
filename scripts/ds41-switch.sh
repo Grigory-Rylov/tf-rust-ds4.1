@@ -6,7 +6,7 @@
 # Guarantees: every exit path (ok, error, signal, watchdog) restores Zig on :8888.
 set -uo pipefail
 
-LOG=/tmp/ds41-switch.log
+LOG="${LOG:-/tmp/ds41-switch.log}"
 : > "$LOG"
 echo $$ > /tmp/ds41-switch.pid
 say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
