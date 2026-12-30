@@ -460,10 +460,24 @@ impl Lanes {
         };
         let wc = (0..WINDOW_ROWS).map(cost).collect();
         let sc = (0..MAX_ROWS).map(cost).collect();
-        let prof = if std::env::var("TF_DS_PROFILE").map(|v| v == "1" || v == "yes").unwrap_or(false) {
+        let prof_mode: u8 = match std::env::var("TF_DS_PROFILE") {
+            Ok(v) if v == "yes" => 1,
+            Ok(v) => v.parse().unwrap_or(0),
+            Err(_) => 0,
+        };
+        let prof = if prof_mode > 0 {
             if !m.is_null() {
                 // SAFETY: the caller keeps the model alive for the Lanes lifetime; the engine thread owns it.
-                unsafe { (*m).prof = true };
+                unsafe {
+                    (*m).prof = true;
+                    if prof_mode >= 2 {
+                        // phase timers are CUDA events on the main stream: eager rounds only
+                        (*m).graphs = None;
+                        if let Err(e) = (*m).use_phase_timer() {
+                            eprintln!("profile: phase timer unavailable: {e}");
+                        }
+                    }
+                }
             }
             Some(Profile::default())
         } else {
@@ -548,6 +562,38 @@ impl Lanes {
                 ms(p.prefill),
                 per(ms(p.prefill), p.prefills),
             );
+        }
+        if let Some(mm) = self.model() {
+            let phases = |t: &round::PhaseTimer<'_>| -> String {
+                let ms = t.ms();
+                let mut parts: Vec<String> = Vec::new();
+                for (i, name) in round_plan::PHASES.iter().enumerate() {
+                    if ms[i] > 0.0 {
+                        parts.push(format!("{name}={:.1}", ms[i]));
+                    }
+                }
+                format!(
+                    "{} rounds, {:.1} ms total, {:.1} ms/round: {}",
+                    t.rounds(),
+                    ms.iter().sum::<f64>(),
+                    if t.rounds() > 0 {
+                        ms.iter().sum::<f64>() / t.rounds() as f64
+                    } else {
+                        0.0
+                    },
+                    parts.join(" ")
+                )
+            };
+            if let Some(t) = mm.timer.as_deref() {
+                if t.rounds() > 0 {
+                    eprintln!("profile phases (round): {}", phases(t));
+                }
+            }
+            if let Some(t) = mm.ptimer.as_deref() {
+                if t.rounds() > 0 {
+                    eprintln!("profile phases (prefill): {}", phases(t));
+                }
+            }
         }
     }
 
