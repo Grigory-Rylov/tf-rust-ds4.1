@@ -28,6 +28,7 @@ pub const ROWS_ROWS_D: usize = 32; // work list rows of grouped_rows: 16 * PROMP
 pub const ACT_F32: c_int = 1; // ACT_F32
 pub const PREP_THREADS: usize = 256; // experts.cu PREP_THREADS
 pub const DECODE_STAGES: usize = 3; // DECODE_STAGES: each warp's ring of trellis copies in grouped_cp_kernel (its S)
+pub const GROUP_THREADS: usize = 1024; // experts.cu GROUP_THREADS (group_kernel)
 
 #[derive(thiserror::Error, Clone, Debug, PartialEq, Eq)]
 pub enum ExpertsError {
@@ -97,6 +98,7 @@ pub fn member_stride(r: usize) -> usize {
 pub struct Kernels<'a> {
     pub base: Module<'a>,
     pub cb: Module<'a>,
+    pub group: String, // group_kernel: the plain grouping (the "old" decode path)
     pub group_count: String,
     pub group_place: String,
     pub work_list: String,
@@ -107,6 +109,7 @@ pub struct Kernels<'a> {
     pub mma: [Option<String>; 3],  // grouped_mma_kernel<CB, LO, HI, FOLD true, KB 4> by range()
     pub rows: [Option<String>; 3], // grouped_rows_kernel<CB, 8, 4, 1, LO, HI, 2, FOLD false> by range()
     pub cp: [[Option<String>; 2]; 3], // grouped_cp_kernel<CB, 8, 4, 3, LO, HI, EPI> by range(), EPI - 1
+    pub grouped: [[Option<String>; 3]; 3], // grouped_kernel<CB, NT, W, PF, LO, HI>: [setting][range], setting 0=(8,4,1), 1=(8,4,2), 2=(4,4,2)
 }
 
 impl<'a> Kernels<'a> {
@@ -127,8 +130,9 @@ impl<'a> Kernels<'a> {
         let mut gateup_epilogue: Option<String> = None;
         let mut down_combine: Option<String> = None;
         let mut decode_prep: Option<String> = None;
-        let mut found: u8 = 0;
-        const PLAIN: [(&[u8], u8); 7] = [
+        let mut group: Option<String> = None;
+        let mut found: u16 = 0;
+        const PLAIN: [(&[u8], u16); 8] = [
             (b"18group_count_kernelE", 1),
             (b"18group_place_kernelE", 2),
             (b"16work_list_kernelE", 4),
@@ -136,6 +140,7 @@ impl<'a> Kernels<'a> {
             (b"22gateup_epilogue_kernelE", 16),
             (b"19down_combine_kernelE", 32),
             (b"18decode_prep_kernelI13__nv_bfloat16E", 64),
+            (b"12group_kernelE", 128),
         ];
         let mut names = elf::Symbols::init(base_cubin).ok_or(ExpertsError::BadCubin)?;
         while let Some(name) = names.next() {
@@ -153,17 +158,20 @@ impl<'a> Kernels<'a> {
                     8 => rot_in = Some(owned),
                     16 => gateup_epilogue = Some(owned),
                     32 => down_combine = Some(owned),
-                    _ => decode_prep = Some(owned),
+                    64 => decode_prep = Some(owned),
+                    _ => group = Some(owned),
                 }
                 found |= bit;
             }
         }
-        if found != 127 {
+        if found != 255 {
             return Err(ExpertsError::MissingKernel);
         }
         let mut mma: [Option<String>; 3] = std::array::from_fn(|_| None);
         let mut rows: [Option<String>; 3] = std::array::from_fn(|_| None);
         let mut cp: [[Option<String>; 2]; 3] =
+            std::array::from_fn(|_| std::array::from_fn(|_| None));
+        let mut grouped: [[Option<String>; 3]; 3] =
             std::array::from_fn(|_| std::array::from_fn(|_| None));
         let mut names = elf::Symbols::init(cb_cubin).ok_or(ExpertsError::BadCubin)?;
         while let Some(name) = names.next() {
@@ -197,6 +205,24 @@ impl<'a> Kernels<'a> {
                 let s = std::str::from_utf8(name).map_err(|_| ExpertsError::BadCubin)?;
                 cb.function(s)?;
                 rows[range(t[4] as u32, t[5] as u32)] = Some(s.to_string());
+            } else if let Some(at) = find(name, b"14grouped_kernelI") {
+                let mut t = [0i64; 6];
+                if !template_args(&name[at + "14grouped_kernel".len()..], &mut t) {
+                    continue;
+                }
+                // <CB, NT, W, PF, LO, HI>
+                if t[0] != codebook as i64 || t[2] != 4 {
+                    continue;
+                }
+                let setting = match (t[1], t[3]) {
+                    (8, 1) => 0,
+                    (8, 2) => 1,
+                    (4, 2) => 2,
+                    _ => continue,
+                };
+                let s = std::str::from_utf8(name).map_err(|_| ExpertsError::BadCubin)?;
+                cb.function(s)?;
+                grouped[setting][range(t[4] as u32, t[5] as u32)] = Some(s.to_string());
             } else if let Some(at) = find(name, b"17grouped_cp_kernelI") {
                 let mut t = [0i64; 7];
                 if !template_args(&name[at + "17grouped_cp_kernel".len()..], &mut t) {
@@ -220,6 +246,7 @@ impl<'a> Kernels<'a> {
         Ok(Kernels {
             base,
             cb,
+            group: group.ok_or(ExpertsError::MissingKernel)?,
             group_count: group_count.ok_or(ExpertsError::MissingKernel)?,
             group_place: group_place.ok_or(ExpertsError::MissingKernel)?,
             work_list: work_list.ok_or(ExpertsError::MissingKernel)?,
@@ -230,6 +257,7 @@ impl<'a> Kernels<'a> {
             mma,
             rows,
             cp,
+            grouped,
         })
     }
 }
@@ -654,6 +682,227 @@ pub fn decode_launches(
 /// wts, summed in slot order. x bf16 [R, D] (row stride x_stride elements), pick int32 and wts fp32 [R, slots]
 /// contiguous, every pick an expert id (the shared expert, the last, in every row's last slot); out need not be
 /// initialized. Three launches on `stream`: decode_prep plain, gate / up and down as programmatic dependents.
+/// TF_EXL3_DECODE=old picks routed()'s "old" decode path (six launches with grouped_kernel) over the fused one.
+fn decode_old_enabled() -> bool {
+    static MODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("TF_EXL3_DECODE").as_deref() == Ok("old"))
+}
+
+/// The "old" decode path's launches in order (experts.py routed() with DECODE "old"): group, rot_in,
+/// grouped_kernel (gate / up), gateup_epilogue, grouped_kernel (down), down_combine. Same scratch, same bits.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_old_launches(
+    ex: &Experts,
+    sc: &DecodeScratch,
+    x: u64,
+    x_stride: usize,
+    pick: u64,
+    wts: u64,
+    out: u64,
+    r: usize,
+    limit: f32,
+) -> Result<Vec<(OldKernel, Config, Args)>, ExpertsError> {
+    let d: usize = ex.dims as usize;
+    let i: usize = ex.width as usize;
+    let e: usize = ex.count as usize;
+    let slots = sc.slots;
+    if r == 0 || r > EXACT_ROWS || r > sc.rows {
+        return Err(ExpertsError::NotADecodeWindow);
+    }
+    let cgu = config(d, i, true)?;
+    let cd = config(i, d, false)?;
+    if cgu[0] != 8 || cgu[1] != 4 || cd[0] != 8 || cd[1] != 4 || cd[2] != 1 {
+        return Err(ExpertsError::UnsupportedShape);
+    }
+    if i % 128 != 0 || d % 128 != 0 || slots > 32 {
+        return Err(ExpertsError::UnsupportedShape);
+    }
+    let setting = |nt: usize, pf: usize| match (nt, pf) {
+        (8, 1) => Some(0usize),
+        (8, 2) => Some(1),
+        (4, 2) => Some(2),
+        _ => None,
+    };
+    let gu_setting = setting(cgu[0], cgu[3]).ok_or(ExpertsError::NoTileSetting)?;
+    let d_setting = setting(cd[0], cd[3]).ok_or(ExpertsError::NoTileSetting)?;
+    let p = r * slots;
+    let maxu = p.min(e);
+    let maxm = r; // the window's members stride (experts.py Scratch.window)
+    let mt = (maxm + 15) / 16;
+
+    let mut ls = Vec::with_capacity(6);
+
+    // group: one block, the picks staged in dynamic shared memory (R * slots ints)
+    let mut a = Args::new();
+    for v in [pick, sc.ids, sc.count, sc.members] {
+        a.add(v);
+    }
+    for v in [r, slots, e, maxm] {
+        a.add(v as c_int);
+    }
+    ls.push((
+        OldKernel::Group,
+        grid_cfg([1, 1, 1], GROUP_THREADS, (p * 4) as u32, false),
+        a,
+    ));
+
+    // rot_in: gate / up's rotated rows
+    let mut a = Args::new();
+    a.add(x);
+    a.add(x_stride as c_int);
+    for v in [pick, ex.suh_g, ex.suh_u, sc.xg, sc.xu] {
+        a.add(v);
+    }
+    for v in [d, slots, e] {
+        a.add(v as c_int);
+    }
+    ls.push((
+        OldKernel::RotIn,
+        grid_cfg([p, d / 128, 2], 32, 0, false),
+        a,
+    ));
+
+    // gate and up: grid (places, I / (16 * nt), 2 matrices x splits x member tiles)
+    let mut a = Args::new();
+    for v in [
+        sc.xg,
+        sc.xu,
+        ex.gate_ptr,
+        ex.up_ptr,
+        ex.gate_k2,
+        ex.up_k2,
+        sc.ids,
+        sc.count,
+        sc.members,
+        sc.z,
+    ] {
+        a.add(v);
+    }
+    for v in [d, i, p, cgu[2], maxm, slots] {
+        a.add(v as c_int);
+    }
+    ls.push((
+        OldKernel::GateUp {
+            setting: gu_setting,
+            range: range(ex.k2_gu[0], ex.k2_gu[1]),
+        },
+        grid_cfg([maxu, i / (16 * cgu[0]), 2 * cgu[2] * mt], 4 * 32, 0, false),
+        a,
+    ));
+
+    // gateup_epilogue: SK = the gate / up splits (the old path writes them unfolded)
+    let mut a = Args::new();
+    for v in [sc.z, pick, ex.svh_g, ex.svh_u, ex.suh_d, sc.xd] {
+        a.add(v);
+    }
+    for v in [p, i, cgu[2], e] {
+        a.add(v as c_int);
+    }
+    a.add(limit);
+    a.add(ACT_F32);
+    ls.push((
+        OldKernel::GateUpEpilogue,
+        grid_cfg([p, i / 128, 1], 32, 0, false),
+        a,
+    ));
+
+    // down: grid (places, D / (16 * nt), splits x member tiles), one matrix
+    let mut a = Args::new();
+    for v in [
+        sc.xd,
+        sc.xd,
+        ex.down_ptr,
+        ex.down_ptr,
+        ex.down_k2,
+        ex.down_k2,
+        sc.ids,
+        sc.count,
+        sc.members,
+        sc.z,
+    ] {
+        a.add(v);
+    }
+    for v in [i, d, p, cd[2], maxm, slots] {
+        a.add(v as c_int);
+    }
+    ls.push((
+        OldKernel::Down {
+            setting: d_setting,
+            range: range(ex.k2_d[0], ex.k2_d[1]),
+        },
+        grid_cfg([maxu, d / (16 * cd[0]), cd[2] * mt], 4 * 32, 0, false),
+        a,
+    ));
+
+    // down_combine: writes the per-slot y (store_y = 1) and sums the row's slots into out
+    let mut a = Args::new();
+    for v in [sc.z, pick, ex.svh_d, sc.y, wts, 0u64, out] {
+        a.add(v);
+    }
+    for v in [p, d, cd[2], e, slots, 1usize] {
+        a.add(v as c_int);
+    }
+    ls.push((
+        OldKernel::DownCombine,
+        grid_cfg([r, d / 128, 1], 32 * slots, 0, false),
+        a,
+    ));
+
+    Ok(ls)
+}
+
+/// The old decode path's launches on `stream`.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_old(
+    k: &Kernels<'_>,
+    stream: &Stream<'_>,
+    ex: &Experts,
+    sc: &DecodeScratch,
+    x: u64,
+    x_stride: usize,
+    pick: u64,
+    wts: u64,
+    out: u64,
+    r: usize,
+    limit: f32,
+) -> Result<(), ExpertsError> {
+    let launches = decode_old_launches(ex, sc, x, x_stride, pick, wts, out, r, limit)?;
+    for (kernel, cfg, mut args) in launches {
+        let (module, name) = match kernel {
+            OldKernel::Group => (&k.base, k.group.as_str()),
+            OldKernel::RotIn => (&k.base, k.rot_in.as_str()),
+            OldKernel::GateUpEpilogue => (&k.base, k.gateup_epilogue.as_str()),
+            OldKernel::DownCombine => (&k.base, k.down_combine.as_str()),
+            OldKernel::GateUp { setting, range } => (
+                &k.cb,
+                k.grouped[setting][range]
+                    .as_deref()
+                    .ok_or(ExpertsError::MissingKernel)?,
+            ),
+            OldKernel::Down { setting, range } => (
+                &k.cb,
+                k.grouped[setting][range]
+                    .as_deref()
+                    .ok_or(ExpertsError::MissingKernel)?,
+            ),
+        };
+        let f = module.function(name)?;
+        f.launch(cfg, stream, &mut args)?;
+    }
+    Ok(())
+}
+
+/// Which kernel an old-path decode launch runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OldKernel {
+    Group,
+    RotIn,
+    GateUp { setting: usize, range: usize },
+    GateUpEpilogue,
+    Down { setting: usize, range: usize },
+    DownCombine,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn decode(
     k: &Kernels<'_>,
@@ -668,6 +917,9 @@ pub fn decode(
     r: usize,
     limit: f32,
 ) -> Result<(), ExpertsError> {
+    if decode_old_enabled() {
+        return decode_old(k, stream, ex, sc, x, x_stride, pick, wts, out, r, limit);
+    }
     let mut ls = decode_launches(ex, sc, x, x_stride, pick, wts, out, r, limit)?;
     let mut names: [&str; 3] = [""; 3];
     for (l, n) in ls.iter().zip(names.iter_mut()) {
@@ -1343,5 +1595,110 @@ mod tests {
             prompt_launches(&tall, &sc, 0, 5120, 0, 0, 0, 64, 10.0).err(),
             Some(ExpertsError::UnsupportedShape)
         );
+    }
+
+    #[test]
+    fn decode_old_launches_grids_blocks_shared_and_key_arguments() {
+        let ex = ex_tp2();
+        let sc = DecodeScratch {
+            rows: 64,
+            slots: 7,
+            xg: 0x20,
+            xu: 0x21,
+            xd: 0x22,
+            z: 0x23,
+            y: 0x24,
+            cnt_gu: 0x25,
+            cnt_d: 0x26,
+            epoch: 0x27,
+            ready: 0x28,
+            ready_cnt: 0x29,
+            ids: 0x2a,
+            count: 0x2b,
+            members: 0x2c,
+        };
+        let ls = decode_old_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0).unwrap();
+        assert_eq!(ls.len(), 6);
+
+        // group: one block, picks staged in dynamic shared memory (64 * 7 * 4)
+        assert_eq!(ls[0].0, OldKernel::Group);
+        assert_eq!(ls[0].1.grid, Dim3 { x: 1, y: 1, z: 1 });
+        assert_eq!(ls[0].1.block, Dim3 { x: 1024, y: 1, z: 1 });
+        assert_eq!(ls[0].1.shared, 64 * 7 * 4);
+        assert_eq!(ls[0].2.len(), 8);
+        let group_expected: [u64; 8] = [0x31, 0x2a, 0x2b, 0x2c, 64, 7, 385, 64];
+        for (i, want) in group_expected.iter().enumerate() {
+            assert_eq!(ls[0].2.integer(i), Some(*want), "group arg {i}");
+        }
+
+        // rot_in: P rows x D/128 x 2 matrices
+        assert_eq!(ls[1].0, OldKernel::RotIn);
+        assert_eq!(ls[1].1.grid, Dim3 { x: 448, y: 40, z: 2 });
+        assert_eq!(ls[1].1.block, Dim3 { x: 32, y: 1, z: 1 });
+        assert_eq!(ls[1].2.len(), 10);
+        let rot_expected: [u64; 10] = [0x30, 5120, 0x31, 0x17, 0x18, 0x20, 0x21, 5120, 7, 385];
+        for (i, want) in rot_expected.iter().enumerate() {
+            assert_eq!(ls[1].2.integer(i), Some(*want), "rot arg {i}");
+        }
+
+        // gate / up: grouped_kernel<2, 8, 4, 1, 2, 10> (setting 0, range 1), 2 matrices x 4 splits x 4 member tiles
+        assert_eq!(
+            ls[2].0,
+            OldKernel::GateUp { setting: 0, range: 1 }
+        );
+        assert_eq!(ls[2].1.grid, Dim3 { x: 385, y: 9, z: 32 });
+        assert_eq!(ls[2].1.block, Dim3 { x: 128, y: 1, z: 1 });
+        assert_eq!(ls[2].1.shared, 0);
+        assert_eq!(ls[2].2.len(), 16);
+        let gu_expected: [u64; 16] = [
+            0x20, 0x21, 0x11, 0x12, 0x14, 0x15, 0x2a, 0x2b, 0x2c, 0x23, 5120, 1152, 448, 4, 64, 7,
+        ];
+        for (i, want) in gu_expected.iter().enumerate() {
+            assert_eq!(ls[2].2.integer(i), Some(*want), "gu arg {i}");
+        }
+
+        // gateup_epilogue: SK = the gate / up splits (4), unfolded
+        assert_eq!(ls[3].0, OldKernel::GateUpEpilogue);
+        assert_eq!(ls[3].1.grid, Dim3 { x: 448, y: 9, z: 1 });
+        assert_eq!(ls[3].1.block, Dim3 { x: 32, y: 1, z: 1 });
+        assert_eq!(ls[3].2.len(), 12);
+        let epi_expected: [u64; 10] = [0x23, 0x31, 0x19, 0x1a, 0x1b, 0x22, 448, 1152, 4, 385];
+        for (i, want) in epi_expected.iter().enumerate() {
+            assert_eq!(ls[3].2.integer(i), Some(*want), "epi arg {i}");
+        }
+        assert_eq!(arg_value::<f32>(&mut ls[3].2.clone(), 10), 10.0);
+        assert_eq!(ls[3].2.integer(11), Some(ACT_F32 as u64));
+
+        // down: grouped_kernel<2, 8, 4, 1, 2, 10> (setting 0, range 1), 1 matrix x 1 split x 4 member tiles
+        assert_eq!(ls[4].0, OldKernel::Down { setting: 0, range: 1 });
+        assert_eq!(ls[4].1.grid, Dim3 { x: 385, y: 40, z: 4 });
+        assert_eq!(ls[4].1.block, Dim3 { x: 128, y: 1, z: 1 });
+        assert_eq!(ls[4].2.len(), 16);
+        let dn_expected: [u64; 16] = [
+            0x22, 0x22, 0x13, 0x13, 0x16, 0x16, 0x2a, 0x2b, 0x2c, 0x23, 1152, 5120, 448, 1, 64, 7,
+        ];
+        for (i, want) in dn_expected.iter().enumerate() {
+            assert_eq!(ls[4].2.integer(i), Some(*want), "down arg {i}");
+        }
+
+        // down_combine: store_y = 1 (the old path keeps the per-slot y), block 32 * slots
+        assert_eq!(ls[5].0, OldKernel::DownCombine);
+        assert_eq!(ls[5].1.grid, Dim3 { x: 64, y: 40, z: 1 });
+        assert_eq!(ls[5].1.block, Dim3 { x: 224, y: 1, z: 1 });
+        assert_eq!(ls[5].2.len(), 13);
+        let dc_expected: [u64; 13] = [
+            0x23, 0x31, 0x1c, 0x24, 0x32, 0, 0x33, 448, 5120, 1, 385, 7, 1,
+        ];
+        for (i, want) in dc_expected.iter().enumerate() {
+            assert_eq!(ls[5].2.integer(i), Some(*want), "combine arg {i}");
+        }
+
+        // a window of 16 rows: one member tile, maxm 16
+        let ls16 = decode_old_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 16, 10.0).unwrap();
+        assert_eq!(ls16[0].2.integer(4), Some(16));
+        assert_eq!(ls16[2].1.grid, Dim3 { x: 112, y: 9, z: 8 });
+        assert_eq!(ls16[2].2.integer(14), Some(16));
+        assert_eq!(ls16[4].1.grid, Dim3 { x: 112, y: 40, z: 1 });
+        assert_eq!(ls16[5].1.grid, Dim3 { x: 16, y: 40, z: 1 });
     }
 }
