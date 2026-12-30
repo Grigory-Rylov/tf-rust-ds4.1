@@ -166,9 +166,19 @@ RESP=$(curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: appli
   -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"2+2=?"}],"max_tokens":256}')
 say "response: $(echo "$RESP" | head -c 800)"
 
-# 7. Bench: parallel decode sweep (MODE=parallel), 8k-context/512-token prefill+decode (MODE=8k)
-# or bench-real-prefill.sh (default).
-if [ "$MODE" = "parallel" ]; then
+# 7. Bench: parallel decode sweep (MODE=parallel), 8k-context/512-token prefill+decode (MODE=8k),
+# DSML tool-call smoke (MODE=smoke) or bench-real-prefill.sh (default).
+if [ "$MODE" = "smoke" ]; then
+  TOOLS='[{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]'
+  say "POST /v1/chat/completions with tools (non-stream)"
+  RESP=$(curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"DeepSeek-V4.1-Flash-1017\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Moscow? Use the get_weather tool.\"}],\"tools\":$TOOLS,\"max_tokens\":256}")
+  say "tools non-stream response: $(echo "$RESP" | head -c 2000)"
+  say "POST /v1/chat/completions with tools (stream)"
+  RESP=$(curl -s --max-time 300 -N "$API/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"DeepSeek-V4.1-Flash-1017\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Moscow? Use the get_weather tool.\"}],\"tools\":$TOOLS,\"max_tokens\":256}")
+  say "tools stream response: $(echo "$RESP" | head -c 3000)"
+elif [ "$MODE" = "parallel" ]; then
   say "running bench-parallel-decode.py (CONCURRENCY=${CONCURRENCY:-1,2,4}, MAX_TOKENS=${PMAX:-512}, RUNS=${PRUNS:-2})"
   if timeout "${PBENCH_TIMEOUT:-1500}" python3 "$BENCHPAR" -u "$API" \
       --concurrency "${CONCURRENCY:-1,2,4}" --max-tokens "${PMAX:-512}" --runs "${PRUNS:-2}" >>"$LOG" 2>&1; then
