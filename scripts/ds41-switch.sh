@@ -25,7 +25,8 @@ BIN0=/home/g/ds41-rust/target/release/tensorfold-native
 BIN1=/home/g/ds41-rust/bin/tensorfold-native
 BENCH=/home/grishberg/projects/py/llm-bench/bench-real-prefill.sh
 BENCH8K=/home/grishberg/projects/rust/ds41-rust/scripts/bench-8k.py
-MODE="${MODE:-prefill}"   # prefill = bench-real-prefill.sh, 8k = bench-8k.py (PROMPT_TOKENS/MAX_TOKENS)
+BENCHPAR=/home/grishberg/projects/py/llm-bench/bench-parallel-decode.py
+MODE="${MODE:-prefill}"   # prefill = bench-real-prefill.sh, 8k = bench-8k.py, parallel = bench-parallel-decode.py
 WATCHDOG_SECS="${WATCHDOG_SECS:-1500}"
 BENCH_TIMEOUT="${BENCH_TIMEOUT:-900}"
 
@@ -142,8 +143,17 @@ RESP=$(curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: appli
   -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"2+2=?"}],"max_tokens":256}')
 say "response: $(echo "$RESP" | head -c 800)"
 
-# 7. Bench: 8k-context/512-token prefill+decode (MODE=8k) or bench-real-prefill.sh (default).
-if [ "$MODE" = "8k" ]; then
+# 7. Bench: parallel decode sweep (MODE=parallel), 8k-context/512-token prefill+decode (MODE=8k)
+# or bench-real-prefill.sh (default).
+if [ "$MODE" = "parallel" ]; then
+  say "running bench-parallel-decode.py (CONCURRENCY=${CONCURRENCY:-1,2,4}, MAX_TOKENS=${PMAX:-512}, RUNS=${PRUNS:-2})"
+  if timeout "${PBENCH_TIMEOUT:-1500}" python3 "$BENCHPAR" -u "$API" \
+      --concurrency "${CONCURRENCY:-1,2,4}" --max-tokens "${PMAX:-512}" --runs "${PRUNS:-2}" >>"$LOG" 2>&1; then
+    say "bench-parallel OK"
+  else
+    say "bench-parallel FAILED (exit $?)"
+  fi
+elif [ "$MODE" = "8k" ]; then
   say "running bench-8k.py (PROMPT_TOKENS=${PROMPT_TOKENS:-8000}, MAX_TOKENS=${MAX_TOKENS:-512})"
   if URL="$API" PROMPT_TOKENS="${PROMPT_TOKENS:-8000}" MAX_TOKENS="${MAX_TOKENS:-512}" \
       timeout 1800 python3 "$BENCH8K" >>"$LOG" 2>&1; then
