@@ -35,6 +35,24 @@ pub struct Reply {
     pub stop_sequence: Option<String>,
     pub runtime: Option<Value>,
     pub speculative: Option<Value>,
+    /// Seconds from request receipt to the first generated token.
+    pub ttft_seconds: Option<f64>,
+    /// Seconds spent decoding: the first generated token to the reply's end.
+    pub decode_seconds: Option<f64>,
+    /// Seconds the prompt pass took (the engine host's measurement).
+    pub prefill_seconds: Option<f64>,
+    /// Seconds from request receipt to the reply's end.
+    pub latency_seconds: f64,
+    /// Seconds between the first and the last generated token, divided by tokens - 1.
+    pub tpot_seconds: Option<f64>,
+    /// Draft tokens verified on the reply's rounds.
+    pub drafted: u64,
+    /// Draft tokens kept on the reply's rounds.
+    pub accepted: u64,
+    /// Decode rounds the reply took.
+    pub rounds: u64,
+    /// The draft head's chains by depth, one entry per depth.
+    pub depths: Vec<metrics::Depth>,
 }
 
 impl Default for Reply {
@@ -50,6 +68,15 @@ impl Default for Reply {
             stop_sequence: None,
             runtime: None,
             speculative: None,
+            ttft_seconds: None,
+            decode_seconds: None,
+            prefill_seconds: None,
+            latency_seconds: 0.0,
+            tpot_seconds: None,
+            drafted: 0,
+            accepted: 0,
+            rounds: 0,
+            depths: Vec::new(),
         }
     }
 }
@@ -177,15 +204,18 @@ impl<E: Engine> ServerBackend<E> {
             reply.prompt_tokens as usize,
             reply.cached_tokens as usize,
             reply.completion_tokens as usize,
-            0,
-            0,
-            0,
-            0.0,
-            None,
-            None,
-            None,
-            None,
+            reply.drafted,
+            reply.accepted,
+            reply.rounds,
+            reply.latency_seconds,
+            reply.ttft_seconds,
+            reply.decode_seconds,
+            reply.prefill_seconds,
+            reply.tpot_seconds,
         );
+        if !reply.depths.is_empty() {
+            self.metrics.note_depths(&reply.depths);
+        }
 
         if plan.stream {
             let mut body = stream_prefix(is_chat, &id, created, &plan.named, &deltas);
@@ -794,6 +824,52 @@ mod tests {
     }
 
     #[test]
+    fn reply_timings_are_recorded_in_metrics() {
+        let mut engine = FakeEngine::new();
+        engine.reply = Reply {
+            content: b"ok".to_vec(),
+            prompt_tokens: 100,
+            completion_tokens: 5,
+            ttft_seconds: Some(0.5),
+            decode_seconds: Some(1.0),
+            prefill_seconds: Some(0.25),
+            latency_seconds: 1.5,
+            tpot_seconds: Some(0.25),
+            drafted: 6,
+            accepted: 4,
+            rounds: 2,
+            ..Reply::default()
+        };
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"model":"served","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let metrics = backend.handle(Route::Metrics, &request("GET", "/metrics", ""), None);
+        let text = String::from_utf8(metrics.body).unwrap();
+        for line in [
+            "tensorfold:prompt_tokens_total 100",
+            "tensorfold:generation_tokens_total 5",
+            "tensorfold:mtp_drafted_total 6",
+            "tensorfold:mtp_accepted_total 4",
+            "tensorfold:decode_rounds_total 2",
+            "tensorfold:request_prefill_seconds_sum 0.25",
+            "tensorfold:request_decode_seconds_sum 1",
+            "tensorfold:time_to_first_token_seconds_sum 0.5",
+            "tensorfold:request_latency_seconds_sum 1.5",
+            "tensorfold:request_time_per_output_token_seconds_sum 0.25",
+        ] {
+            assert!(text.contains(line), "missing {line} in:\n{text}");
+        }
+    }
+
+    #[test]
     fn tokenize_prompt_and_detokenize_tokens() {
         let mut backend = backend(FakeEngine::new());
         let response = backend.handle(
@@ -842,6 +918,7 @@ mod tests {
             stop_sequence: Some("END".to_string()),
             runtime: Some(Value::String(b"runtime".to_vec())),
             speculative: Some(Value::String(b"spec".to_vec())),
+            ..Reply::default()
         };
         let mut backend = backend(engine);
         let response = backend.handle(

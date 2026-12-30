@@ -7,12 +7,12 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tf_engine_host::native::{self, Loaded, Options as NativeOptions};
 use tf_lane_host::engine_api as api;
 use tf_lane_host::lane_host::LaneHost;
-use tf_json::Value;
+use tf_json::{Object, Value};
 use tf_lanes::backend::WallClock;
 use tf_lanes::config::{Config as LaneConfig, ConfigError};
 use tf_lanes::engine::Engine as LaneCore;
@@ -70,7 +70,15 @@ impl TokenizerTrait for Tok {
 struct CollectorState {
     tokens: Vec<u32>,
     prefilled: u32,
+    /// When the engine reported the prompt pass finished.
+    prefilled_at: Option<Instant>,
+    /// When the first generated tokens arrived.
+    first_token: Option<Instant>,
+    /// When the last generated tokens arrived.
+    last_token: Option<Instant>,
     finished: Option<(api::Reason, String, api::Stats)>,
+    /// When the engine reported the reply finished.
+    finished_at: Option<Instant>,
 }
 
 struct Collector {
@@ -85,12 +93,18 @@ fn sink_event(ctx: *mut c_void, _id: api::Id, ev: *const api::Event<'_>) {
     let ev = unsafe { &*ev };
     match ev {
         api::Event::Tokens(tokens) => {
+            let now = Instant::now();
             let mut st = c.mu.lock().unwrap_or_else(|e| e.into_inner());
+            if st.first_token.is_none() {
+                st.first_token = Some(now);
+            }
+            st.last_token = Some(now);
             st.tokens.extend_from_slice(tokens);
         }
         api::Event::Prefilled(n) => {
             let mut st = c.mu.lock().unwrap_or_else(|e| e.into_inner());
             st.prefilled = *n;
+            st.prefilled_at = Some(Instant::now());
         }
         api::Event::Finished {
             reason,
@@ -99,6 +113,7 @@ fn sink_event(ctx: *mut c_void, _id: api::Id, ev: *const api::Event<'_>) {
         } => {
             let mut st = c.mu.lock().unwrap_or_else(|e| e.into_inner());
             st.finished = Some((*reason, message.to_string(), stats.clone()));
+            st.finished_at = Some(Instant::now());
             c.cv.notify_all();
         }
         _ => {}
@@ -232,6 +247,7 @@ impl ServerEngine for LaneEngine {
         _stream: bool,
         emit: &mut dyn FnMut(Delta),
     ) -> Result<Reply, Cx> {
+        let received = Instant::now();
         let prompt: Vec<u32> = match &input.prompt {
             Some(tf_server::openai_plan::Prompt::Ids(ids)) => ids.clone(),
             Some(tf_server::openai_plan::Prompt::Text(text)) => self.tok.0.encode_alloc(text),
@@ -296,7 +312,11 @@ impl ServerEngine for LaneEngine {
             mu: Mutex::new(CollectorState {
                 tokens: Vec::new(),
                 prefilled: 0,
+                prefilled_at: None,
+                first_token: None,
+                last_token: None,
                 finished: None,
+                finished_at: None,
             }),
             cv: Condvar::new(),
         });
@@ -311,7 +331,17 @@ impl ServerEngine for LaneEngine {
         self.api
             .submit(id, &request as *const api::Request<'_>, sink)
             .map_err(|e| Cx::new(Kind::Capacity, e.to_string()))?;
-        let (reason, message, _stats, tokens, prefilled) = {
+        let (
+            reason,
+            message,
+            stats,
+            tokens,
+            prefilled,
+            prefilled_at,
+            first_token,
+            last_token,
+            finished_at,
+        ) = {
             let mut st = collector.mu.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if let Some((reason, message, stats)) = st.finished.take() {
@@ -321,6 +351,10 @@ impl ServerEngine for LaneEngine {
                         stats,
                         std::mem::take(&mut st.tokens),
                         st.prefilled,
+                        st.prefilled_at,
+                        st.first_token,
+                        st.last_token,
+                        st.finished_at,
                     );
                 }
                 let (guard, timeout) = collector
@@ -368,6 +402,114 @@ impl ServerEngine for LaneEngine {
             _ => "stop",
         }
         .to_string();
+        let finished = finished_at.unwrap_or_else(Instant::now);
+        let ttft_seconds = first_token.map(|t| t.duration_since(received).as_secs_f64().max(0.0));
+        let decode_seconds = first_token.map(|t| finished.duration_since(t).as_secs_f64().max(0.0));
+        let latency_seconds = finished.duration_since(received).as_secs_f64().max(0.0);
+        let prefill_seconds = stats.prefill_seconds;
+        let tpot_seconds = match (first_token, last_token) {
+            (Some(first), Some(last)) if tokens.len() >= 2 => Some(
+                last.duration_since(first).as_secs_f64().max(0.0) / (tokens.len() - 1) as f64,
+            ),
+            _ => None,
+        };
+        let decode_s = prefilled_at
+            .map(|p| finished.duration_since(p).as_secs_f64().max(0.0))
+            .unwrap_or(0.0);
+        let decode_tokens = tokens.len().saturating_sub(1);
+        let tokens_per_second = if decode_s > 0.0 {
+            decode_tokens as f64 / decode_s
+        } else {
+            0.0
+        };
+
+        let mut runtime = Object::new();
+        runtime.insert(b"enable_thinking".to_vec(), Value::Bool(self.thinking));
+        runtime.insert(
+            b"reasoning_effort".to_vec(),
+            if self.thinking {
+                Value::Null
+            } else {
+                json_str("none")
+            },
+        );
+        runtime.insert(b"engine".to_vec(), json_str(&self.info.name));
+        runtime.insert(
+            b"tokens_per_second".to_vec(),
+            Value::Float(tokens_per_second),
+        );
+        runtime.insert(b"seconds".to_vec(), Value::Float(decode_s));
+        runtime.insert(
+            b"prefill_seconds".to_vec(),
+            prefill_seconds.map(Value::Float).unwrap_or(Value::Null),
+        );
+        runtime.insert(
+            b"prefill_widths".to_vec(),
+            Value::Array(
+                stats
+                    .prefill_widths
+                    .iter()
+                    .map(|&w| json_int(w as u64))
+                    .collect(),
+            ),
+        );
+        runtime.insert(
+            b"prefill_raised".to_vec(),
+            Value::Array(stats.prefill_raised.iter().map(|&b| Value::Bool(b)).collect()),
+        );
+        runtime.insert(
+            b"time_to_first_token".to_vec(),
+            ttft_seconds.map(Value::Float).unwrap_or(Value::Null),
+        );
+        runtime.insert(b"sampling".to_vec(), json_str("exact"));
+        runtime.insert(b"drafts".to_vec(), Value::Bool(self.drafts));
+        runtime.insert(
+            b"token_sha".to_vec(),
+            json_str(&tf_server::token_routes::token_sha(&tokens)),
+        );
+        runtime.insert(b"min_rows".to_vec(), json_int(stats.min_rows as u64));
+        if let Some(period) = stats.loop_period {
+            let mut loop_field = Object::new();
+            loop_field.insert(b"period".to_vec(), json_int(period as u64));
+            runtime.insert(b"loop".to_vec(), Value::Object(loop_field));
+        }
+
+        let mut speculative = Object::new();
+        speculative.insert(b"rounds".to_vec(), json_int(stats.rounds));
+        speculative.insert(b"drafted".to_vec(), json_int(stats.drafted));
+        speculative.insert(b"accepted".to_vec(), json_int(stats.accepted));
+        speculative.insert(
+            b"acceptance_rate".to_vec(),
+            Value::Float(if stats.drafted > 0 {
+                stats.accepted as f64 / stats.drafted as f64
+            } else {
+                0.0
+            }),
+        );
+        speculative.insert(
+            b"tokens_per_round".to_vec(),
+            Value::Float(if stats.rounds > 0 {
+                tokens.len() as f64 / stats.rounds as f64
+            } else {
+                0.0
+            }),
+        );
+        if !stats.telemetry_json.is_empty() {
+            if let Ok(v) = tf_json::parse(&stats.telemetry_json) {
+                speculative.insert(b"proposer".to_vec(), v);
+            }
+        }
+
+        let depths: Vec<tf_server::metrics::Depth> = stats
+            .depths
+            .iter()
+            .map(|d| tf_server::metrics::Depth {
+                drafted: d.drafted as u64,
+                reached: d.reached as u64,
+                kept: d.kept as u64,
+            })
+            .collect();
+
         Ok(Reply {
             content,
             reasoning,
@@ -377,10 +519,27 @@ impl ServerEngine for LaneEngine {
             cached_tokens: prefilled as u64,
             reasoning_tokens: 0,
             stop_sequence: None,
-            runtime: None,
-            speculative: None,
+            runtime: Some(Value::Object(runtime)),
+            speculative: Some(Value::Object(speculative)),
+            ttft_seconds,
+            decode_seconds,
+            prefill_seconds,
+            latency_seconds,
+            tpot_seconds,
+            drafted: stats.drafted,
+            accepted: stats.accepted,
+            rounds: stats.rounds,
+            depths,
         })
     }
+}
+
+fn json_int(n: u64) -> Value {
+    Value::Int(n.to_string().into_bytes())
+}
+
+fn json_str(s: &str) -> Value {
+    Value::String(s.as_bytes().to_vec())
 }
 
 fn usage() {

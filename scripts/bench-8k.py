@@ -109,6 +109,8 @@ def stream_completion(model, prompt, max_tokens):
         raise RuntimeError(f"HTTP {r.status}: {msg}")
     ttft = None
     usage = None
+    runtime = None
+    speculative = None
     first_text = ""
     while True:
         line = r.readline()
@@ -126,6 +128,10 @@ def stream_completion(model, prompt, max_tokens):
             continue
         if ev.get("usage"):
             usage = ev["usage"]
+        if ev.get("tensorfold"):
+            runtime = ev["tensorfold"]
+        if ev.get("speculative"):
+            speculative = ev["speculative"]
         for ch in ev.get("choices", []):
             d = ch.get("delta") or {}
             text = d.get("content") or d.get("reasoning_content") or ""
@@ -139,7 +145,7 @@ def stream_completion(model, prompt, max_tokens):
         raise RuntimeError("no token received")
     if usage is None:
         raise RuntimeError("no usage in stream (engine did not echo prompt_tokens)")
-    return ttft, wall, usage, first_text
+    return ttft, wall, usage, first_text, runtime, speculative
 
 
 def metrics():
@@ -178,12 +184,15 @@ def main():
     stream_completion(model, f"[warm {salt()}] {warm}", 4)
 
     m0 = metrics()
-    ttft, wall, usage, first_text = stream_completion(model, prompt, MAX_TOKENS)
+    ttft, wall, usage, first_text, runtime, speculative = stream_completion(
+        model, prompt, MAX_TOKENS
+    )
     m1 = metrics()
 
     p = usage.get("prompt_tokens", ptoks)
     c = usage.get("completion_tokens", 0)
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
+    runtime = runtime or {}
 
     d_prompt = delta(m1, m0, "prompt_tokens_total")
     d_gen = delta(m1, m0, "generation_tokens_total")
@@ -191,36 +200,51 @@ def main():
     d_dec = delta(m1, m0, "request_decode_seconds_sum")
     d_ttft = delta(m1, m0, "time_to_first_token_seconds_sum")
 
-    client_prefill = p / ttft if ttft > 0 else 0.0
-    client_decode = c / (wall - ttft) if wall > ttft else 0.0
-    engine_prefill = d_prompt / d_pref if d_pref > 0 else 0.0
-    engine_decode = d_gen / d_dec if d_dec > 0 else 0.0
+    prefill_s = runtime.get("prefill_seconds")
+    decode_s = runtime.get("seconds")
+    ttft_s = runtime.get("time_to_first_token")
+    engine_prefill = p / prefill_s if prefill_s else 0.0
+    engine_decode = runtime.get("tokens_per_second", 0.0)
+    metric_prefill = d_prompt / d_pref if d_pref > 0 else 0.0
+    metric_decode = d_gen / d_dec if d_dec > 0 else 0.0
 
     print("== 8k prefill + 512 decode bench ==")
     print(f"model                 {model}")
     print(f"url                   {URL}")
     print(f"prompt tokens         {p}  (target {PROMPT_TOKENS}, cached {cached})")
     print(f"generated tokens      {c}  (max_tokens {MAX_TOKENS})")
-    print(f"ttft client           {ttft * 1000:.0f} ms")
+    print(f"ttft (engine)         {(ttft_s or 0) * 1000:.0f} ms")
     print(f"wall client           {wall * 1000:.0f} ms")
-    print(f"prefill  client       {client_prefill:.1f} tok/s   (prompt / TTFT)")
-    print(f"prefill  engine       {engine_prefill:.1f} tok/s   "
-          f"(engine prefill {d_pref * 1000:.0f} ms, ttft {d_ttft * 1000:.0f} ms)")
-    print(f"decode   client       {client_decode:.1f} tok/s   (completion / (wall - TTFT))")
-    print(f"decode   engine       {engine_decode:.1f} tok/s   "
-          f"(engine decode {d_dec * 1000:.0f} ms, {d_gen:.0f} tokens)")
+    print(f"prefill (engine)      {engine_prefill:.1f} tok/s   "
+          f"({p} prompt tokens in {(prefill_s or 0) * 1000:.0f} ms)")
+    print(f"decode  (engine)      {engine_decode:.1f} tok/s   "
+          f"({c - 1} decode tokens in {(decode_s or 0) * 1000:.0f} ms)")
+    print(f"prefill (metrics)     {metric_prefill:.1f} tok/s   "
+          f"(metrics prefill {d_pref * 1000:.0f} ms, ttft {d_ttft * 1000:.0f} ms)")
+    print(f"decode  (metrics)     {metric_decode:.1f} tok/s   "
+          f"(metrics decode {d_dec * 1000:.0f} ms, {d_gen:.0f} tokens)")
+    if speculative:
+        print(
+            f"speculative           rounds={speculative.get('rounds')} "
+            f"drafted={speculative.get('drafted')} "
+            f"accepted={speculative.get('accepted')} "
+            f"acceptance={speculative.get('acceptance_rate', 0) * 100:.0f}% "
+            f"tokens_per_round={speculative.get('tokens_per_round', 0):.2f}"
+        )
     print(f"first text            {first_text!r}")
     flags = []
     if cached:
         flags.append(f"CACHE HIT cached={cached}")
     if c < MAX_TOKENS * 0.9:
         flags.append(f"SHORT-STOP comp={c}")
+    if not prefill_s:
+        flags.append("NO prefill_seconds in tensorfold runtime block")
     if flags:
         print("flags                 " + "; ".join(flags))
     print(
-        f"RESULT: prompt={p} completion={c} ttft_ms={ttft * 1000:.0f} "
-        f"prefill_client_tps={client_prefill:.1f} prefill_engine_tps={engine_prefill:.1f} "
-        f"decode_client_tps={client_decode:.1f} decode_engine_tps={engine_decode:.1f}"
+        f"RESULT: prompt={p} completion={c} ttft_ms={(ttft_s or 0) * 1000:.0f} "
+        f"prefill_ms={(prefill_s or 0) * 1000:.0f} prefill_tps={engine_prefill:.1f} "
+        f"decode_ms={(decode_s or 0) * 1000:.0f} decode_tps={engine_decode:.1f}"
     )
 
 
