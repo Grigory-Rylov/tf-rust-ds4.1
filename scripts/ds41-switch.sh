@@ -41,8 +41,10 @@ DSPARK_WIDTH="${DSPARK_WIDTH:-0}"           # TF_DSV41_DSPARK_WIDTH: 0 = checkpo
 ROUND_ROWS="${ROUND_ROWS:-}"                # TF_DS_ROUND_ROWS (16..64): a shared round's rows (4 streams x 6 = 24 -> 32)
 PROFILE="${PROFILE:-0}"                     # TF_DS_PROFILE=1: per-round forward/send/logits/sample, draft pass and prefill ms (printed on exit)
 DECODE="${DECODE:-fused}"                   # TF_EXL3_DECODE: fused (grouped_cp_kernel) or old (grouped_kernel + epilogues)
+ENGRAM_AIO="${ENGRAM_AIO:-0}"               # TF_DS_ENGRAM_AIO: 1 = Engram reads by Linux AIO on O_DIRECT
+HC_SIDE="${HC_SIDE:-0}"                     # TF_DS_HC_SIDE: 1 = the mHC mixes' side work on a stream of its own
 ROUND_ENV=""; [ -n "$ROUND_ROWS" ] && ROUND_ENV="TF_DS_ROUND_ROWS=$ROUND_ROWS"
-PROFILE_ENV="TF_DS_PROFILE=$PROFILE TF_EXL3_DECODE=$DECODE"
+PROFILE_ENV="TF_DS_PROFILE=$PROFILE TF_EXL3_DECODE=$DECODE TF_DS_ENGRAM_AIO=$ENGRAM_AIO TF_DS_HC_SIDE=$HC_SIDE"
 COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_ENGRAM=$ENGRAM TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $PROFILE_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
 
 RESTORED=0
