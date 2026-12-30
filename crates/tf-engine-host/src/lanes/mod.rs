@@ -460,6 +460,15 @@ impl Lanes {
         };
         let wc = (0..WINDOW_ROWS).map(cost).collect();
         let sc = (0..MAX_ROWS).map(cost).collect();
+        let prof = if std::env::var("TF_DS_PROFILE").map(|v| v == "1" || v == "yes").unwrap_or(false) {
+            if !m.is_null() {
+                // SAFETY: the caller keeps the model alive for the Lanes lifetime; the engine thread owns it.
+                unsafe { (*m).prof = true };
+            }
+            Some(Profile::default())
+        } else {
+            None
+        };
         Lanes {
             m,
             has_peer,
@@ -471,7 +480,7 @@ impl Lanes {
             used: [false; MAX_STREAMS],
             seqs: std::array::from_fn(|_| Vec::new()),
             built: Built::new(),
-            prof: None,
+            prof,
             fix_k: None,
             served_k: ServedK::Off,
             solo_overhead: false,
@@ -516,6 +525,29 @@ impl Lanes {
         for im in &mut self.imgs {
             im.spans.clear();
             im.rows.clear();
+        }
+        if let Some(p) = self.prof {
+            let ms = |ns: u64| ns as f64 / 1e6;
+            let per = |total: f64, n: u64| if n > 0 { total / n as f64 } else { 0.0 };
+            eprintln!(
+                "profile: rounds {} rows {} (avg {:.2}/round); forward {:.1} ms ({:.2}/round), send {:.1} ms, logits {:.1} ms, sample {:.1} ms; draft passes {} ({} streams, avg {:.1}) {:.1} ms ({:.2}/pass); prefills {} {:.1} ms ({:.1}/each)",
+                p.rounds,
+                p.rows,
+                per(p.rows as f64, p.rounds),
+                ms(p.forward),
+                per(ms(p.forward), p.rounds),
+                ms(p.send),
+                ms(p.logits),
+                ms(p.sample),
+                p.passes,
+                p.pass_streams,
+                per(p.pass_streams as f64, p.passes),
+                ms(p.pass),
+                per(ms(p.pass), p.passes),
+                p.prefills,
+                ms(p.prefill),
+                per(ms(p.prefill), p.prefills),
+            );
         }
     }
 
