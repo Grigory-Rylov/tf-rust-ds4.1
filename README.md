@@ -135,6 +135,23 @@ Before the fix the connection held the server mutex for the whole request: C=4 s
 < 0.2 ms/round, prefill 4030 ms/request at C=4 (2602 ms at C=1, shared with decode rounds).
 The forward is the wall and is sublinear in rows: the trellis decode is ALU-bound, not the queue.
 
+`TF_DS_PROFILE=2` (PhaseTimer CUDA events, eager rounds — graphs off) splits the round and the
+prefill by phase (C=1 / C=4, ms over the run, % of the round):
+
+| phase | C=1 ms (%) | C=4 ms (%) |
+|---|---|---|
+| moe (trellis experts, p2b) | 8005 (44%) | 21991 (62%) |
+| attention family (attn + a_* + gather_a) | 6785 (38%) | 9104 (26%) |
+| gather_m (NCCL all-gather after MoE) | 978 (5%) | 1528 (4%) |
+| engram | 856 (5%) | 1090 (3%) |
+| head | 605 (3%) | 803 (2%) |
+| mix_ffn / mix_attn / post | 1357 (8%) | 1848 (5%) |
+
+Prefill has the same shape (moe 48%, attn ~19%). The MoE/p2b trellis decode dominates and grows
+with concurrency; `gather_a + gather_m` (NCCL all-gather) is 9-12% of the round. `NCCL_PROTO`
+sweep on 2 ranks: Simple 51.9 system tok/s at C=4, LL128 51.2 (parity), LL 46.0 (worse) —
+`Simple` stays the default (`PROTO`/`ALGO` knobs in the switch script).
+
 ## Known limitations
 
 - **AOT kit variant coverage.** The Triton kernel variants come from the Zig-built kit
