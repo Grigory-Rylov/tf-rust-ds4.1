@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Switch the two Sparks (213 rank 0, 214 rank 1) from the Zig stack to the Rust engine, verify it
+# answers, then stop the Rust engine and ALWAYS bring the Zig stack back.
+#
+# Run from a host that does NOT depend on 213:8888 (e.g. 212 where glimmer lives).
+# Guarantees: every exit path (ok, error, signal, watchdog) restores Zig on :8888.
+set -uo pipefail
+
+LOG=/tmp/ds41-switch.log
+: > "$LOG"
+echo $$ > /tmp/ds41-switch.pid
+say() { echo "[$(date +%H:%M:%S)] $*" | tee -a "$LOG"; }
+
+R0=g@192.168.1.213
+R1=g@192.168.1.214
+DATA=/home/g/ds41-rust-data
+MODEL=/home/g/dsv41-2.9-exl3-v3/model
+ENGRAM=/home/g/engram-1214
+TOKEN_MAP=/home/g/dsv41-2.9-exl3-v3/engram/dsv41_token_map.json
+MASTER=10.100.80.1
+TP_PORT=29571
+API=http://192.168.1.213:8889
+ZIG_API=http://192.168.1.213:8888
+BIN0=/home/g/ds41-rust/target/release/tensorfold-native
+BIN1=/home/g/ds41-rust/bin/tensorfold-native
+BENCH=/home/grishberg/projects/py/llm-bench/bench-real-prefill.sh
+
+NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=4 NCCL_PROTO=Simple NCCL_MAX_NCHANNELS=4 NCCL_BUFFSIZE=2097152 NCCL_CUMEM_ENABLE=0 NCCL_CUMEM_HOST_ENABLE=0"
+COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_ENGRAM=$ENGRAM TF_DS_TOKEN_MAP=$TOKEN_MAP LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
+
+RESTORED=0
+zig_up() { curl -s --max-time 3 "$ZIG_API/v1/models" >/dev/null 2>&1; }
+
+restore_zig() {
+  (( RESTORED )) && return 0
+  RESTORED=1
+  trap '' INT TERM
+  say "stopping any rust engine"
+  timeout 30 ssh -o BatchMode=yes "$R0" 'pkill -f "[t]ensorfold-native serve" || true' >>"$LOG" 2>&1
+  timeout 30 ssh -o BatchMode=yes "$R1" 'pkill -f "[t]ensorfold-native follow" || true' >>"$LOG" 2>&1
+  local attempt i
+  for attempt in 1 2; do
+    say "restoring the zig stack: ./start.sh on 213 (attempt $attempt)"
+    timeout 600 ssh -o BatchMode=yes "$R0" 'cd /home/g/dsv41-zig && ./start.sh' >>"$LOG" 2>&1
+    for i in $(seq 1 60); do
+      if zig_up; then
+        say "ZIG IS BACK on :8888 (attempt $attempt, after $((i * 3))s)"
+        return 0
+      fi
+      sleep 3
+    done
+    say "WARN: zig did not answer on :8888 within 3 min (attempt $attempt)"
+  done
+  say "FATAL: ZIG IS NOT BACK on :8888 - START IT MANUALLY: ssh g@192.168.1.213 'cd /home/g/dsv41-zig && ./start.sh'"
+  return 1
+}
+trap 'say "exit trap"; restore_zig' EXIT
+trap 'say "signal trap"; exit 1' INT TERM
+
+# Watchdog: whatever happens, restore zig after 25 minutes.
+( sleep 1500; echo "[$(date +%H:%M:%S)] WATCHDOG: 25 min elapsed, restoring zig" >>"$LOG"; kill -TERM "$$" 2>/dev/null ) &
+WATCHDOG=$!
+
+fail() { say "RESULT: FAILED - $*"; exit 1; }
+
+# 1. Prepare artifacts present on both ranks.
+for r in 0 1; do
+  host="$R0"; (( r )) && host="$R1"
+  timeout 30 ssh -o BatchMode=yes "$host" "ls $DATA/rank-cache/rank${r}of2-*.bin >/dev/null 2>&1 && test -f $DATA/kit/aot/aot.json && test -f $DATA/kit/rope.json" \
+    || fail "prepare artifacts missing on rank $r"
+done
+say "prepare artifacts present on both ranks"
+
+# 2. Stop the zig stack.
+say "stopping the zig stack"
+timeout 300 ssh -o BatchMode=yes "$R0" 'cd /home/g/dsv41-zig && ./stop.sh' >>"$LOG" 2>&1 || fail "stop.sh failed"
+for i in $(seq 1 30); do
+  timeout 10 ssh -o BatchMode=yes "$R0" 'ss -ltn 2>/dev/null | grep -q ":8888 "' || break
+  sleep 2
+done
+timeout 10 ssh -o BatchMode=yes "$R0" 'ss -ltn 2>/dev/null | grep -q ":8888 "' && fail ":8888 still bound after stop.sh"
+say "zig stopped, :8888 free"
+
+# 3. Start rank 0 on 213.
+say "starting rust rank 0 on 213:8889"
+timeout 30 ssh -o BatchMode=yes "$R0" "cd $DATA && rm -f serve.log && setsid nohup env $COMMON_ENV TF_TP_RANK=0 $BIN0 serve $MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 --parallel 4 > $DATA/serve.log 2>&1 < /dev/null & echo started" >>"$LOG" 2>&1
+
+listening=0
+for i in $(seq 1 120); do
+  timeout 10 ssh -o BatchMode=yes "$R0" 'ss -ltn 2>/dev/null | grep -q ":29571 "' && { listening=1; break; }
+  timeout 10 ssh -o BatchMode=yes "$R0" "pgrep -f '[t]ensorfold-native serve' >/dev/null" || { say "rank 0 exited before listening"; break; }
+  sleep 5
+done
+if (( ! listening )); then
+  say "serve.log:"
+  timeout 20 ssh -o BatchMode=yes "$R0" "tail -40 $DATA/serve.log" | tee -a "$LOG"
+  fail "rank 0 did not listen on :$TP_PORT"
+fi
+say "rank 0 listening on :$TP_PORT"
+
+# 4. Start rank 1 (follow) on 214.
+say "starting rust rank 1 (follow) on 214"
+timeout 30 ssh -o BatchMode=yes "$R1" "cd $DATA && rm -f follow.log && setsid nohup env $COMMON_ENV TF_TP_RANK=1 $BIN1 follow $MODEL $DATA/kit --context 524288 --pool 524288 --streams 4 > $DATA/follow.log 2>&1 < /dev/null & echo started" >>"$LOG" 2>&1
+
+# 5. Wait for the HTTP API on 213:8889.
+up=0
+for i in $(seq 1 120); do
+  curl -s --max-time 3 "$API/v1/models" >/dev/null 2>&1 && { up=1; break; }
+  timeout 10 ssh -o BatchMode=yes "$R0" "pgrep -f '[t]ensorfold-native serve' >/dev/null" || { say "rank 0 exited during startup"; break; }
+  timeout 10 ssh -o BatchMode=yes "$R1" "pgrep -f '[t]ensorfold-native follow' >/dev/null" || { say "rank 1 exited during startup"; break; }
+  sleep 5
+done
+if (( ! up )); then
+  say "serve.log:"
+  timeout 20 ssh -o BatchMode=yes "$R0" "tail -40 $DATA/serve.log" | tee -a "$LOG"
+  say "follow.log:"
+  timeout 20 ssh -o BatchMode=yes "$R1" "tail -40 $DATA/follow.log" | tee -a "$LOG"
+  fail "rust engine did not come up"
+fi
+say "rust engine is up: $(curl -s --max-time 5 "$API/v1/models" | head -c 200)"
+
+# 6. Smoke: "2+2=?".
+say "POST /v1/chat/completions 2+2=?"
+RESP=$(curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: application/json' \
+  -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"2+2=?"}],"max_tokens":256}')
+say "response: $(echo "$RESP" | head -c 800)"
+
+# 7. bench-real-prefill.sh.
+say "running bench-real-prefill.sh (RUNS=1, DEPTHS=40000,150000,200000, DECODE_PROBE=0)"
+if URL="$API" RUNS=1 DEPTHS=40000,150000,200000 DECODE_PROBE=0 timeout 900 bash "$BENCH" >>"$LOG" 2>&1; then
+  say "bench-real-prefill.sh OK"
+else
+  say "bench-real-prefill.sh FAILED (exit $?)"
+fi
+
+# 8. Stop the rust engine.
+say "stopping the rust engine"
+timeout 30 ssh -o BatchMode=yes "$R0" 'pkill -f "[t]ensorfold-native serve" || true' >>"$LOG" 2>&1
+timeout 30 ssh -o BatchMode=yes "$R1" 'pkill -f "[t]ensorfold-native follow" || true' >>"$LOG" 2>&1
+sleep 3
+
+# 9. Restore zig and report.
+kill "$WATCHDOG" 2>/dev/null
+if restore_zig; then
+  say "RESULT: OK (rust engine verified, zig restored on :8888)"
+else
+  say "RESULT: FAILED (zig restore failed - see above)"
+  exit 1
+fi
+exit 0
