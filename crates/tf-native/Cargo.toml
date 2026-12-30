@@ -18,4 +18,5 @@ tf-server = { path = "../tf-server" }
 tf-tokenizer = { path = "../tf-tokenizer" }
 tf-template = { path = "../tf-template" }
 tf-json = { path = "../tf-json" }
+tf-tools = { path = "../tf-tools" }
 libc = "0.2"

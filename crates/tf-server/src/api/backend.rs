@@ -21,6 +21,25 @@ use crate::{json_body, metrics, sse, token_routes, Request, Response};
 pub enum Delta {
     Content(Vec<u8>),
     Reasoning(Vec<u8>),
+    /// A tool call opens: its index among the reply's calls, id and name (arguments follow as `Arguments`).
+    ToolCall {
+        index: usize,
+        id: Vec<u8>,
+        name: Vec<u8>,
+    },
+    /// More of a tool call's arguments (the JSON text so far).
+    Arguments {
+        index: usize,
+        text: Vec<u8>,
+    },
+}
+
+/// One tool call of a finished reply (OpenAI `tool_calls` entry).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: Vec<u8>,
+    pub name: Vec<u8>,
+    pub arguments: Vec<u8>,
 }
 
 /// The engine's finished reply, before the HTTP layer shapes it.
@@ -54,6 +73,8 @@ pub struct Reply {
     pub rounds: u64,
     /// The draft head's chains by depth, one entry per depth.
     pub depths: Vec<metrics::Depth>,
+    /// Tool calls parsed from the reply (DSML), empty when the reply has none.
+    pub tool_calls: Vec<ToolCall>,
 }
 
 impl Default for Reply {
@@ -78,6 +99,7 @@ impl Default for Reply {
             accepted: 0,
             rounds: 0,
             depths: Vec::new(),
+            tool_calls: Vec::new(),
         }
     }
 }
@@ -319,11 +341,14 @@ fn append_stream_tail(
     plan: &openai_plan::Plan,
     reply: &Reply,
 ) {
-    let finish = if reply.finish_reason.is_empty() {
+    let mut finish = if reply.finish_reason.is_empty() {
         "length"
     } else {
         reply.finish_reason.as_str()
     };
+    if finish == "stop" && !reply.tool_calls.is_empty() {
+        finish = "tool_calls";
+    }
     let mut last = stream_chunk(id, is_chat, created, &plan.named, None, Some(finish));
     if let Value::Object(o) = &mut last {
         add_extras(o, reply);
@@ -439,7 +464,10 @@ fn add_extras(o: &mut Object, reply: &Reply) {
 fn whole_body(is_chat: bool, id: &str, created: i64, model: &str, mut reply: Reply) -> Value {
     let content = std::mem::take(&mut reply.content);
     let reasoning = std::mem::take(&mut reply.reasoning);
-    let finish_reason = std::mem::take(&mut reply.finish_reason);
+    let mut finish_reason = std::mem::take(&mut reply.finish_reason);
+    if finish_reason == "stop" && !reply.tool_calls.is_empty() {
+        finish_reason = "tool_calls".to_string();
+    }
     let mut choice = Object::new();
     choice.insert_static(b"index", value_int(0));
     if is_chat {
@@ -448,6 +476,20 @@ fn whole_body(is_chat: bool, id: &str, created: i64, model: &str, mut reply: Rep
         message.insert_static(b"content", Value::String(content));
         if !reasoning.is_empty() {
             message.insert_static(b"reasoning_content", Value::String(reasoning));
+        }
+        if !reply.tool_calls.is_empty() {
+            let mut arr = Vec::with_capacity(reply.tool_calls.len());
+            for c in &reply.tool_calls {
+                let mut f = Object::new();
+                f.insert_static(b"name", Value::String(c.name.clone()));
+                f.insert_static(b"arguments", Value::String(c.arguments.clone()));
+                let mut o = Object::new();
+                o.insert_static(b"id", Value::String(c.id.clone()));
+                o.insert_static(b"type", Value::String(b"function".to_vec()));
+                o.insert_static(b"function", Value::Object(f));
+                arr.push(Value::Object(o));
+            }
+            message.insert_static(b"tool_calls", Value::Array(arr));
         }
         choice.insert_static(b"message", Value::Object(message));
     } else {
@@ -570,6 +612,53 @@ fn delta_chunk(
                     None,
                 ))
             }
+        }
+        Delta::ToolCall {
+            index,
+            id: call_id,
+            name,
+        } => {
+            if !is_chat {
+                return None;
+            }
+            let mut f = Object::new();
+            f.insert_static(b"name", Value::String(name.clone()));
+            f.insert_static(b"arguments", Value::String(Vec::new()));
+            let mut c = Object::new();
+            c.insert_static(b"index", value_int(*index as u64));
+            c.insert_static(b"id", Value::String(call_id.clone()));
+            c.insert_static(b"type", Value::String(b"function".to_vec()));
+            c.insert_static(b"function", Value::Object(f));
+            let mut o = Object::new();
+            o.insert_static(b"tool_calls", Value::Array(vec![Value::Object(c)]));
+            Some(stream_chunk(
+                id,
+                is_chat,
+                created,
+                model,
+                Some(Value::Object(o)),
+                None,
+            ))
+        }
+        Delta::Arguments { index, text } => {
+            if !is_chat {
+                return None;
+            }
+            let mut f = Object::new();
+            f.insert_static(b"arguments", Value::String(text.clone()));
+            let mut c = Object::new();
+            c.insert_static(b"index", value_int(*index as u64));
+            c.insert_static(b"function", Value::Object(f));
+            let mut o = Object::new();
+            o.insert_static(b"tool_calls", Value::Array(vec![Value::Object(c)]));
+            Some(stream_chunk(
+                id,
+                is_chat,
+                created,
+                model,
+                Some(Value::Object(o)),
+                None,
+            ))
         }
         Delta::Reasoning(bytes) => {
             if !is_chat {
@@ -1095,6 +1184,95 @@ mod tests {
         assert_eq!(int(timings.get(b"cache_n").unwrap()), 10);
         assert_eq!(int(timings.get(b"draft_n").unwrap()), 6);
         assert_eq!(int(timings.get(b"draft_n_accepted").unwrap()), 4);
+    }
+
+    #[test]
+    fn whole_body_carries_tool_calls_and_finish_reason() {
+        let mut engine = FakeEngine::new();
+        engine.reply = Reply {
+            content: Vec::new(),
+            finish_reason: "stop".to_string(),
+            tool_calls: vec![ToolCall {
+                id: b"call_0".to_vec(),
+                name: b"get_weather".to_vec(),
+                arguments: b"{\"city\":\"Moscow\"}".to_vec(),
+            }],
+            ..Reply::default()
+        };
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"model":"served","messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            None,
+        );
+        let body = parse(&response);
+        let choice = body.get(b"choices").unwrap().as_array().unwrap()[0].clone();
+        assert_eq!(
+            choice.get(b"finish_reason").unwrap().as_str().unwrap(),
+            b"tool_calls"
+        );
+        let calls = choice
+            .get(b"message")
+            .unwrap()
+            .get(b"tool_calls")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(calls.len(), 1);
+        let call = calls[0].as_object().unwrap();
+        assert_eq!(call.get(b"id").unwrap().as_str().unwrap(), b"call_0");
+        assert_eq!(call.get(b"type").unwrap().as_str().unwrap(), b"function");
+        let f = call.get(b"function").unwrap().as_object().unwrap();
+        assert_eq!(f.get(b"name").unwrap().as_str().unwrap(), b"get_weather");
+        assert_eq!(
+            f.get(b"arguments").unwrap().as_str().unwrap(),
+            b"{\"city\":\"Moscow\"}"
+        );
+    }
+
+    #[test]
+    fn stream_chunks_tool_call_deltas_and_finish_reason() {
+        let mut engine = FakeEngine::new();
+        engine.reply = Reply {
+            content: Vec::new(),
+            finish_reason: "stop".to_string(),
+            tool_calls: vec![ToolCall {
+                id: b"call_0".to_vec(),
+                name: b"get_weather".to_vec(),
+                arguments: b"{}".to_vec(),
+            }],
+            ..Reply::default()
+        };
+        engine.deltas = vec![
+            Delta::ToolCall {
+                index: 0,
+                id: b"call_0".to_vec(),
+                name: b"get_weather".to_vec(),
+            },
+            Delta::Arguments {
+                index: 0,
+                text: b"{}".to_vec(),
+            },
+        ];
+        let mut backend = backend(engine);
+        let response = backend.handle(
+            Route::ChatCompletions,
+            &request(
+                "POST",
+                "/v1/chat/completions",
+                r#"{"model":"served","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+            ),
+            None,
+        );
+        let text = String::from_utf8_lossy(&response.body).into_owned();
+        assert!(text.contains("\"tool_calls\""), "{text}");
+        assert!(text.contains("\"get_weather\""), "{text}");
+        assert!(text.contains("\"arguments\": \"{}\""), "{text}");
+        assert!(text.contains("\"finish_reason\": \"tool_calls\""), "{text}");
     }
 
     #[test]

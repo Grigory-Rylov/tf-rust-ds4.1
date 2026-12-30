@@ -18,7 +18,7 @@ use tf_lanes::config::{Config as LaneConfig, ConfigError};
 use tf_lanes::engine::Engine as LaneCore;
 use tf_lanes::prompt_cache::{Rules as CacheRules, Store as CacheStore, Warm};
 use tf_server::api_server::ApiServer;
-use tf_server::backend::{Delta, Engine as ServerEngine, Reply, ServerBackend};
+use tf_server::backend::{Delta, Engine as ServerEngine, Reply, ServerBackend, ToolCall};
 use tf_server::errors::{Cx, Kind};
 use tf_server::identity::Identity;
 use tf_server::key_store::Store as KeyStore;
@@ -233,11 +233,13 @@ impl LaneEngine {
         messages: &Value,
         add_generation_prompt: bool,
         thinking: bool,
+        tools: &[Value],
     ) -> Result<Vec<u32>, Cx> {
         let mut problem = Problem::default();
         let mut o = template::Options::new();
         o.thinking = thinking;
         o.add_generation_prompt = add_generation_prompt;
+        o.tools = tools;
         let text = template::render(messages, &o, &mut problem)
             .map_err(|_| Cx::refuse(problem.message))?;
         Ok(self.tok.0.encode_alloc(&text))
@@ -331,7 +333,7 @@ impl ServerEngine for LaneEngine {
         messages: &Value,
         add_generation_prompt: bool,
     ) -> Result<Vec<u32>, Cx> {
-        self.render_messages_with(messages, add_generation_prompt, self.thinking)
+        self.render_messages_with(messages, add_generation_prompt, self.thinking, &[])
     }
 
     fn complete(
@@ -345,10 +347,16 @@ impl ServerEngine for LaneEngine {
             Some(Value::Bool(on)) => *on,
             _ => self.thinking,
         };
+        let tools = if input.tools.is_empty() {
+            None
+        } else {
+            Some(tf_tools::Tools::init(&input.tools))
+        };
+        let tool_ids = tf_tools::IdSource::counted();
         let prompt: Vec<u32> = match &input.prompt {
             Some(tf_server::openai_plan::Prompt::Ids(ids)) => ids.clone(),
             Some(tf_server::openai_plan::Prompt::Text(text)) => self.tok.0.encode_alloc(text),
-            None => self.render_messages_with(&input.messages, true, thinking)?,
+            None => self.render_messages_with(&input.messages, true, thinking, &input.tools)?,
         };
         if prompt.is_empty() {
             return Err(Cx::refuse("the prompt is empty"));
@@ -426,6 +434,9 @@ impl ServerEngine for LaneEngine {
             .submit(id, &request as *const api::Request<'_>, sink)
             .map_err(|e| Cx::new(Kind::Capacity, e.to_string()))?;
         let mut stream_text = StreamText::new(thinking);
+        let mut tool_stream = tools.as_ref().map(|t| {
+            tf_tools::Stream::new(thinking, t.clone(), tf_tools::IdSource::counted())
+        });
         let mut detok = tf_tokenizer::Detokenizer::new();
         let mut text: Vec<u8> = Vec::new();
         let mut consumed = 0usize;
@@ -464,11 +475,45 @@ impl ServerEngine for LaneEngine {
                         detok.push(&self.tok.0, tok, &mut text);
                     }
                 }
-                stream_text.advance(&text, emit);
+                if let Some(ts) = tool_stream.as_mut() {
+                    let mut out: Vec<tf_tools::Delta> = Vec::new();
+                    ts.feed(&text, false, &mut out);
+                    for d in out {
+                        match d {
+                            tf_tools::Delta::Reasoning(b) => emit(Delta::Reasoning(b)),
+                            tf_tools::Delta::Content(b) => emit(Delta::Content(b)),
+                            tf_tools::Delta::Call { index, id, name } => {
+                                emit(Delta::ToolCall { index, id, name })
+                            }
+                            tf_tools::Delta::Arguments { index, text } => {
+                                emit(Delta::Arguments { index, text })
+                            }
+                        }
+                    }
+                } else {
+                    stream_text.advance(&text, emit);
+                }
             }
             if finished {
                 detok.flush(&mut text);
-                stream_text.finish(&text, emit);
+                if let Some(ts) = tool_stream.as_mut() {
+                    let mut out: Vec<tf_tools::Delta> = Vec::new();
+                    ts.feed(&text, true, &mut out);
+                    for d in out {
+                        match d {
+                            tf_tools::Delta::Reasoning(b) => emit(Delta::Reasoning(b)),
+                            tf_tools::Delta::Content(b) => emit(Delta::Content(b)),
+                            tf_tools::Delta::Call { index, id, name } => {
+                                emit(Delta::ToolCall { index, id, name })
+                            }
+                            tf_tools::Delta::Arguments { index, text } => {
+                                emit(Delta::Arguments { index, text })
+                            }
+                        }
+                    }
+                } else {
+                    stream_text.finish(&text, emit);
+                }
                 let mut st = collector.mu.lock().unwrap_or_else(|e| e.into_inner());
                 let (reason, message, stats) =
                     st.finished.take().expect("the finished event was recorded");
@@ -494,19 +539,34 @@ impl ServerEngine for LaneEngine {
             return Err(Cx::new(Kind::Server, message));
         }
         let bytes = self.tok.0.decode_alloc(strip_trailing_eos(&tokens, eos_id));
-        let (content, reasoning) = if thinking {
-            match find_subslice(&bytes, template::constants::THINK_END) {
-                Some(pos) => {
-                    let mut content = bytes[pos + template::constants::THINK_END.len()..].to_vec();
-                    if content.first() == Some(&b'\n') {
-                        content.remove(0);
-                    }
-                    (content, bytes[..pos].to_vec())
-                }
-                None => (Vec::new(), bytes),
-            }
+        let (content, reasoning, tool_calls) = if let Some(t) = &tools {
+            let parsed = tf_tools::parse(&bytes, thinking, t, &tool_ids);
+            let calls = parsed
+                .calls
+                .iter()
+                .map(|c| ToolCall {
+                    id: c.id.clone(),
+                    name: c.name.clone(),
+                    arguments: c.arguments(),
+                })
+                .collect();
+            (parsed.content, parsed.reasoning, calls)
         } else {
-            (bytes, Vec::new())
+            let (content, reasoning) = if thinking {
+                match find_subslice(&bytes, template::constants::THINK_END) {
+                    Some(pos) => {
+                        let mut content = bytes[pos + template::constants::THINK_END.len()..].to_vec();
+                        if content.first() == Some(&b'\n') {
+                            content.remove(0);
+                        }
+                        (content, bytes[..pos].to_vec())
+                    }
+                    None => (Vec::new(), bytes),
+                }
+            } else {
+                (bytes, Vec::new())
+            };
+            (content, reasoning, Vec::new())
         };
         let finish_reason = match reason {
             api::Reason::Length => "length",
@@ -641,6 +701,7 @@ impl ServerEngine for LaneEngine {
             accepted: stats.accepted,
             rounds: stats.rounds,
             depths,
+            tool_calls,
         })
     }
 }
@@ -1171,6 +1232,7 @@ mod tests {
             match d {
                 Delta::Reasoning(b) => reasoning.extend_from_slice(&b),
                 Delta::Content(b) => content.extend_from_slice(&b),
+                Delta::ToolCall { .. } | Delta::Arguments { .. } => {}
             }
         }
         (reasoning, content)
