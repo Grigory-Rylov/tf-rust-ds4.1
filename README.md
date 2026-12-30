@@ -87,6 +87,7 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 | `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
 | `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = checkpoint `dspark_block_size`; 1..=dspark_block overrides the draft block width |
 | `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit; 2 = also the per-phase round/prefill timers (CUDA events, eager rounds: graphs off) |
+| `TF_EXL3_DECODE` | fused | `fused` = routed()'s fused decode (decode_prep + grouped_cp_kernel x2, PDL); `old` = the six-launch path (group, rot_in, grouped_kernel gate/up, gateup_epilogue, grouped_kernel down, down_combine) — same bits, measured slower (see Measurements) |
 
 `TF_DS_GRAPHS` and `TF_DS_L2_PREFETCH` are on by default (the served Zig stack runs both on).
 
@@ -151,6 +152,11 @@ Prefill has the same shape (moe 48%, attn ~19%). The MoE/p2b trellis decode domi
 with concurrency; `gather_a + gather_m` (NCCL all-gather) is 9-12% of the round. `NCCL_PROTO`
 sweep on 2 ranks: Simple 51.9 system tok/s at C=4, LL128 51.2 (parity), LL 46.0 (worse) —
 `Simple` stays the default (`PROTO`/`ALGO` knobs in the switch script).
+
+`TF_EXL3_DECODE=old` (the six-launch path with `grouped_kernel<2, 8, 4, 1, 2, 10>` + epilogues,
+the same kernel family Zig carries) is bit-identical to fused (greedy response byte-identical) but
+slower: C=1 system 33.7 vs 34.7 tok/s, ITL 20.0 vs 19.1 ms; C=4 system 50.6 vs 51.9, ITL 58.7 vs
+57.4 ms. Fused stays the default.
 
 ## Known limitations
 
