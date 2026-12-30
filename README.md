@@ -1,0 +1,135 @@
+# ds41-rust — TensorFold DeepSeek-V4.1 engine in Rust
+
+Rust port of the TensorFold DeepSeek-V4.1-Flash engine (EXL3 mul1 weights, TP=2 on two
+DGX Spark GB10 nodes). Behavior, wire format and environment knobs follow the Zig engine
+(`ref/` holds the reference Zig sources); the crate layout is idiomatic Rust by domain.
+
+Status: runs on the two Sparks — rank 0 `serve` on 213:8889, rank 1 `follow` on 214 — answers
+OpenAI-compatible `/v1/chat/completions` (streaming and non-streaming) and passes the
+`bench-real-prefill.sh` prefill/decode benchmark.
+
+Not in this build (refused with a named error, not a silent panic):
+world 4 / 2D split, RDMA gather rings, `TF_DS_WAVES`, neighbor RDMA.
+
+## Workspace
+
+| crate | role |
+|---|---|
+| `tf-config` | checkpoint `config.json` → `Config`; `EngineConfig` (defaults, validation, env overrides) |
+| `tf-engine-host` | model host: weights, CUDA drivers/kernels, lanes (round loop, prompt, draft, vision), prepare |
+| `tf-lanes` | lane engine host core: streams, drafting, prompt cache, grammar, recall |
+| `tf-lane-host` | lane core served to HTTP threads (engine API) |
+| `tf-server` | HTTP/1.1 transport, OpenAI routes, SSE streaming, metrics |
+| `tf-template` | chat encoding (DeepSeek-V4.1 messages → prompt text) |
+| `tf-tokenizer` | tokenizer |
+| `tf-sampling` | keyed host sampler |
+| `tf-tools` | reply parser: reasoning/content split and DSML tool calls (whole and streamed) |
+| `tf-json` | Python-compatible JSON (ordered objects, big ints, WTF-8) |
+| `tf-safetensors` | safetensors header index |
+| `tf-engram` | Engram host core |
+| `tf-kernels` | CUDA fatbins built by `build.rs` (nvcc) and embedded |
+| `tf-native` | the binary: `prepare`, `serve`, `follow` |
+
+## Build and test
+
+```bash
+cargo build --release --offline          # vendored crates
+cargo test --workspace --offline         # ~1000 tests
+```
+
+The release binary is `target/release/tensorfold-native`.
+
+## Run
+
+```bash
+# rank cache (+ optional kernel kit from the Zig kit directory)
+tensorfold-native prepare MODEL --out DATA/rank-cache --rank 0 --world 2
+tensorfold-native prepare MODEL --out DATA/rank-cache --rank 1 --world 2
+
+# rank 0 (213)
+TF_TP_MASTER=10.100.80.1 TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=0 \
+TF_DS_RANK_CACHE=DATA/rank-cache TF_DS_KIT=DATA/kit \
+TF_DS_ENGRAM=/home/g/engram-1214 TF_DS_TOKEN_MAP=MODEL/engram/dsv41_token_map.json \
+tensorfold-native serve MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 \
+  --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 \
+  --parallel 4 --prompt-cache-gib 64
+
+# rank 1 (214)
+TF_TP_MASTER=10.100.80.1 TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=1 \
+TF_DS_RANK_CACHE=DATA/rank-cache TF_DS_KIT=DATA/kit ... \
+tensorfold-native follow MODEL DATA/kit --context 524288 --pool 524288 --streams 4
+```
+
+NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
+`NCCL_SOCKET_IFNAME`, `NCCL_IB_HCA`, `NCCL_IB_GID_INDEX`, `NCCL_PROTO`, ... for RoCE.
+
+### `serve` flags
+
+`--host`, `--port`, `--name`, `--api-key`, `--api-key-file`, `--context`, `--max-tokens`,
+`--temperature`, `--top-p`, `--top-k`, `--min-p`, `--thinking`/`--no-thinking`,
+`--no-drafts`, `--parallel N` (1..32), `--keep-warm SECONDS`, `--prompt-cache-gib G`,
+`--device N`.
+
+### Environment (`EngineConfig`)
+
+| variable | default | meaning |
+|---|---|---|
+| `TF_TP_WORLD` | 2 | only 2 is supported |
+| `TF_TP_RANK` | 0 | 0 = serve, 1 = follow |
+| `TF_TP_MASTER`, `TF_TP_PORT` | — | link bootstrap |
+| `TF_DS_RANK_CACHE`, `TF_DS_KIT` | — | prepared rank cache and kernel kit |
+| `TF_DS_ENGRAM`, `TF_DS_TOKEN_MAP` | — | Engram tables and token map |
+| `TF_DS_GRAPHS` | 1 | rounds' stretches as CUDA graphs (`=0` off) |
+| `TF_DS_L2_PREFETCH` | 1 | paced L2 prefetch on its own stream (`=0` off) |
+| `TF_DS_HC_SIDE` | 0 | mHC side stream |
+| `TF_DS_ENGRAM_AIO` | 0 | Engram reads by Linux AIO |
+| `TF_DS_ROUND_ROWS`, `TF_DS_STREAMS`, `TF_DS_WINDOW` | 16, 4, — | round/stream/pool sizing |
+| `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
+| `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = checkpoint `dspark_block_size`; 1..=dspark_block overrides the draft block width |
+
+`TF_DS_GRAPHS` and `TF_DS_L2_PREFETCH` are on by default (the served Zig stack runs both on).
+
+## Scripts
+
+- `scripts/ds41-switch.sh` — stops Zig on :8888, starts the Rust engine on :8889, runs the smoke
+  test and the bench, stops Rust and **always** restores Zig (EXIT/INT/TERM trap, watchdog,
+  waits for the Rust process to exit and SIGKILLs it, 3 start attempts).
+  Knobs: `MODE=prefill|8k`, `GRAPHS`, `PREFETCH`, `PROMPT_CACHE_GIB`, `DSPARK_WIDTH`,
+  `DEPTHS`, `RUNS`, `DECODE_TOKENS`, `WATCHDOG_SECS`, `BENCH_TIMEOUT`.
+- `scripts/RUN-ON-SPARKS.md` — how an agent that does not run on 213 drives the switch.
+- `scripts/bench-8k.py` — 8k-token prefill + 512-token decode bench against `:8889`.
+- `scripts/bench-zig.sh` — the same `bench-real-prefill.sh` against Zig on :8888.
+
+## Measurements
+
+`bench-real-prefill.sh` (DEPTHS=40000,150000,200000, RUNS=3, DECODE_TOKENS=2048, DECODE_RUNS=3,
+engine timings, cold prefill), Rust with graphs + L2 prefetch + 64 GiB prompt cache:
+
+| depth | prefill tok/s | decode tok/s | TTFT | MTP accept |
+|---|---|---|---|---|
+| 40k | 2269.7 | 51.6 | 17.4 s | 55.7% |
+| 150k | 2209.8 | 57.1 | 67.1 s | 60.4% |
+| 200k | 2171.7 | 75.3 | 91.3 s | 76.0% |
+
+Zig on the same bench: 2575.1 / 2313.0 tok/s prefill at 40k / 200k, 50.8 / 61.5 tok/s decode.
+Rust is ~10-13% slower on prefill and comparable on decode; per-request parallelism saturates
+earlier than Zig (C=4: 47.0 vs 79.2 tok/s system).
+
+`bench-8k.py` (7974 prompt, 512 generated, k=5): prefill 2052.7 tok/s, decode 47.8 tok/s,
+speculative rounds=295 drafted=396 accepted=217 (55%), 1.74 tokens/round.
+
+## Known limitations
+
+- **AOT kit variant coverage.** The Triton kernel variants come from the Zig-built kit
+  (`aot.json`); Triton sources are not in this repo. A launch shape the kit did not capture
+  fails with `no captured Triton variant of <kernel> for this launch`. With the current kit
+  `TF_DSV41_DSPARK_WIDTH=2/4` fails on `_hc_mix_part` (posted RB=2 missing), `=3` fails on
+  `_rowmm_parts` (N=128 RB=3 missing); only the checkpoint default 5 works, and a 3-stream
+  draft pass (rows=15, N=128 RB=15) is likewise not in the kit.
+- **DSML tool calls are not parsed by `tf-server`.** `tf-tools` implements the DSML parser
+  (whole and streamed), but the server does not wire it: DSML markup goes to the client raw
+  and tool parsing happens on the omp/Go side. This is a design decision, not a regression.
+- **Prompt cache** is host-side and budgeted by `--prompt-cache-gib` (64 GiB, as Zig);
+  no disk tier is wired (`--learn`/`--prompt-cache-disk` from Zig are not exposed by the CLI).
+- **Graphs** are piecewise: stretches cut before each Engram layer (the round's Engram reads
+  happen on the host between stretches); draft passes are captured separately.
