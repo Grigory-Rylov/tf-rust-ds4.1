@@ -86,6 +86,7 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 | `TF_DS_ROUND_ROWS`, `TF_DS_STREAMS`, `TF_DS_WINDOW` | 16, 4, — | round/stream/pool sizing |
 | `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
 | `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = checkpoint `dspark_block_size`; 1..=dspark_block overrides the draft block width |
+| `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit |
 
 `TF_DS_GRAPHS` and `TF_DS_L2_PREFETCH` are on by default (the served Zig stack runs both on).
 
@@ -94,8 +95,9 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 - `scripts/ds41-switch.sh` — stops Zig on :8888, starts the Rust engine on :8889, runs the smoke
   test and the bench, stops Rust and **always** restores Zig (EXIT/INT/TERM trap, watchdog,
   waits for the Rust process to exit and SIGKILLs it, 3 start attempts).
-  Knobs: `MODE=prefill|8k`, `GRAPHS`, `PREFETCH`, `PROMPT_CACHE_GIB`, `DSPARK_WIDTH`,
-  `DEPTHS`, `RUNS`, `DECODE_TOKENS`, `WATCHDOG_SECS`, `BENCH_TIMEOUT`.
+  Knobs: `MODE=prefill|8k|parallel`, `GRAPHS`, `PREFETCH`, `PROMPT_CACHE_GIB`, `DSPARK_WIDTH`,
+  `ROUND_ROWS`, `PROFILE`, `CONCURRENCY`, `PMAX`, `PRUNS`, `DEPTHS`, `RUNS`, `DECODE_TOKENS`,
+  `WATCHDOG_SECS`, `BENCH_TIMEOUT`, `PBENCH_TIMEOUT`.
 - `scripts/RUN-ON-SPARKS.md` — how an agent that does not run on 213 drives the switch.
 - `scripts/bench-8k.py` — 8k-token prefill + 512-token decode bench against `:8889`.
 - `scripts/bench-zig.sh` — the same `bench-real-prefill.sh` against Zig on :8888.
@@ -117,6 +119,21 @@ earlier than Zig (C=4: 47.0 vs 79.2 tok/s system).
 
 `bench-8k.py` (7974 prompt, 512 generated, k=5): prefill 2052.7 tok/s, decode 47.8 tok/s,
 speculative rounds=295 drafted=396 accepted=217 (55%), 1.74 tokens/round.
+
+`bench-parallel-decode.py` (chunk depth 10000, MAX_TOKENS=512, PRUNS=2), after the server stopped
+serializing requests (Engine::complete is `&self`, metrics behind a mutex):
+
+| concurrency | system tok/s | decode tok/s | per-user | TTFT p50/p95 | ITL p50/p95 | MTP |
+|---|---|---|---|---|---|---|
+| 1 | 34.7 | 52.4 | 34.8 | 5.0 / 5.1 s | 19.1 / 20.4 ms | 64% |
+| 2 | 44.3 | 60.5 | 22.8 | 5.2 / 8.9 s | 35.0 / 37.2 ms | 70% |
+| 4 | 51.9 | 73.8 | 13.5 | 10.3 / 18.3 s | 57.4 / 65.6 ms | 74% |
+
+Before the fix the connection held the server mutex for the whole request: C=4 system 47.0 tok/s
+(eff 0.27), TTFT p50 121.7 s. `TF_DS_PROFILE=1` shows where the step time goes (C=4): round forward
+54.6 ms/round (31.9 ms at C=1, 2.4 -> 7.4 rows/round), draft pass 6.3 ms, send/logits/sample
+< 0.2 ms/round, prefill 4030 ms/request at C=4 (2602 ms at C=1, shared with decode rounds).
+The forward is the wall and is sublinear in rows: the trellis decode is ALU-bound, not the queue.
 
 ## Known limitations
 
