@@ -310,23 +310,36 @@ fn json_i64(v: &tf_json::Value) -> Option<i64> {
     }
 }
 
-/// Applies `TF_DSV41_DSPARK_WIDTH`: 0 or unset keeps the checkpoint's `dspark_block_size`, 1..=dspark_block
-/// overrides the DSpark block width (the draft tokens a pass proposes).
+/// The DSpark block width served when `TF_DSV41_DSPARK_WIDTH` is unset: 3 beat the checkpoint's 5 on both
+/// C=1 (37.8 vs 35.4 system tok/s, 58.9 vs 53.5 decode, MTP 71 vs 65%) and C=4 (75.2 vs 74.3 decode, MTP 80 vs
+/// 79%); 2 and 4 lost. Capped at the checkpoint's `dspark_block_size`.
+const DEFAULT_DSPARK_WIDTH: u32 = 3;
+
+/// Applies `TF_DSV41_DSPARK_WIDTH`: 0 or unset serves `DEFAULT_DSPARK_WIDTH` (capped at the checkpoint's
+/// `dspark_block_size`), 1..=dspark_block overrides the DSpark block width (the draft tokens a pass proposes).
 fn apply_dspark_width(cfg: &mut Config, raw: Option<&str>) -> Result<(), EngineError> {
-    let Some(raw) = raw else {
-        return Ok(());
+    let explicit = match raw {
+        None => None,
+        Some(raw) => match environment::parse("TF_DSV41_DSPARK_WIDTH", Some(raw))
+            .map_err(|_| EngineError::BadDsparkWidth)?
+        {
+            Some(w) if w > 0 => Some(u32::try_from(w).map_err(|_| EngineError::BadDsparkWidth)?),
+            _ => None,
+        },
     };
-    let width = environment::parse("TF_DSV41_DSPARK_WIDTH", Some(raw))
-        .map_err(|_| EngineError::BadDsparkWidth)?
-        .unwrap_or(0) as u32;
-    if width == 0 {
-        return Ok(());
+    let width = match explicit {
+        Some(w) => {
+            if w > cfg.dspark_block {
+                return Err(EngineError::BadDsparkWidth);
+            }
+            w
+        }
+        None => DEFAULT_DSPARK_WIDTH.min(cfg.dspark_block),
+    };
+    if width != cfg.dspark_block {
+        cfg.dspark_block = width;
+        eprintln!("dspark: block width {width} (TF_DSV41_DSPARK_WIDTH={raw:?})");
     }
-    if width > cfg.dspark_block {
-        return Err(EngineError::BadDsparkWidth);
-    }
-    cfg.dspark_block = width;
-    eprintln!("dspark: block width overridden to {width} (TF_DSV41_DSPARK_WIDTH)");
     Ok(())
 }
 
@@ -1569,9 +1582,13 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(cfg.dspark_block, 5);
         apply_dspark_width(&mut cfg, None).unwrap();
-        assert_eq!(cfg.dspark_block, 5);
+        assert_eq!(cfg.dspark_block, DEFAULT_DSPARK_WIDTH);
+
+        let mut cfg = Config::default();
         apply_dspark_width(&mut cfg, Some("0")).unwrap();
-        assert_eq!(cfg.dspark_block, 5);
+        assert_eq!(cfg.dspark_block, DEFAULT_DSPARK_WIDTH);
+
+        let mut cfg = Config::default();
         assert!(matches!(
             apply_dspark_width(&mut cfg, Some("6")),
             Err(EngineError::BadDsparkWidth)
@@ -1580,7 +1597,17 @@ mod tests {
             apply_dspark_width(&mut cfg, Some("x")),
             Err(EngineError::BadDsparkWidth)
         ));
-        apply_dspark_width(&mut cfg, Some("3")).unwrap();
-        assert_eq!(cfg.dspark_block, 3);
+        assert_eq!(cfg.dspark_block, 5);
+
+        let mut cfg = Config::default();
+        apply_dspark_width(&mut cfg, Some("5")).unwrap();
+        assert_eq!(cfg.dspark_block, 5);
+        apply_dspark_width(&mut cfg, Some("2")).unwrap();
+        assert_eq!(cfg.dspark_block, 2);
+
+        let mut small = Config::default();
+        small.dspark_block = 2;
+        apply_dspark_width(&mut small, None).unwrap();
+        assert_eq!(small.dspark_block, 2);
     }
 }

@@ -48,7 +48,7 @@ NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCC
 GRAPHS="${GRAPHS:-1}"            # TF_DS_GRAPHS (piecewise stretches cut before each Engram layer)
 PREFETCH="${PREFETCH:-1}"        # TF_DS_L2_PREFETCH (paced L2 prefetch on its own stream)
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-64}"  # like zig (--prompt-cache-gib 64)
-DSPARK_WIDTH="${DSPARK_WIDTH:-0}"           # TF_DSV41_DSPARK_WIDTH: 0 = checkpoint default (5), 1..=5
+DSPARK_WIDTH="${DSPARK_WIDTH:-0}"           # TF_DSV41_DSPARK_WIDTH: 0 = default 3, 1..=5 overrides
 ROUND_ROWS="${ROUND_ROWS:-}"                # TF_DS_ROUND_ROWS (16..64): a shared round's rows (4 streams x 6 = 24 -> 32)
 PROFILE="${PROFILE:-0}"                     # TF_DS_PROFILE=1: per-round forward/send/logits/sample, draft pass and prefill ms (printed on exit)
 DECODE="${DECODE:-fused}"                   # TF_EXL3_DECODE: fused (grouped_cp_kernel) or old (grouped_kernel + epilogues)

@@ -86,7 +86,7 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 | `TF_DS_ENGRAM_AIO` | 1 | Engram reads by Linux AIO (measured +2-4%; `0` disables) |
 | `TF_DS_ROUND_ROWS`, `TF_DS_STREAMS`, `TF_DS_WINDOW` | 16, 4, — | round/stream/pool sizing |
 | `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
-| `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = checkpoint `dspark_block_size`; 1..=dspark_block overrides the draft block width |
+| `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = default width 3 (capped at the checkpoint's `dspark_block_size`); 1..=dspark_block overrides |
 | `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit; 2 = also the per-phase round/prefill timers (CUDA events, eager rounds: graphs off) |
 | `TF_EXL3_DECODE` | fused | `fused` = routed()'s fused decode (decode_prep + grouped_cp_kernel x2, PDL); `old` = the six-launch path (group, rot_in, grouped_kernel gate/up, gateup_epilogue, grouped_kernel down, down_combine) — same bits, measured slower (see Measurements) |
 
@@ -190,12 +190,20 @@ Other knob experiments (C=1 / C=4, same bench):
   (S=2: C=1 35.4/54.1, C=4 52.5/74.9; S=4: C=1 35.9/55.1, C=4 52.4/74.9 vs S=3 35.5/54.6 and
   52.5/74.7). The ring depth is not the limit; S=3 stays. (Rebuilt cubins are bit-identical in
   SASS to the kit's; the variant knobs remain for future kernel experiments.)
-- DSpark block width (`TF_DSV41_DSPARK_WIDTH`, default 5): the kit was completed with the variants
-  the draft pass needs for every block width (211 kernels on both ranks): `_rowmm_parts` N=128
-  RB=1..16 (BN=16 for rows 1..6, BN=8 for rows 7..16; the draft gate launches with rows =
-  streams * width) and `_hc_mix_part` RB=1,2,3,4,8. W=3 at C=1: system 35.1 / decode 53.3 /
-  ITL 18.8 ms / MTP 66% — parity with the default W=5 (35.5 / 54.6 / 18.3 / 67%). W=2/3/4 at
-  C=1/C=4 are ready to run; default stays 5.
+- DSpark block width (`TF_DSV41_DSPARK_WIDTH`, default **3**): the kit was completed with the
+  variants the draft pass needs for every block width (211 kernels on both ranks): `_rowmm_parts`
+  N=128 RB=1..16 (BN=16 for rows 1..6, BN=8 for rows 7..16; the draft gate launches with
+  rows = streams * width) and `_hc_mix_part` RB=1,2,3,4,8. Sweep (parallel bench, max_tokens 512):
+
+  | width | C=1 system/decode, ITL, MTP | C=4 system/decode, ITL, MTP |
+  |---|---|---|
+  | 5 (checkpoint) | 35.4 / 53.5, 18.7 ms, 65% | 52.4 / 74.3, 54.1 ms, 79% |
+  | **3** | **37.8 / 58.9, 17.0 ms, 71%** | **52.7 / 75.2, 54.0 ms, 80%** |
+  | 4 | 36.1 / 54.8, 18.3 ms, 66% | 52.5 / 74.4, 57.0 ms, 78% |
+  | 2 | 22.9 / 34.1, 29.4 ms, 74% | 31.8 / 68.1, 60.6 ms, 80% |
+
+  Width 3 wins on both levels (+7% system, +10% decode at C=1; +1% decode at C=4) — the default;
+  `TF_DSV41_DSPARK_WIDTH=0` serves the same default, `1..=dspark_block` overrides.
 
 ## Known limitations
 
@@ -213,5 +221,10 @@ Other knob experiments (C=1 / C=4, same bench):
   (`single_tool_call`) is not enforced yet.
 - **Prompt cache** is host-side and budgeted by `--prompt-cache-gib` (64 GiB, as Zig);
   no disk tier is wired (`--learn`/`--prompt-cache-disk` from Zig are not exposed by the CLI).
+- **Images (lane vision).** The ViT tower runs in-process on rank 0 (no Python vision server;
+  Pillow is spawned only for non-PNG formats). `image_url` parts must be `data:...;base64` URLs;
+  each image's placeholder token expands to its prepared span, and the prompt cache keys each
+  image's span by its payload digest. The kit needs `vision/torch_fmha_sm120.cubin` and
+  `vision/gate_bias_vl.safetensors`.
 - **Graphs** are piecewise: stretches cut before each Engram layer (the round's Engram reads
   happen on the host between stretches); draft passes are captured separately.
