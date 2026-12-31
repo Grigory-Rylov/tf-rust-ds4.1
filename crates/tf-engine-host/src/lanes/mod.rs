@@ -814,8 +814,9 @@ impl Lanes {
                 n: n as u32,
                 replay: f.replay as u64,
             })?;
-            // SAFETY: `seqs[f.slot]` is not resized while the pass runs; it has at least `start + n` entries.
-            let seq = unsafe { std::slice::from_raw_parts(seq_ptr, start + n) };
+            // SAFETY: `seqs[f.slot]` is not resized while the pass runs; it has `len` entries (the prompt's ids, the
+            // next chunk's Engram read-ahead included).
+            let seq = unsafe { std::slice::from_raw_parts(seq_ptr, len) };
             let head = self
                 .model_mut()
                 .ok_or_else(|| Box::new(LanesError::NoStream) as BoxError)?

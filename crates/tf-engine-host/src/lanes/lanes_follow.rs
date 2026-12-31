@@ -139,7 +139,7 @@ fn follow_loop(
                     return Err(FollowError::BadChunk);
                 }
                 if let Err(e) = mm.fill_chunk(
-                    &seqs[*slot][..start + n],
+                    &seqs[*slot][..],
                     seqs[*slot].len(),
                     start,
                     n,

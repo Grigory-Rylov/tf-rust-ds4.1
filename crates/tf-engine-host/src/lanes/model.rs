@@ -1111,7 +1111,8 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// The prompt's chunk of n rows from position `start` (seq: the stream's ids through the chunk's end) through
+    /// The prompt's chunk of n rows from position `start` (seq: the stream's ids; at least through the chunk's end and,
+    /// when another chunk follows, through the next chunk's end: the Engram read-ahead hashes its n-grams) through
     /// every layer with the served bounded replay. True when it reached the head.
     pub fn fill_chunk(
         &mut self,
@@ -1121,10 +1122,11 @@ impl<'a> Model<'a> {
         n: usize,
         replay: usize,
     ) -> Result<bool, EngineError> {
-        if total < start + n {
+        let next_end = start + n + total.saturating_sub(start + n).min(CHUNK_ROWS);
+        if total < start + n || seq.len() < next_end {
             return Err(EngineError::BadChunk);
         }
-        match model_plan::fill_chunk_kind(seq.len(), start, n, false) {
+        match model_plan::fill_chunk_kind(start + n, start, n, false) {
             Ok(model_plan::FillKind::Single) => {}
             Ok(model_plan::FillKind::Pair) => return Err(EngineError::UnsupportedFillPair),
             Err(e) => return Err(plan_err(e)),
