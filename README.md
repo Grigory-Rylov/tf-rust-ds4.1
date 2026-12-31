@@ -99,6 +99,7 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
   waits for the Rust process to exit and SIGKILLs it, 3 start attempts).
   Knobs: `MODE=prefill|8k|parallel`, `GRAPHS`, `PREFETCH`, `PROMPT_CACHE_GIB`, `DSPARK_WIDTH`,
   `ROUND_ROWS`, `PROFILE`, `CONCURRENCY`, `PMAX`, `PRUNS`, `DEPTHS`, `RUNS`, `DECODE_TOKENS`,
+  `PASS_ROWS`, `PASS_FROM`, `PF_DENSE`, `PF_DENSE_FP8`, `GM_V2`, `GM_V3`, `FIX_K`,
   `WATCHDOG_SECS`, `BENCH_TIMEOUT`, `PBENCH_TIMEOUT`.
 - `scripts/RUN-ON-SPARKS.md` — how an agent that does not run on 213 drives the switch.
 - `scripts/bench-8k.py` — 8k-token prefill + 512-token decode bench against `:8889`.
@@ -119,7 +120,28 @@ engine timings, cold prefill), Rust with graphs + L2 prefetch + 64 GiB prompt ca
 4 GiB available per rank.)
 
 Zig on the same bench: 2575.1 / 2313.0 tok/s prefill at 40k / 200k, 50.8 / 61.5 tok/s decode.
-Rust is ~10-13% slower on prefill and comparable on decode.
+
+### After the Zig prefill ports (31.12)
+
+`TF_DSV41_PF_DENSE=fused` (+ FP8 QMMA path, K2 10/12) and the x3gm prompt MoE (v2/v3, the served
+env's `GM_V2=1`, `GM_V3=1`) are ported from the served Zig tree (`/home/g/ds41-served-src/zig`):
+
+| 40k prefill (`bench-real-prefill.sh`, RUNS=1, W=5) | tok/s | TTFT |
+|---|---|---|
+| before (graphs, prefetch, 64 GiB cache) | 2274.6 | 17.47 s |
+| + pfdense fused (`0e806cb`) | 2395.8 (+5.3%) | 16.59 s |
+| + x3gm v2/v3 (`9096541`) | **2638.1** (+16.0%) | **15.04 s** |
+| live Zig (`tf-83b5b7f`, same day) | 2531 engine / 2611.5 client | 15.17 s |
+
+`bench-parallel-decode.py` (PMAX=512, PRUNS=2, W=5, PF_DENSE=fused, GM_V2=1, GM_V3=1):
+
+| concurrency | system tok/s | decode tok/s | TTFT p50 | ITL p50/p95 | MTP |
+|---|---|---|---|---|---|
+| 1 | 36.6 | 54.1 | 4.5 s | 18.5 / 19.0 ms | 66% |
+| 4 | 54.4 | 77.8 | 9.4 s | 50.9 / 64.4 ms | 81% |
+
+The Rust engine now beats the live Zig engine on 40k prefill (+4.2% engine, TTFT −0.13 s) and is
+within ~25% of it on C=4 decode (x3ld/x3ld_epi and the other decode features are the remaining gap).
 
 `bench-8k.py` (7974 prompt, 512 generated, k=5): prefill 2052.7 tok/s, decode 47.8 tok/s,
 speculative rounds=295 drafted=396 accepted=217 (55%), 1.74 tokens/round.
