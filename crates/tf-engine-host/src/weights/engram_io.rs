@@ -604,6 +604,20 @@ pub struct Pool {
     handles: Vec<std::thread::JoinHandle<()>>,
 }
 
+impl Drop for Pool {
+    /// Signal the workers to stop, then join all of them.
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.stop = true;
+        }
+        self.shared.cond.notify_all();
+        for h in self.handles.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
 impl Pool {
     pub fn init(threads: usize) -> Result<Pool, EngramIoError> {
         let shared = Arc::new(Shared {
@@ -639,14 +653,7 @@ impl Pool {
 
     /// Signal the workers to stop, then join all of them.
     pub fn deinit(self) {
-        {
-            let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.stop = true;
-        }
-        self.shared.cond.notify_all();
-        for h in self.handles {
-            let _ = h.join();
-        }
+        drop(self);
     }
 
     /// Rows `ids` of table `t` into `out_w` (`[ids.len, row_w]`) and `out_s` (`[ids.len, row_s]`);

@@ -362,6 +362,25 @@ fn vision_info(model_dir: &Path) -> (Option<u32>, bool) {
     (image_token, vision)
 }
 
+/// A prompt chunk's Engram read-ahead thread (the current chunk's next layer, or the next chunk's rows): joined on
+/// drop, so an early return never leaves a thread touching the host while `eh` is used or dropped.
+#[derive(Default)]
+struct AheadThread(Option<std::thread::JoinHandle<()>>);
+
+impl AheadThread {
+    fn join(&mut self) {
+        if let Some(t) = self.0.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Drop for AheadThread {
+    fn drop(&mut self) {
+        self.join();
+    }
+}
+
 fn read_kit(kit_dir: &Path, name: &str) -> Result<Vec<u8>, EngineError> {
     let path = kit_dir.join("cubins").join(name);
     let bytes = std::fs::read(&path)?;
@@ -908,9 +927,13 @@ impl<'a> Model<'a> {
     // -- the primitives (both ranks, in the same order) ----------------------------------------------------------
 
     /// A stream's prompt is about to fill pool slot `slot`, its compressed rows in its extent from position `base`.
-    /// Wait for the next chunk's Engram read-ahead, if one runs.
+    /// Wait for the next chunk's Engram read-ahead, if one runs (the rows it read stay ready for the chunk).
     pub fn join_ahead(&mut self) {
-        // The port's Engram reads are synchronous (no background read-ahead thread), so nothing to join.
+        if let Some(eh) = self.eh.as_mut() {
+            if let Some(t) = eh.ahead_thread.take() {
+                let _ = t.join();
+            }
+        }
     }
 
     /// A kept prompt state's own bytes: one slot's window ring of every layer and positional stores of every
@@ -1093,10 +1116,14 @@ impl<'a> Model<'a> {
     pub fn fill_chunk(
         &mut self,
         seq: &[i32],
+        total: usize,
         start: usize,
         n: usize,
         replay: usize,
     ) -> Result<bool, EngineError> {
+        if total < start + n {
+            return Err(EngineError::BadChunk);
+        }
         match model_plan::fill_chunk_kind(seq.len(), start, n, false) {
             Ok(model_plan::FillKind::Single) => {}
             Ok(model_plan::FillKind::Pair) => return Err(EngineError::UnsupportedFillPair),
@@ -1128,6 +1155,48 @@ impl<'a> Model<'a> {
         let mut floor: usize = 0;
         let mut kv_done: Option<usize> = None;
         let layers = self.cfg.layers as usize;
+        // The Engram read-ahead (the served build's): the chunk's first layer's rows (and the whole chunk's hashes)
+        // on a thread while this chunk's GPU layers run, the next Engram layer's once the first is applied, and the
+        // next chunk's rows (both layers) once the last Engram layer is applied. Joined before `eh` is touched again.
+        let mut ahead = AheadThread::default();
+        let ne = self.cfg.engram_layers.len().min(2);
+        let seq_key = seq.as_ptr() as usize;
+        let c_ptr: *const Config = &self.cfg as *const Config;
+        if let Some(eh) = self.eh.as_mut() {
+            let mut pending = eh.ahead_thread.take();
+            if eh.ahead_seq != seq_key {
+                if let Some(th) = pending.take() {
+                    let _ = th.join();
+                }
+                eh.ahead_ready = [false, false];
+                eh.ahead_start = usize::MAX;
+                eh.ahead_n = 0;
+                eh.ahead_seq = seq_key;
+            }
+            if let Some(th) = pending {
+                if eh.ahead_start == start && eh.ahead_n >= n {
+                    ahead.0 = Some(th);
+                } else {
+                    let _ = th.join();
+                    eh.ahead_ready = [false, false];
+                }
+            }
+            let whole = ahead.0.is_none()
+                && eh.ahead_start == start
+                && eh.ahead_n >= n
+                && eh.ahead_err.is_none()
+                && eh.ahead_ready[0]
+                && (ne < 2 || eh.ahead_ready[1]);
+            if ahead.0.is_none() && !whole {
+                eh.ahead_start = start;
+                eh.ahead_n = n;
+                eh.ahead_ready = [false, false];
+                eh.ahead_err = None;
+                eh.ahead_seq = seq_key;
+                let ids = seq[..start + n].to_vec();
+                ahead.0 = prompt::spawn_ahead(eh as *mut EngramHost, c_ptr, ids, start, n, Some(0));
+            }
+        }
         for li in 0..layers {
             if li == layers / 2 {
                 if !prompt::replay_cut(
@@ -1151,11 +1220,46 @@ impl<'a> Model<'a> {
                 kv_done = Some(li);
             }
             if eng.w.layers[li].engram_wkv.is_some() {
+                ahead.join();
                 let eh = self.eh.as_mut().ok_or(EngineError::NoEngramTables)?;
                 if let Some(err) = eh.ahead_err.take() {
                     return Err(err);
                 }
                 prompt::engram_apply(&eng, &mut self.ch, eh, li, seq)?;
+                let j = self.cfg.engram_layers[..ne]
+                    .iter()
+                    .position(|&x| x == li as u32);
+                if let Some(j) = j {
+                    if j + 1 < ne {
+                        if !eh.ahead_ready[j + 1] {
+                            let ids = seq[..start + n].to_vec();
+                            ahead.0 = prompt::spawn_ahead(
+                                eh as *mut EngramHost,
+                                c_ptr,
+                                ids,
+                                start,
+                                n,
+                                Some(j + 1),
+                            );
+                        }
+                    } else if total > start + n {
+                        let nn = (total - (start + n)).min(CHUNK_ROWS);
+                        eh.ahead_start = start + n;
+                        eh.ahead_n = nn;
+                        eh.ahead_ready = [false, false];
+                        eh.ahead_err = None;
+                        eh.ahead_seq = seq_key;
+                        let ids = seq[..start + n + nn].to_vec();
+                        eh.ahead_thread = prompt::spawn_ahead(
+                            eh as *mut EngramHost,
+                            c_ptr,
+                            ids,
+                            start + n,
+                            nn,
+                            None,
+                        );
+                    }
+                }
                 self.mark_phase(Phase::Engram)?;
             }
             if taps {
@@ -1456,18 +1560,15 @@ impl Drop for Model<'_> {
         if let Some(mut pg) = self.pgraphs.take() {
             pg.deinit();
         }
-        if let Some(eh) = self.eh.take() {
-            let EngramHost {
-                pool,
-                tables,
-                aio,
-                paio,
-                ..
-            } = eh;
-            drop(aio);
-            drop(paio);
-            drop(tables);
-            pool.deinit();
+        if let Some(mut eh) = self.eh.take() {
+            // join the read-ahead thread, then release the readers before the pool they read into
+            if let Some(t) = eh.ahead_thread.take() {
+                let _ = t.join();
+            }
+            eh.aio = None;
+            eh.paio = None;
+            // eh drops here: its tables, then the pool's workers (Pool::drop stops and joins them)
+            drop(eh);
         }
         self.arena.deinit();
     }

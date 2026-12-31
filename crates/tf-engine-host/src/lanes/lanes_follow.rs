@@ -138,7 +138,13 @@ fn follow_loop(
                 if start + n > seqs[*slot].len() {
                     return Err(FollowError::BadChunk);
                 }
-                if let Err(e) = mm.fill_chunk(&seqs[*slot][..start + n], start, n, replay as usize) {
+                if let Err(e) = mm.fill_chunk(
+                    &seqs[*slot][..start + n],
+                    seqs[*slot].len(),
+                    start,
+                    n,
+                    replay as usize,
+                ) {
                     refused(mm, &e)?;
                 }
             }

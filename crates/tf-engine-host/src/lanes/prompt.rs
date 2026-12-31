@@ -2341,6 +2341,10 @@ pub struct EngramHost {
     pub ahead_start: usize,
     pub ahead_n: usize,
     pub ahead_err: Option<EngineError>,
+    /// The sequence the ahead rows belong to (its first id's address): a different sequence never reuses them.
+    pub ahead_seq: usize,
+    /// The next chunk's read-ahead thread (`spawn_ahead`): joined by `join_ahead`/`fill_chunk` before `eh` is touched.
+    pub ahead_thread: Option<std::thread::JoinHandle<()>>,
     // a profile's prompt Engram split (ns summed, the stream synchronized at each cut): the rows ready on the host,
     // their upload, the projection, the quarters' exchange, the sum and gate
     pub p_rows: u64,
@@ -2416,6 +2420,8 @@ impl EngramHost {
             ahead_start: 0,
             ahead_n: 0,
             ahead_err: None,
+            ahead_seq: 0,
+            ahead_thread: None,
             p_rows: 0,
             p_upload: 0,
             p_mm: 0,
@@ -2424,6 +2430,48 @@ impl EngramHost {
             p_calls: 0,
         })
     }
+}
+
+impl Drop for EngramHost {
+    fn drop(&mut self) {
+        if let Some(t) = self.ahead_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Spawns a prompt chunk's Engram read-ahead on a thread (`engram_read_ahead` for layer `j`, or every layer's when
+/// `None`) while the caller's thread runs the GPU layers: the n-grams hashed, the rows read and decoded into
+/// `ahead_rows[j]`. `ids` is the sequence up to the chunk's end (the n-grams read the tokens before `start`).
+/// The caller joins the handle before touching `eh` again; `eh` and `c` outlive it (the handle is joined in
+/// `fill_chunk`, `join_ahead` and `EngramHost::drop`).
+pub fn spawn_ahead(
+    eh: *mut EngramHost,
+    c: *const Config,
+    ids: Vec<i32>,
+    start: usize,
+    n: usize,
+    j: Option<usize>,
+) -> Option<std::thread::JoinHandle<()>> {
+    struct Send2(*mut EngramHost, *const Config);
+    // SAFETY: the thread touches only `eh`'s ahead_* / hashes / paio fields, which the caller leaves alone until it
+    // joins; `c` is the model's immutable Config.
+    unsafe impl Send for Send2 {}
+    let p = Send2(eh, c);
+    std::thread::Builder::new()
+        .name("engram-ahead".to_string())
+        .spawn(move || {
+            // capture the whole wrapper (so its `Send` applies), then split it
+            let p = p;
+            // SAFETY: see Send2; the caller joins before touching `eh` again.
+            let eh = unsafe { &mut *p.0 };
+            let c = unsafe { &*p.1 };
+            match j {
+                Some(j) => engram_read_ahead(eh, c, &ids, start, n, j),
+                None => engram_read_ahead_all(eh, c, &ids, start, n),
+            }
+        })
+        .ok()
 }
 
 /// A prompt chunk's Engram layer j rows ahead of its layer, on a thread of the caller's while the GPU runs the layers

@@ -819,7 +819,7 @@ impl Lanes {
             let head = self
                 .model_mut()
                 .ok_or_else(|| Box::new(LanesError::NoStream) as BoxError)?
-                .fill_chunk(seq, start, n, f.replay)
+                .fill_chunk(seq, len, start, n, f.replay)
                 .map_err(|e| Box::new(model_err(e)) as BoxError)?;
             f.head = head;
             f.start += n;
@@ -1135,6 +1135,10 @@ impl Lanes {
     }
 
     fn verify_impl(&mut self, windows: &[Window<'_>], out: &mut [Verified<'_>]) -> Res<()> {
+        // a prompt chunk's Engram read-ahead (the next chunk's rows) ends before a round touches the host tables
+        if let Some(m) = self.model_mut() {
+            m.join_ahead();
+        }
         if windows.len() > MAX_STREAMS {
             return err(LanesError::WindowTooWide);
         }
@@ -1308,6 +1312,9 @@ impl Lanes {
     }
 
     fn draft_impl(&mut self, requests: &[DraftRequest<'_>]) -> Res<()> {
+        if let Some(m) = self.model_mut() {
+            m.join_ahead();
+        }
         let (block, dr_n) = {
             let m = self.model().ok_or_else(|| Box::new(LanesError::NoDraftHead) as BoxError)?;
             match m.dr.as_ref() {
