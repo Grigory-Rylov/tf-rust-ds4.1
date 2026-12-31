@@ -111,9 +111,12 @@ engine timings, cold prefill), Rust with graphs + L2 prefetch + 64 GiB prompt ca
 
 | depth | prefill tok/s | decode tok/s | TTFT | MTP accept |
 |---|---|---|---|---|
-| 40k | 2269.7 | 51.6 | 17.4 s | 55.7% |
-| 150k | 2209.8 | 57.1 | 67.1 s | 60.4% |
-| 200k | 2171.7 | 75.3 | 91.3 s | 76.0% |
+| 40k | 2278.7 | 53.2 | 17.4 s | 54.9% |
+| 150k | 2216.4 | 56.9 | 66.9 s | 57.8% |
+| 200k | 2180.7 | 75.5 | 90.9 s | 72.6% |
+
+(measured on the packed per-rank Engram shards, prompt cache 64 GiB; memory: 116 GiB used /
+4 GiB available per rank.)
 
 Zig on the same bench: 2575.1 / 2313.0 tok/s prefill at 40k / 200k, 50.8 / 61.5 tok/s decode.
 Rust is ~10-13% slower on prefill and comparable on decode.
@@ -126,9 +129,12 @@ serializing requests (Engine::complete is `&self`, metrics behind a mutex):
 
 | concurrency | system tok/s | decode tok/s | per-user | TTFT p50/p95 | ITL p50/p95 | MTP |
 |---|---|---|---|---|---|---|
-| 1 | 34.7 | 52.4 | 34.8 | 5.0 / 5.1 s | 19.1 / 20.4 ms | 64% |
-| 2 | 44.3 | 60.5 | 22.8 | 5.2 / 8.9 s | 35.0 / 37.2 ms | 70% |
-| 4 | 51.9 | 73.8 | 13.5 | 10.3 / 18.3 s | 57.4 / 65.6 ms | 74% |
+| 1 | 35.5 | 53.5 | 35.6 | 4.9 / 4.9 s | 18.7 / 19.4 ms | 67% |
+| 4 | 53.5 | 77.2 | 14.2 | 9.9 / 18.0 s | 50.9 / 66.1 ms | 76% |
+
+(eff C4 = 0.38; memory 116 GiB used / 4 GiB available per rank; earlier rows with prompt cache 8 GiB
+were 34.7/52.4 and 51.9/73.8 — the packed Engram shards + 64 GiB prompt cache give +9% decode
+at both depths, prefill unchanged.)
 
 Before the fix the connection held the server mutex for the whole request: C=4 system 47.0 tok/s
 (eff 0.27), TTFT p50 121.7 s. `TF_DS_PROFILE=1` shows where the step time goes (C=4): round forward
