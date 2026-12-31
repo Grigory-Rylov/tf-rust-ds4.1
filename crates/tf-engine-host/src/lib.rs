@@ -59,6 +59,7 @@ pub use cuda::fmha;
 pub use cuda::fp8;
 pub use cuda::gate_forward;
 pub use cuda::greedy;
+pub use cuda::l2pf;
 pub use cuda::link;
 pub use cuda::longpf;
 pub use cuda::lookup;

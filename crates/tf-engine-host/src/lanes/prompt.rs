@@ -38,6 +38,7 @@ use crate::exl3_linear::{self, DType};
 use crate::exl3_prefill;
 use crate::idx_split;
 use crate::knob_types::PfDense;
+use crate::l2pf;
 use crate::ops::Ops;
 use crate::pfdense;
 use crate::tri::{self, Tri, TritonLaunch};
@@ -185,6 +186,11 @@ pub struct Engine<'a> {
     pub sampling: &'a dsv41_sampling::SamplingKernels<'a>,
     /// glue.cu's DSpark candidates and full-vocab Markov scoring (`dsv41_glue`).
     pub glue: &'a dsv41_sampling::GlueKernels<'a>,
+    /// l2pf.cu / l2pace.cu: the table-based L2 prefetch kernels (`TF_DSV41_L2PF`) and their settings.
+    pub l2pf: &'a l2pf::Kernels<'a>,
+    pub l2pf_settings: l2pf::Settings,
+    /// The device's SM count (`tfl2pf`'s grid cap).
+    pub sms: u32,
     pub ops: &'a Ops<'a>,
     pub exact: &'a Exact<'a>,
     /// TF_DSV41_PF_DENSE=fused's choices; None: the unpack + Triton `_gemm` path.

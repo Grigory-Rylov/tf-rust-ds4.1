@@ -33,6 +33,7 @@ use crate::exl3_experts;
 use crate::exl3_linear;
 use crate::exl3_prefill;
 use crate::knob_types::PfDense;
+use crate::l2pf;
 use crate::link::Link;
 use crate::model_host::AlignedImage;
 use crate::model_plan::{self, ModelPlanError};
@@ -429,6 +430,11 @@ pub struct Model<'a> {
     pub sampling: dsv41_sampling::SamplingKernels<'a>,
     /// glue.cu's DSpark candidates and full-vocab Markov scoring (`dsv41_glue`).
     pub glue: dsv41_sampling::GlueKernels<'a>,
+    /// l2pf.cu / l2pace.cu: the table-based L2 prefetch kernels and their settings (`TF_DSV41_L2PF`).
+    pub l2pf: l2pf::Kernels<'a>,
+    pub l2pf_settings: l2pf::Settings,
+    /// The device's SM count (`tfl2pf`'s grid cap).
+    pub sms: u32,
     pub streams: usize,
     pub round_ms: Vec<f64>,
     pub round_rows: usize,
@@ -461,7 +467,7 @@ pub struct Model<'a> {
     pub graphs: Option<round::Graphs<'a>>,
     pub pgraphs: Option<Box<draft::PassGraphs>>,
     pub dpool: Option<draft::Pool>,
-    pub dr: Option<Drafter>,
+    pub dr: Option<Drafter<'a>>,
     pub eh: Option<EngramHost>,
     pub host_pos: Vec<i64>,
     pub ids64: Vec<i64>,
@@ -636,6 +642,9 @@ impl<'a> Model<'a> {
         let x3ld = x3ld::Kernels::load(driver, optin, tf_kernels::X3LD, tf_kernels::X3LD_EPI)?;
         let x3ld_epi = serve_knobs::x3ld_epi(&environment::ProcessEnv)?;
         let x3ld_epi_pd = serve_knobs::x3ld_epi_pd(&environment::ProcessEnv)?;
+        // l2pf.cu / l2pace.cu: the table-based L2 prefetch (`TF_DSV41_L2PF`) and its per-site budgets/pace
+        let l2pf_kernels = l2pf::Kernels::load(driver, tf_kernels::L2PF, tf_kernels::L2PACE)?;
+        let l2pf_settings = serve_knobs::l2pf(&environment::ProcessEnv)?;
         // sampling.cu / glue.cu: the DSpark device chain, candidates and full-vocab Markov chain (symbols optional)
         let sampling = dsv41_sampling::SamplingKernels::load(driver, tf_kernels::SAMPLING);
         let glue = dsv41_sampling::GlueKernels::load(driver, tf_kernels::GLUE);
@@ -729,6 +738,9 @@ impl<'a> Model<'a> {
             x3ld_epi_pd,
             sampling: &sampling,
             glue: &glue,
+            l2pf: &l2pf_kernels,
+            l2pf_settings: l2pf_settings.clone(),
+            sms,
             ops: &ops,
             exact: &ex,
             pfd: pfd.as_ref(),
@@ -766,6 +778,9 @@ impl<'a> Model<'a> {
             x3ld_epi_pd,
             sampling: &sampling,
             glue: &glue,
+            l2pf: &l2pf_kernels,
+            l2pf_settings: l2pf_settings.clone(),
+            sms,
             ops: &ops,
             exact: &ex,
             pfd: pfd.as_ref(),
@@ -802,7 +817,8 @@ impl<'a> Model<'a> {
         if o.side {
             rd.use_side(&eng)?;
         }
-        if o.prefetch {
+        // the prefetch side stream serves the old TF_DS_L2_PREFETCH path and the new TF_DSV41_L2PF tables
+        if o.prefetch || l2pf_settings.mode == l2pf::Mode::Bulk {
             rd.use_prefetch(&eng)?;
         }
         let mut dpool = None;
@@ -887,9 +903,10 @@ impl<'a> Model<'a> {
         let host_pos = vec![0i64; CHUNK_ROWS];
         let ids64 = vec![0i64; CHUNK_ROWS];
         let logits = vec![0f32; round::MAX_ROWS * vocab];
-        // SAFETY: Round::init only stores references derived from `e.d` (the Driver outlives Model<'a>);
-        // extending the lifetime from the local borrow to 'a keeps those driver references valid.
+        // SAFETY: Round::init and Drafter::init only store references derived from `e.d` (the Driver outlives
+        // Model<'a>); extending the lifetime from the local borrow to 'a keeps those driver references valid.
         let rd: Round<'a> = unsafe { std::mem::transmute(rd) };
+        let dr: Option<Drafter<'a>> = unsafe { std::mem::transmute(dr) };
         let mut m = Model {
             d: driver,
             stream,
@@ -924,6 +941,9 @@ impl<'a> Model<'a> {
             x3ld_epi_pd,
             sampling,
             glue,
+            l2pf: l2pf_kernels,
+            l2pf_settings,
+            sms,
             ops,
             ex,
             t,
@@ -1009,6 +1029,9 @@ impl<'a> Model<'a> {
             x3ld_epi_pd: self.x3ld_epi_pd,
             sampling: &self.sampling,
             glue: &self.glue,
+            l2pf: &self.l2pf,
+            l2pf_settings: self.l2pf_settings.clone(),
+            sms: self.sms,
             ops: &self.ops,
             exact: &self.ex,
             pfd: self.pfd.as_ref(),

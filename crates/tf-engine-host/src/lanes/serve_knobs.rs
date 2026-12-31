@@ -398,6 +398,152 @@ pub fn x3ld_epi_pd<E: Env + ?Sized>(get: &E) -> Result<u32> {
     ))
 }
 
+/// TF_DSV41_L2PF (off | bulk; unset / 0: off): the table-based L2 prefetch (the served env sets 1) with its per-site
+/// budgets, pacing, delay and site knobs (`serve_knobs_apply.zig` + `l2pf.zig`'s settings). Off: the old
+/// TF_DS_L2_PREFETCH path alone.
+pub fn l2pf<E: Env + ?Sized>(get: &E) -> Result<crate::l2pf::Settings> {
+    use crate::l2pf::{Mode, Settings};
+    let mode = match env(environment::value_u32(
+        "TF_DSV41_L2PF",
+        raw(get, "TF_DSV41_L2PF").as_deref(),
+        0,
+    ))? {
+        0 => Mode::Off,
+        _ => Mode::Bulk,
+    };
+    let mut s = Settings {
+        mode,
+        ..Settings::default()
+    };
+    if mode == Mode::Off {
+        return Ok(s);
+    }
+    fn mib(v: f64) -> u64 {
+        ((v * 1024.0 * 1024.0).round() as u64) / 16 * 16
+    }
+    s.rows = env(environment::value_u32(
+        "TF_DSV41_L2PF_ROWS",
+        raw(get, "TF_DSV41_L2PF_ROWS").as_deref(),
+        s.rows,
+    ))?;
+    let mb = env(environment::value_f64(
+        "TF_DSV41_L2PF_MB",
+        raw(get, "TF_DSV41_L2PF_MB").as_deref(),
+        12.0,
+    ))?;
+    if mb > 0.0 {
+        s.budget = mib(mb);
+    }
+    let mb = env(environment::value_f64(
+        "TF_DSV41_L2PF_O_MB",
+        raw(get, "TF_DSV41_L2PF_O_MB").as_deref(),
+        0.0,
+    ))?;
+    if mb > 0.0 {
+        s.budget_o = mib(mb);
+    }
+    let mb = env(environment::value_f64(
+        "TF_DSV41_L2PF_F_MB",
+        raw(get, "TF_DSV41_L2PF_F_MB").as_deref(),
+        0.0,
+    ))?;
+    if mb > 0.0 {
+        s.budget_f = mib(mb);
+    }
+    let mb = env(environment::value_f64(
+        "TF_DSV41_L2PF_X_MB",
+        raw(get, "TF_DSV41_L2PF_X_MB").as_deref(),
+        0.0,
+    ))?;
+    if mb > 0.0 {
+        s.budget_x = mib(mb);
+    }
+    let mb = env(environment::value_f64(
+        "TF_DSV41_L2PF_HEAD_MB",
+        raw(get, "TF_DSV41_L2PF_HEAD_MB").as_deref(),
+        0.0,
+    ))?;
+    if mb > 0.0 {
+        s.budget_head = mib(mb);
+    }
+    let us = env(environment::value_f64(
+        "TF_DSV41_L2PF_DELAY_US",
+        raw(get, "TF_DSV41_L2PF_DELAY_US").as_deref(),
+        0.0,
+    ))?;
+    if us >= 0.0 {
+        s.delay_ns = (us * 1000.0).round() as u64;
+    }
+    let kb = env(environment::value_f64(
+        "TF_DSV41_L2PF_CHUNK_KB",
+        raw(get, "TF_DSV41_L2PF_CHUNK_KB").as_deref(),
+        32.0,
+    ))?;
+    if kb > 0.0 {
+        s.chunk = ((kb * 1024.0).round() as u64).clamp(1, u32::MAX as u64) as u32;
+    }
+    let gbps = env(environment::value_f64(
+        "TF_DSV41_L2PF_PACE_GBPS",
+        raw(get, "TF_DSV41_L2PF_PACE_GBPS").as_deref(),
+        150.0,
+    ))?;
+    if gbps > 0.0 {
+        s.pace_gbps = gbps;
+    }
+    let ctas = env(environment::value_f64(
+        "TF_DSV41_L2PF_PACE_CTAS",
+        raw(get, "TF_DSV41_L2PF_PACE_CTAS").as_deref(),
+        2.0,
+    ))?;
+    if ctas > 0.0 {
+        s.pace_ctas = (ctas.round() as u64).max(1) as usize;
+    }
+    s.site_mask = env(environment::value_u32(
+        "TF_DSV41_L2PF_SITE_MASK",
+        raw(get, "TF_DSV41_L2PF_SITE_MASK").as_deref(),
+        7,
+    ))? as u8;
+    s.ds_mask = env(environment::value_u32(
+        "TF_DSV41_DS_L2PF_MASK",
+        raw(get, "TF_DSV41_DS_L2PF_MASK").as_deref(),
+        8,
+    ))? as u8;
+    s.o_no_ix = env(environment::value_bool(
+        "TF_DSV41_L2PF_O_NO_IX",
+        raw(get, "TF_DSV41_L2PF_O_NO_IX").as_deref(),
+        false,
+    ))?;
+    s.f2 = env(environment::value_bool(
+        "TF_DSV41_L2PF_F2",
+        raw(get, "TF_DSV41_L2PF_F2").as_deref(),
+        false,
+    ))?;
+    s.skip_ix = env(environment::value_bool(
+        "TF_DSV41_L2PF_SKIP_IX",
+        raw(get, "TF_DSV41_L2PF_SKIP_IX").as_deref(),
+        true,
+    ))?;
+    s.x_reorder = env(environment::value_bool(
+        "TF_DSV41_L2PF_X_REORDER",
+        raw(get, "TF_DSV41_L2PF_X_REORDER").as_deref(),
+        true,
+    ))?;
+    s.engram_late = env(environment::value_bool(
+        "TF_DSV41_L2PF_ENGRAM_LATE",
+        raw(get, "TF_DSV41_L2PF_ENGRAM_LATE").as_deref(),
+        true,
+    ))?;
+    // the emitter's site lists: validated as the rules read them (the launches use SITE_MASK and DS_L2PF_MASK)
+    for name in [
+        "TF_DSV41_L2PF_SITES",
+        "TF_DSV41_L2PF_PACE_SITES",
+        "TF_DSV41_L2PF_AT",
+    ] {
+        env(environment::parse(name, raw(get, name).as_deref()))?;
+    }
+    Ok(s)
+}
+
 /// TF_DSV41_CUDA_FUSE_DEC (0 off, unset / 1 on).
 pub fn cuda_fuse_dec<E: Env + ?Sized>(get: &E) -> Result<bool> {
     env(environment::value_bool(
@@ -549,5 +695,96 @@ pub fn prompt_split(n: usize, tail: PromptTail) -> PromptSplit {
             prefill: n.saturating_sub(1),
             window: n.min(1),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::l2pf::{Mode, Settings, Site};
+
+    fn env_of<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn l2pf_defaults_off_then_the_served_values() {
+        let off = l2pf(&env_of(&[])).unwrap();
+        assert_eq!(off.mode, Mode::Off);
+        assert_eq!(off, Settings::default());
+
+        // the served env snapshot: L2PF=1, MB=12, O=16, F=11, X=16, HEAD=16, PACE=150, F2=1, ENGRAM_LATE=1, DS_MASK=15
+        let served = l2pf(&env_of(&[
+            ("TF_DSV41_L2PF", "1"),
+            ("TF_DSV41_L2PF_MB", "12"),
+            ("TF_DSV41_L2PF_O_MB", "16"),
+            ("TF_DSV41_L2PF_F_MB", "11"),
+            ("TF_DSV41_L2PF_X_MB", "16"),
+            ("TF_DSV41_L2PF_HEAD_MB", "16"),
+            ("TF_DSV41_L2PF_PACE_GBPS", "150"),
+            ("TF_DSV41_L2PF_F2", "1"),
+            ("TF_DSV41_L2PF_ENGRAM_LATE", "1"),
+            ("TF_DSV41_DS_L2PF_MASK", "15"),
+        ]))
+        .unwrap();
+        assert_eq!(served.mode, Mode::Bulk);
+        assert_eq!(served.budget, 12 << 20);
+        assert_eq!(served.budget_o, 16 << 20);
+        assert_eq!(served.budget_f, 11 << 20);
+        assert_eq!(served.budget_x, 16 << 20);
+        assert_eq!(served.budget_head, 16 << 20);
+        assert_eq!(served.chunk, 32768);
+        assert_eq!(served.pace_gbps, 150.0);
+        assert_eq!(served.pace_ctas, 2);
+        assert_eq!(served.delay_ns, 0);
+        assert_eq!(served.site_mask, 7);
+        assert_eq!(served.ds_mask, 15);
+        assert!(served.f2 && served.engram_late && served.skip_ix && served.x_reorder);
+        assert!(!served.o_no_ix);
+        assert_eq!(served.site_budget(Site::O), 16 << 20);
+        assert_eq!(served.site_budget(Site::F), 11 << 20);
+        assert_eq!(served.ns_per_piece(), 218);
+
+        // per-site 0 falls back to the base budget; the pacing/site knobs are honored
+        let custom = l2pf(&env_of(&[
+            ("TF_DSV41_L2PF", "bulk"),
+            ("TF_DSV41_L2PF_MB", "8"),
+            ("TF_DSV41_L2PF_F_MB", "0"),
+            ("TF_DSV41_L2PF_CHUNK_KB", "64"),
+            ("TF_DSV41_L2PF_PACE_CTAS", "4"),
+            ("TF_DSV41_L2PF_DELAY_US", "1.5"),
+            ("TF_DSV41_L2PF_SITE_MASK", "5"),
+            ("TF_DSV41_L2PF_O_NO_IX", "1"),
+            ("TF_DSV41_L2PF_SKIP_IX", "0"),
+            ("TF_DSV41_L2PF_X_REORDER", "0"),
+            ("TF_DSV41_L2PF_ROWS", "32"),
+            ("TF_DSV41_L2PF_SITES", "x,o,f"),
+            ("TF_DSV41_L2PF_PACE_SITES", "x,f"),
+            ("TF_DSV41_L2PF_AT", "before"),
+        ]))
+        .unwrap();
+        assert_eq!(custom.budget, 8 << 20);
+        assert_eq!(custom.budget_f, 0);
+        assert_eq!(custom.site_budget(Site::F), 8 << 20);
+        assert_eq!(custom.chunk, 65536);
+        assert_eq!(custom.pace_ctas, 4);
+        assert_eq!(custom.delay_ns, 1500);
+        assert_eq!(custom.site_mask, 5);
+        assert_eq!(custom.rows, 32);
+        assert!(custom.o_no_ix && !custom.skip_ix && !custom.x_reorder);
+
+        // an invalid site list is refused when the path is on
+        assert!(l2pf(&env_of(&[
+            ("TF_DSV41_L2PF", "1"),
+            ("TF_DSV41_L2PF_SITES", "x,o"),
+        ]))
+        .is_err());
+        // but not read when off
+        assert!(l2pf(&env_of(&[("TF_DSV41_L2PF_SITES", "x,o")])).is_ok());
     }
 }

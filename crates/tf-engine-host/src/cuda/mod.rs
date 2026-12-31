@@ -49,6 +49,7 @@ pub mod fmha;
 pub mod fp8;
 pub mod gate_forward;
 pub mod greedy;
+pub mod l2pf;
 pub mod link;
 pub mod longpf;
 pub mod lookup;

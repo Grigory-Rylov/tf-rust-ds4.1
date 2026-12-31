@@ -53,6 +53,8 @@ pub enum EngineError {
     X3gm(#[from] X3gmError),
     #[error("{0}")]
     X3ld(#[from] X3ldError),
+    #[error("l2pf: {0}")]
+    L2pf(#[from] crate::l2pf::L2pfError),
     /// The indexer's top-k callback (tri_index's functions return `TopKError`; there is no separate TriIndexError).
         #[error("top-k: {0}")]
     TopK(#[from] TopKError),

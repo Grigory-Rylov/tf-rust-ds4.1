@@ -153,6 +153,20 @@ const KERNELS: &[Kernel] = &[
         include: None,
         arch_specific: false,
     },
+    Kernel {
+        name: "l2pf",
+        source: "cuda/deepseek_v41/l2pf.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
+    Kernel {
+        name: "l2pace",
+        source: "cuda/deepseek_v41/l2pace.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
 ];
 
 fn nvcc() -> String {

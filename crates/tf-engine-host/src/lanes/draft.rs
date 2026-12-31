@@ -16,16 +16,18 @@
 //!
 //! Mirrors `families/dsv41/draft.zig`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 
 use crate::cuda_abi::CaptureMode;
-use crate::cuda_runtime::{self, Exec};
+use crate::cuda_runtime::{self, Event, Exec, Stream};
 use crate::dsv41_sampling;
 use crate::engine::EngineError;
 use crate::environment;
 use crate::exl3_experts;
 use crate::exl3_linear::{self, DType};
+use crate::l2pf::{self, Mode, Site, Table};
 use crate::markov_tokens;
 use crate::prompt::{self, Arena, Chunk, Engine};
 use crate::serve_knobs;
@@ -156,7 +158,7 @@ impl PassGraphs {
 
     fn run(
         &mut self,
-        dr: &Drafter,
+        dr: &Drafter<'_>,
         e: &Engine<'_>,
         ch: &Chunk,
         pool: &Pool,
@@ -247,7 +249,7 @@ pub struct DraftDev {
 }
 
 /// The drafter's buffers and the Markov loop's state, and the last pass's drafts and confidences.
-pub struct Drafter {
+pub struct Drafter<'a> {
     pub ds: weights::DSpark,
     pub n: usize, // a stream's block rows: [token, noise x (n - 1)]
     pub noise: i64,
@@ -328,6 +330,13 @@ pub struct Drafter {
     pub dev_off: bool,
     /// The proposal calibration (alpha/beta Markov-score scales, draft top_p override).
     pub cal: dsv41_sampling::ProposalCal,
+    // TF_DSV41_L2PF + DS_L2PF_MASK: the draft pass's paced sites' side stream, events and tables
+    pub pf: Option<Stream<'a>>,
+    pub pf_fork: Option<Event<'a>>,
+    pub pf_join: Option<Event<'a>>,
+    pub pf_out: Cell<bool>,
+    pub pf_sites: Vec<l2pf::Sites>,
+    pub pf_head: Table,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
     pub streams: usize,
     pub steps: usize,
@@ -335,14 +344,14 @@ pub struct Drafter {
     pub confs: [[f32; MAX_BLOCK]; MAX_STREAMS],
 }
 
-impl Drafter {
+impl<'a> Drafter<'a> {
     /// Every buffer for passes of up to max_rows rows and absorbs of up to a ring of rows; the Markov loop's cached
     /// bias rows (Markov.fill, at load as served) for rank s.rank of s.world.
     pub fn init(
-        e: &Engine<'_>,
+        e: &Engine<'a>,
         a: &mut Arena<'_>,
         sp: tri_markov::Split,
-    ) -> Result<Drafter, EngineError> {
+    ) -> Result<Drafter<'a>, EngineError> {
         let c = e.c;
         let ds = e.w.dspark.clone().ok_or(EngineError::NoDrafter)?;
         if ds.blocks.len() > MAX_STAGES
@@ -625,6 +634,26 @@ impl Drafter {
                 eprintln!("draft full: disabled (kernels missing, rank!=256, world!=2 or V=0)");
             }
         }
+        // TF_DSV41_L2PF + TF_DSV41_DS_L2PF_MASK: the drafter blocks' own site tables (the head is the model's) and the
+        // side stream the paced sites run on
+        let set = &e.l2pf_settings;
+        let mut pf_sites = Vec::new();
+        let mut pf_head = Table::EMPTY;
+        let mut pf = None;
+        let mut pf_fork = None;
+        let mut pf_join = None;
+        if set.mode == Mode::Bulk && set.ds_mask != 0 {
+            for lay in &ds.blocks {
+                pf_sites.push(crate::round::build_sites(e, a, lay, set.ds_mask & 7)?);
+            }
+            if set.ds_mask & 8 != 0 && set.budget_head >= 16 {
+                let spans = l2pf::take(&l2pf::sources_head(&e.w.head), set.budget_head);
+                pf_head = crate::round::upload_table(e, a, &spans)?;
+            }
+            pf = Some(Stream::new(e.d, true)?);
+            pf_fork = Some(Event::new(e.d, false)?);
+            pf_join = Some(Event::new(e.d, false)?);
+        }
         Ok(Drafter {
             ds,
             n,
@@ -691,6 +720,12 @@ impl Drafter {
             dev,
             dev_off: false,
             cal,
+            pf,
+            pf_fork,
+            pf_join,
+            pf_out: Cell::new(false),
+            pf_sites,
+            pf_head,
             streams: 0,
             steps: 0,
             drafts: [[0; MAX_BLOCK]; MAX_STREAMS],
@@ -700,6 +735,65 @@ impl Drafter {
 
     fn row(&self, i: usize) -> u64 {
         row_at(self.rows, i)
+    }
+
+    /// One paced DS site launch on the draft pass's prefetch stream (the same `paced_kernel` the round's sites use).
+    fn pf_paced(&self, e: &Engine<'_>, table: Table, rows: usize) -> Result<(), EngineError> {
+        let set = &e.l2pf_settings;
+        if table.is_empty() || rows as u32 > set.rows {
+            return Ok(());
+        }
+        let Some(s) = self.pf.as_ref() else {
+            return Ok(());
+        };
+        let ns = set.ns_per_piece();
+        self.pf_fork.as_ref().unwrap().record(e.s)?;
+        s.wait(self.pf_fork.as_ref().unwrap())?;
+        e.l2pf
+            .launch_paced(s, table.ptr, table.rows, set.pace_ctas, set.chunk, ns, set.delay_ns)?;
+        self.pf_join.as_ref().unwrap().record(s)?;
+        self.pf_out.set(true);
+        Ok(())
+    }
+
+    /// DS site `.o`/`.f`/`.x` of block `j` (mask bits 1/2/4), paced on the prefetch stream; off when the DS mask bit
+    /// is off or TF_DS_L2_SKIP's matching fork bit is set.
+    fn pf_site(&self, e: &Engine<'_>, j: usize, site: Site, rows: usize) -> Result<(), EngineError> {
+        let set = &e.l2pf_settings;
+        if set.mode != Mode::Bulk
+            || set.ds_mask & site.bit() == 0
+            || crate::round::l2_skip() & site.bit() != 0
+        {
+            return Ok(());
+        }
+        let table = match site {
+            Site::O => self.pf_sites[j].o,
+            Site::F => self.pf_sites[j].f,
+            Site::X => self.pf_sites[j].x,
+        };
+        self.pf_paced(e, table, rows)
+    }
+
+    /// DS head site (mask bit 8): the lm_head table after the last block's MoE.
+    fn pf_head_site(&self, e: &Engine<'_>, rows: usize) -> Result<(), EngineError> {
+        let set = &e.l2pf_settings;
+        if set.mode != Mode::Bulk
+            || set.ds_mask & 8 == 0
+            || crate::round::l2_skip() & 4 != 0
+        {
+            return Ok(());
+        }
+        self.pf_paced(e, self.pf_head, rows)
+    }
+
+    /// The main stream waits for the DS prefetches forked so far (a captured pass holds no open fork).
+    fn join_pf(&self, e: &Engine<'_>) -> Result<(), EngineError> {
+        if !self.pf_out.get() {
+            return Ok(());
+        }
+        e.s.wait(self.pf_join.as_ref().unwrap())?;
+        self.pf_out.set(false);
+        Ok(())
     }
 
     /// Drafter.absorb into slot `slot`'s view: the target's taps rows of positions start .. start + n - 1 (bf16
@@ -1376,6 +1470,8 @@ impl Drafter {
             Probe::check(probe, Point::AttnIn, j, self.x)?;
             Probe::check(probe, Point::AttnRing, j, pool.rings[j])?;
             self.attention(e, ch, pool, j, r)?;
+            // DS site .f after attention (the router gate and shared expert gate/up), paced on the prefetch stream
+            self.pf_site(e, j, Site::F, r)?;
             Probe::check(probe, Point::AttnOut, j, self.pa)?;
             e.gather_f32(self.pa, self.ga, r * d)?;
             Probe::check(probe, Point::AttnGather, j, self.ga)?;
@@ -1393,6 +1489,12 @@ impl Drafter {
             )?;
             Probe::check(probe, Point::MoeIn, j, self.x)?;
             self.moe(e, j, r)?;
+            // DS site .x for the next block, or the head after the last block, paced on the prefetch stream
+            if j + 1 < self.ds.blocks.len() {
+                self.pf_site(e, j + 1, Site::X, r)?;
+            } else {
+                self.pf_head_site(e, r)?;
+            }
             Probe::check(probe, Point::MoeOut, j, self.pm)?;
             e.gather_f32(self.pm, self.gm, r * d)?;
             Probe::check(probe, Point::MoeGather, j, self.gm)?;
@@ -1482,6 +1584,8 @@ impl Drafter {
                     .xv(self.conf_in, self.confw, self.conf, n_streams * steps, w)?;
             }
         }
+        // the main stream waits for the DS prefetches forked so far (a captured pass holds no open fork)
+        self.join_pf(e)?;
         Ok(())
     }
 
@@ -1626,6 +1730,8 @@ impl Drafter {
             }),
         }];
         prompt::grouped_rotated(e, ch, r, &mut qc)?;
+        // DS site .o after q's linear (wo_a's groups, then wo_b), paced on the prefetch stream
+        self.pf_site(e, j, Site::O, r)?;
         // the block rows' keys: normed and roped, stored nowhere (ring row -1)
         let plane_rows = pool.slots * pool.ring;
         let l = tri_norm::kv_norm_rope(

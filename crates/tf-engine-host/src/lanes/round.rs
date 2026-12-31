@@ -31,6 +31,7 @@ use crate::engine::EngineError;
 use crate::exact;
 use crate::exl3_experts;
 use crate::exl3_linear::{self, DType};
+use crate::l2pf::{self, Mode, Site, Sites, Span, Table};
 use crate::ops::Prefetch;
 use crate::prompt::{self, Arena, Caches, Chunk, EngramHost, Engine, Rope, Shared};
 use crate::round_glue;
@@ -215,6 +216,9 @@ pub struct Round<'a> {
     pub pf_fork: Option<Event<'a>>,
     pub pf_join: Option<Event<'a>>,
     pub pf_out: bool,
+    // TF_DSV41_L2PF: each layer's site tables (empty unless mode is Bulk) and the head's
+    pub pf_sites: Vec<Sites>,
+    pub pf_head: Table,
     pub timer: Option<*mut PhaseTimer<'a>>, // eager rounds' GPU time by phase (a profile)
     // a profile's kernel launches by the phase they end in (eager rounds: in a graph only its capture launches)
     pub launches: [u64; 32],
@@ -334,6 +338,8 @@ impl<'a> Round<'a> {
             pf_fork: None,
             pf_join: None,
             pf_out: false,
+            pf_sites: Vec::new(),
+            pf_head: Table::EMPTY,
             timer: None,
             launches: [0; 32],
             launch_mark: 0,
@@ -391,6 +397,17 @@ impl<'a> Round<'a> {
                 off += wo.k as usize;
             }
             rd.wo_suh.push(dst);
+        }
+        // TF_DSV41_L2PF: the layer sites' tables, built once (the weights never move) like the Zig's boot fill
+        if e.l2pf_settings.mode == Mode::Bulk {
+            for lay in &w.layers {
+                let sites = build_sites(e, a, lay, e.l2pf_settings.site_mask)?;
+                rd.pf_sites.push(sites);
+            }
+            if e.l2pf_settings.budget_head >= 16 {
+                let spans = l2pf::take(&l2pf::sources_head(&w.head), e.l2pf_settings.budget_head);
+                rd.pf_head = upload_table(e, a, &spans)?;
+            }
         }
         Ok(rd)
     }
@@ -482,6 +499,91 @@ impl<'a> Round<'a> {
         Ok(())
     }
 
+    /// TF_DSV41_L2PF_ROWS: a window wider than `rows` skips every table site (the Zig runner's `r.rows > p.rows`).
+    fn pf_rows_ok(&self, e: &Engine<'_>) -> bool {
+        self.r as u32 <= e.l2pf_settings.rows
+    }
+
+    /// One `tfl2pf::segments_kernel` launch (bulk) of `table` on the prefetch stream, forked behind the main stream.
+    fn prefetch_segments(&mut self, e: &Engine<'a>, table: Table) -> Result<(), EngineError> {
+        if table.is_empty() || !self.pf_rows_ok(e) {
+            return Ok(());
+        }
+        let Some(s) = self.pf.as_ref() else {
+            return Ok(());
+        };
+        let set = &e.l2pf_settings;
+        let grid = l2pf::segments_grid(table.bytes, set.chunk, e.sms);
+        self.pf_fork.as_ref().unwrap().record(e.s)?;
+        s.wait(self.pf_fork.as_ref().unwrap())?;
+        e.l2pf
+            .launch_segments(s, table.ptr, table.rows, grid, 128, set.chunk, true)?;
+        self.pf_join.as_ref().unwrap().record(s)?;
+        self.pf_out = true;
+        Ok(())
+    }
+
+    /// One `dsv41_l2pace::paced_kernel` launch of `table` on the prefetch stream, forked behind the main stream.
+    fn prefetch_paced(&mut self, e: &Engine<'a>, table: Table) -> Result<(), EngineError> {
+        if table.is_empty() || !self.pf_rows_ok(e) {
+            return Ok(());
+        }
+        let Some(s) = self.pf.as_ref() else {
+            return Ok(());
+        };
+        let set = &e.l2pf_settings;
+        let ns = set.ns_per_piece();
+        self.pf_fork.as_ref().unwrap().record(e.s)?;
+        s.wait(self.pf_fork.as_ref().unwrap())?;
+        e.l2pf.launch_paced(
+            s,
+            table.ptr,
+            table.rows,
+            set.pace_ctas,
+            set.chunk,
+            ns,
+            set.delay_ns,
+        )?;
+        self.pf_join.as_ref().unwrap().record(s)?;
+        self.pf_out = true;
+        Ok(())
+    }
+
+    /// The short-context indexer skip for layer `nxt`: the same predicate as `attention`'s `idx_all` (the indexer
+    /// selects every scanned key, so its projection is unused).
+    fn skip_index_for(&self, e: &Engine<'_>, nxt: usize) -> bool {
+        let c = e.c;
+        let lay = &e.w.layers[nxt];
+        let ratio = lay.ratio as usize;
+        let has_idx = ratio != 0 && lay.idx_wq_b.is_some();
+        let nb = if ratio != 0 { self.bucket / ratio } else { 0 };
+        has_idx && nxt as i64 != c.candidate_source && nb <= c.index_topk as usize
+    }
+
+    /// Site `.x` for layer `nxt` (the next layer's attention input linears), paced on the prefetch stream: `.x.noix`
+    /// when the short-context indexer skip runs and TF_DSV41_L2PF_SKIP_IX is on, else `.x`.
+    fn prefetch_x(&mut self, e: &Engine<'a>, nxt: usize) -> Result<(), EngineError> {
+        let set = &e.l2pf_settings;
+        if set.mode != Mode::Bulk || !set.site_on(Site::X) || l2_skip() & 4 != 0 {
+            return Ok(());
+        }
+        let table = if set.skip_ix && self.skip_index_for(e, nxt) {
+            self.pf_sites[nxt].x_noix
+        } else {
+            self.pf_sites[nxt].x
+        };
+        self.prefetch_paced(e, table)
+    }
+
+    /// The head (lm_head) prefetch after the last layer's MoE, paced on the prefetch stream.
+    fn prefetch_head(&mut self, e: &Engine<'a>) -> Result<(), EngineError> {
+        let set = &e.l2pf_settings;
+        if set.mode != Mode::Bulk || set.budget_head < 16 || l2_skip() & 4 != 0 {
+            return Ok(());
+        }
+        self.prefetch_paced(e, self.pf_head)
+    }
+
     /// A clock kernel on the main stream (captured into a graph like any kernel, its slot fixed by the round's order).
     fn clock(&mut self, e: &Engine<'a>, ph: u8) -> Result<(), EngineError> {
         if self.clk == 0 {
@@ -547,12 +649,70 @@ pub static L2_MB: [AtomicU64; 4] = [
     AtomicU64::new(4),
 ];
 
-fn l2_skip() -> u8 {
+pub(crate) fn l2_skip() -> u8 {
     L2_SKIP.load(Ordering::Relaxed)
 }
 
 fn l2_mb(i: usize) -> u64 {
     L2_MB[i].load(Ordering::Relaxed)
+}
+
+/// Uploads `spans` as a table of `(address, bytes)` int64 rows into the arena: a `Table` for `l2pf`'s launches.
+pub fn upload_table(
+    e: &Engine<'_>,
+    a: &mut Arena<'_>,
+    spans: &[Span],
+) -> Result<Table, EngineError> {
+    if spans.is_empty() {
+        return Ok(Table::EMPTY);
+    }
+    let mut words: Vec<i64> = Vec::with_capacity(2 * spans.len());
+    for sp in spans {
+        words.push(sp.addr as i64);
+        words.push(sp.bytes as i64);
+    }
+    let ptr = a.take(16 * spans.len())?;
+    prompt::upload(e, ptr, &words, 16 * spans.len())?;
+    Ok(Table {
+        ptr,
+        rows: spans.len(),
+        bytes: spans.iter().map(|s| s.bytes).sum(),
+    })
+}
+
+/// A layer's L2PF site tables (`.o`, `.f`, `.x` and `.x.noix`), filled from its weights within the site budgets for
+/// the sites `mask` names (bit0 `.o`, bit1 `.f`, bit2 `.x`).
+pub fn build_sites(
+    e: &Engine<'_>,
+    a: &mut Arena<'_>,
+    lay: &Layer,
+    mask: u8,
+) -> Result<Sites, EngineError> {
+    let s = &e.l2pf_settings;
+    let mut st = Sites::default();
+    if s.mode != Mode::Bulk {
+        return Ok(st);
+    }
+    if mask & Site::O.bit() != 0 {
+        let spans = l2pf::take(&l2pf::sources_o(lay), s.site_budget(Site::O));
+        st.o = upload_table(e, a, &spans)?;
+    }
+    if mask & Site::F.bit() != 0 {
+        let spans = l2pf::take(&l2pf::sources_f(lay, e.c, s), s.site_budget(Site::F));
+        st.f = upload_table(e, a, &spans)?;
+    }
+    if mask & Site::X.bit() != 0 {
+        let spans = l2pf::take(
+            &l2pf::sources_x(lay, s.x_reorder),
+            s.site_budget(Site::X),
+        );
+        st.x = upload_table(e, a, &spans)?;
+        if lay.idx_wq_b.is_some() {
+            let spans = l2pf::take(&l2pf::sources_x_noix(lay), s.site_budget(Site::X));
+            st.x_noix = upload_table(e, a, &spans)?;
+        }
+    }
+    Ok(st)
 }
 
 /// rounds.py _ix's tensors for these rows (each row's slot and extent), made on the host and uploaded in one copy.
@@ -736,7 +896,13 @@ fn attention<'a>(
         prompt::grouped_rotated(e, ch, r, &mut calls[..n])?;
     }
     // the prefetch: this layer's wo_a and wo_b behind q's linears
-    {
+    if e.l2pf_settings.mode == Mode::Bulk {
+        let pf = &e.l2pf_settings;
+        if pf.site_on(Site::O) && l2_skip() & 1 == 0 && !(pf.o_no_ix && lay.idx_wq_b.is_some()) {
+            let t = rd.pf_sites[li].o;
+            rd.prefetch_segments(e, t)?;
+        }
+    } else {
         let mut ranges = [[0u64; 2]; 5];
         for (j, wo) in lay.wo_a[..groups].iter().enumerate() {
             ranges[j] = linear_bytes(wo);
@@ -1255,8 +1421,14 @@ fn attention<'a>(
         rope: None,
     }];
     prompt::grouped_rotated(e, ch, r, &mut cb_call)?;
-    // the prefetch behind wo_b: the ffn mix's weights, the router, the shared expert's gate
-    if l2_skip() & 2 == 0 {
+    // the prefetch behind wo_b: site .f's table (router bias/gate, shared expert gate/up) or the old ranges
+    if e.l2pf_settings.mode == Mode::Bulk {
+        let pf = &e.l2pf_settings;
+        if pf.site_on(Site::F) && l2_skip() & 2 == 0 {
+            let t = rd.pf_sites[li].f;
+            rd.prefetch_paced(e, t)?;
+        }
+    } else if l2_skip() & 2 == 0 {
         let ranges = [
             [lay.hc_ffn[0], hc_fn_bytes(c)],
             [
@@ -1327,9 +1499,18 @@ fn moe<'a>(
         e.x3ld_epi,
         e.x3ld_epi_pd,
     )?;
-    // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
-    // 4 MiB of its wkv), after the last layer the head
-    if li + 1 < e.w.layers.len() {
+    // the prefetch behind the experts: the next layer's `.x` table (an Engram layer's is deferred to after its wkv
+    // GEMM with ENGRAM_LATE), after the last layer the head; old path: the next layer's mixes / the Engram wkv
+    if e.l2pf_settings.mode == Mode::Bulk {
+        if li + 1 < e.w.layers.len() {
+            let nxt = li + 1;
+            if !(e.l2pf_settings.engram_late && e.w.layers[nxt].engram_wkv.is_some()) {
+                rd.prefetch_x(e, nxt)?;
+            }
+        } else {
+            rd.prefetch_head(e)?;
+        }
+    } else if li + 1 < e.w.layers.len() {
         let nx = e.w.layers[li + 1];
         if let Some(ew) = nx.engram_wkv {
             if l2_skip() & 4 == 0 {
@@ -1710,6 +1891,10 @@ fn stretch<'a>(
                 &[ew.n as usize],
                 &[DType::F32],
             )?;
+            // ENGRAM_LATE: the Engram layer's `.x` prefetch waits for its wkv GEMM (block_moe.engram's prefetchXDecode)
+            if e.l2pf_settings.mode == Mode::Bulk && e.l2pf_settings.engram_late {
+                rd.prefetch_x(e, l_idx)?;
+            }
             Probe::check(probe, Point::EngramProj, l_idx, rd.ek)?;
             let en = ew.n as usize;
             e.gather_f32(rd.ek, rd.ekg, r * ew.n as usize)?;

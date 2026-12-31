@@ -23,6 +23,10 @@ pub static X3LD_EPI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x3ld_epi.
 pub static SAMPLING: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sampling.fatbin"));
 /// `glue.cu`: the window's glue, the DSpark candidates and the full-vocab Markov scoring kernels.
 pub static GLUE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glue.fatbin"));
+/// `l2pf.cu`: `tfl2pf::segments_kernel<Bulk>` (`TF_DSV41_L2PF`), a table of (address, bytes) rows touched into L2.
+pub static L2PF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/l2pf.fatbin"));
+/// `l2pace.cu`: `dsv41_l2pace::paced_kernel`, a site's table touched into L2 at a paced rate.
+pub static L2PACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/l2pace.fatbin"));
 
 /// The images the prompt engine's modules load, by the names `ops::Ops::load`, `exact::Exact::load` and the model use.
 #[derive(Clone, Copy, Debug)]
@@ -43,6 +47,8 @@ pub struct KernelImages<'a> {
     pub x3ld_epi: &'a [u8],
     pub sampling: &'a [u8],
     pub glue: &'a [u8],
+    pub l2pf: &'a [u8],
+    pub l2pace: &'a [u8],
 }
 
 impl<'a> KernelImages<'a> {
@@ -65,6 +71,8 @@ impl<'a> KernelImages<'a> {
             x3ld_epi: X3LD_EPI,
             sampling: SAMPLING,
             glue: GLUE,
+            l2pf: L2PF,
+            l2pace: L2PACE,
         }
     }
 }
@@ -95,6 +103,8 @@ mod tests {
             ("x3ld_epi", X3LD_EPI),
             ("sampling", SAMPLING),
             ("glue", GLUE),
+            ("l2pf", L2PF),
+            ("l2pace", L2PACE),
         ] {
             assert!(image.len() > 16, "{name} is empty");
             assert_eq!(&image[..4], &[0x50, 0xed, 0x55, 0xba], "{name} is not a CUDA fatbin");
