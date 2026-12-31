@@ -33,7 +33,18 @@ BENCH_TIMEOUT="${BENCH_TIMEOUT:-900}"
 PROTO="${PROTO:-Simple}"                   # NCCL_PROTO (Simple | LL | LL128)
 ALGO="${ALGO:-}"                           # NCCL_ALGO (Ring | Tree | ...; empty = NCCL default)
 ALGO_ENV=""; [ -n "$ALGO" ] && ALGO_ENV="NCCL_ALGO=$ALGO"
-NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=4 NCCL_PROTO=$PROTO $ALGO_ENV NCCL_MAX_NCHANNELS=4 NCCL_BUFFSIZE=2097152 NCCL_CUMEM_ENABLE=0 NCCL_CUMEM_HOST_ENABLE=0"
+# NCCL_IB_GID_INDEX: empty = the first RoCE v2 GID of the 10.100.80.x fabric on rank 0 (the table
+# shifts across reboots: index 4 after install, 3 after the 30.12 reboot); set to force one.
+if [ -z "${NCCL_IB_GID_INDEX:-}" ]; then
+  NCCL_IB_GID_INDEX=$(timeout 20 ssh -o BatchMode=yes "$R0" 'for i in 0 1 2 3 4 5 6 7; do
+    g=$(cat /sys/class/infiniband/rocep1s0f0/ports/1/gids/$i 2>/dev/null)
+    t=$(cat /sys/class/infiniband/rocep1s0f0/ports/1/gid_attrs/types/$i 2>/dev/null)
+    case "$t $g" in "RoCE v2 "*:0a64:50*) echo "$i"; break;; esac
+  done' 2>/dev/null | tail -1)
+  NCCL_IB_GID_INDEX="${NCCL_IB_GID_INDEX:-3}"
+fi
+say "NCCL_IB_GID_INDEX=$NCCL_IB_GID_INDEX"
+NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=$NCCL_IB_GID_INDEX NCCL_PROTO=$PROTO $ALGO_ENV NCCL_MAX_NCHANNELS=4 NCCL_BUFFSIZE=2097152 NCCL_CUMEM_ENABLE=0 NCCL_CUMEM_HOST_ENABLE=0"
 GRAPHS="${GRAPHS:-1}"            # TF_DS_GRAPHS (piecewise stretches cut before each Engram layer)
 PREFETCH="${PREFETCH:-1}"        # TF_DS_L2_PREFETCH (paced L2 prefetch on its own stream)
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-64}"  # like zig (--prompt-cache-gib 64)
