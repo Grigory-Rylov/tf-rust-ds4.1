@@ -139,6 +139,20 @@ const KERNELS: &[Kernel] = &[
         include: Some("cuda"),
         arch_specific: false,
     },
+    Kernel {
+        name: "sampling",
+        source: "cuda/deepseek_v41/sampling.cu",
+        flags: &["-O3", "--fmad=false"],
+        include: None,
+        arch_specific: false,
+    },
+    Kernel {
+        name: "glue",
+        source: "cuda/deepseek_v41/glue.cu",
+        flags: &["-O3", "--fmad=false"],
+        include: None,
+        arch_specific: false,
+    },
 ];
 
 fn nvcc() -> String {

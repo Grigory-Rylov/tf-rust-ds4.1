@@ -41,6 +41,8 @@ pub enum EngineError {
     Exact(#[from] ExactError),
     #[error("{0}")]
     Markov(#[from] MarkovError),
+    #[error("sampling kernel: {0}")]
+    SamplingKernel(#[from] crate::dsv41_sampling::KernelError),
     #[error("{0}")]
     Prefill(#[from] PrefillError),
     #[error("{0}")]

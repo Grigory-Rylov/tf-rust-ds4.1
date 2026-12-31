@@ -127,11 +127,118 @@ pub fn gm_gu2<E: Env + ?Sized>(get: &E) -> Result<bool> {
     ))
 }
 
+/// TF_DSV41_DRAFT_CHAIN (0 / 1; unset or blank: host chain): DSpark's chain on the device.
+pub fn draft_chain<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_DRAFT_CHAIN",
+        raw(get, "TF_DSV41_DRAFT_CHAIN").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_DRAFT_CHAIN_CUDA (0 / 1, default 1): the native CUDA chain kernel (reads gathered directly).
+pub fn draft_chain_cuda<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_DRAFT_CHAIN_CUDA",
+        raw(get, "TF_DSV41_DRAFT_CHAIN_CUDA").as_deref(),
+        true,
+    ))
+}
+
+/// TF_DSV41_MARKOV_FULL (0 / 1 / 2, default 2): the full-vocab keyed Markov-Gumbel chain (FULL3 / FULL3+FULL5).
+pub fn markov_full<E: Env + ?Sized>(get: &E) -> Result<u8> {
+    let v = env(environment::value_u32(
+        "TF_DSV41_MARKOV_FULL",
+        raw(get, "TF_DSV41_MARKOV_FULL").as_deref(),
+        2,
+    ))?;
+    if v > 2 {
+        return Err(KnobError::InvalidEnvironment);
+    }
+    Ok(v as u8)
+}
+
+/// TF_DSV41_MARKOV_FP8 (0 / 1, default 0): the rank-local FP8 E4M3+UE8M0 W2 table in FULL passes.
+pub fn markov_fp8<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_MARKOV_FP8",
+        raw(get, "TF_DSV41_MARKOV_FP8").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_DS_DRAFT_NUC (0 / 1, default 1): the analytic K=64 draft nucleus inside FULL passes.
+pub fn ds_draft_nuc<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_DS_DRAFT_NUC",
+        raw(get, "TF_DSV41_DS_DRAFT_NUC").as_deref(),
+        true,
+    ))
+}
+
+/// TF_DSV41_DS_NUC_GAMMA (default 0): the soft survival penalty of the uncertified K=64 draft fallback.
+pub fn ds_nuc_gamma<E: Env + ?Sized>(get: &E) -> Result<f64> {
+    let v = env(environment::value_f64(
+        "TF_DSV41_DS_NUC_GAMMA",
+        raw(get, "TF_DSV41_DS_NUC_GAMMA").as_deref(),
+        0.0,
+    ))?;
+    Ok(if v.is_finite() && v > 0.0 { v } else { 0.0 })
+}
+
+/// TF_DSV41_NUCLEUS (default 512; 0 disables the nucleus): candidates a nucleus row asks for.
+pub fn nucleus<E: Env + ?Sized>(get: &E) -> Result<u32> {
+    env(environment::value_u32(
+        "TF_DSV41_NUCLEUS",
+        raw(get, "TF_DSV41_NUCLEUS").as_deref(),
+        512,
+    ))
+}
+
+/// The draft proposal calibration knobs (`dspark.proposalCalibration`): alpha / beta, their tail overrides
+/// (defaulting to them) and the draft top_p override (0 = unchanged).
+pub fn proposal_cal<E: Env + ?Sized>(get: &E) -> Result<crate::dsv41_sampling::ProposalCal> {
+    let a = env(environment::value_f64(
+        "TF_DSV41_DRAFT_ALPHA",
+        raw(get, "TF_DSV41_DRAFT_ALPHA").as_deref(),
+        1.0,
+    ))?;
+    let b = env(environment::value_f64(
+        "TF_DSV41_DRAFT_BETA",
+        raw(get, "TF_DSV41_DRAFT_BETA").as_deref(),
+        1.0,
+    ))?;
+    let at = match raw(get, "TF_DSV41_DRAFT_ALPHA_TAIL") {
+        Some(v) => Some(env(environment::value_f64("TF_DSV41_DRAFT_ALPHA_TAIL", Some(&v), a))?),
+        None => None,
+    };
+    let bt = match raw(get, "TF_DSV41_DRAFT_BETA_TAIL") {
+        Some(v) => Some(env(environment::value_f64("TF_DSV41_DRAFT_BETA_TAIL", Some(&v), b))?),
+        None => None,
+    };
+    let tp = env(environment::value_f64(
+        "TF_DSV41_DRAFT_TOPP",
+        raw(get, "TF_DSV41_DRAFT_TOPP").as_deref(),
+        0.0,
+    ))?;
+    Ok(crate::dsv41_sampling::ProposalCal::from_raw(a, b, at, bt, tp))
+}
+
 /// TF_DSV41_GM_V2 (0 / 1 / split, default 1 = one): prefill's routed experts on x3gm v2; 0 = v1.
 /// The Zig default is 0; the Rust engine defaults to the served environment's `GM_V2=1`.
 pub fn gm_v2<E: Env + ?Sized>(get: &E) -> Result<crate::cuda::x3gm::GmMode> {
     let raw = raw(get, "TF_DSV41_GM_V2");
     crate::cuda::x3gm::GmMode::parse(raw.as_deref()).ok_or(KnobError::InvalidEnvironment)
+}
+
+/// TF_DSV41_DRAFT_GRAPHS (0 / 1 / device; unset or blank: host): DSpark's device candidate path. The Rust draft
+/// pass's own graphs follow `TF_DS_GRAPHS`; this is read only so an explicit 0 keeps the device chain off like Zig.
+pub fn draft_graphs<E: Env + ?Sized>(get: &E) -> Result<u8> {
+    let v = env(environment::parse(
+        "TF_DSV41_DRAFT_GRAPHS",
+        raw(get, "TF_DSV41_DRAFT_GRAPHS").as_deref(),
+    ))?;
+    Ok(v.unwrap_or(0) as u8)
 }
 
 /// TF_DSV41_GM_V3 (0 / 1, default 1): prefill's x3gm through v3 (gm3_kernel); unset or 0: v2 (same bits).
@@ -140,6 +247,35 @@ pub fn gm_v3<E: Env + ?Sized>(get: &E) -> Result<bool> {
         "TF_DSV41_GM_V3",
         raw(get, "TF_DSV41_GM_V3").as_deref(),
         true,
+    ))
+}
+
+/// TF_DSV41_EXPERT_TOPP (unset: off): the router's expert top-p prune; the Rust router has no prune (reported).
+pub fn expert_topp<E: Env + ?Sized>(get: &E) -> Result<Option<f64>> {
+    match raw(get, "TF_DSV41_EXPERT_TOPP") {
+        None => Ok(None),
+        Some(v) => {
+            let x = env(environment::value_f64("TF_DSV41_EXPERT_TOPP", Some(&v), 0.0))?;
+            Ok(Some(x))
+        }
+    }
+}
+
+/// TF_DSV41_SAMP_BATCH (0 / 1, default 0): batched keyed sampling segments (the Rust samples on the host).
+pub fn samp_batch<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_SAMP_BATCH",
+        raw(get, "TF_DSV41_SAMP_BATCH").as_deref(),
+        false,
+    ))
+}
+
+/// TF_DSV41_SAMPLED_CAL (toggle, default off): separate greedy/sampled calibration (the Rust has no tables).
+pub fn sampled_cal<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_SAMPLED_CAL",
+        raw(get, "TF_DSV41_SAMPLED_CAL").as_deref(),
+        false,
     ))
 }
 
@@ -168,6 +304,15 @@ pub fn pf_tbo_gm_sms<E: Env + ?Sized>(get: &E) -> Result<u32> {
         "TF_DSV41_PF_TBO_GM_SMS",
         raw(get, "TF_DSV41_PF_TBO_GM_SMS").as_deref(),
         TBO_GM_SMS,
+    ))
+}
+
+/// TF_DSV41_STREAM_LAZY (0 / 1, default 0): long-context stream top-k scratch on demand.
+pub fn stream_lazy<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_STREAM_LAZY",
+        raw(get, "TF_DSV41_STREAM_LAZY").as_deref(),
+        false,
     ))
 }
 

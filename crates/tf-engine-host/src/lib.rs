@@ -49,6 +49,7 @@ pub use cuda::cuda_triton;
 pub use cuda::cuda_vit;
 pub use cuda::cuda_weights;
 pub use cuda::dspark_layout;
+pub use cuda::dsv41_sampling;
 pub use cuda::elf;
 pub use cuda::exact;
 pub use cuda::exl3_experts;

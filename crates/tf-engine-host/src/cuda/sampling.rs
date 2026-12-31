@@ -2,6 +2,7 @@
 //! cuda.sampling.nucleus_rows for top_k off. Mirrors `families/dsv41/sampling.zig`.
 
 use std::cmp::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 extern "C" {
     fn exp(x: f64) -> f64;
@@ -44,8 +45,30 @@ pub const MARGIN: usize = 8;
 pub const MAX_CANDIDATES: usize = 64;
 /// cuda.sampling.MASS: a token's share of the row's mass in fixed point (shares sum exactly).
 pub const MASS_ONE: f64 = 1099511627776.0; // 2^40
-/// cuda.sampling.NUCLEUS: the candidates a top_k-off row orders first.
+/// cuda.sampling.NUCLEUS: the candidates a top_k-off row orders first (the unset default).
 pub const NUCLEUS_CANDIDATES: usize = 1024;
+
+/// TF_DSV41_NUCLEUS (default 512, 0 disables the nucleus): the candidates a nucleus row orders first.
+static NUCLEUS: AtomicUsize = AtomicUsize::new(NUCLEUS_CANDIDATES);
+
+/// Sets the nucleus candidate count (TF_DSV41_NUCLEUS).
+pub fn set_nucleus_count(n: u32) {
+    NUCLEUS.store(n as usize, AtomicOrdering::Relaxed);
+}
+
+/// The nucleus candidate count in force.
+pub fn nucleus_count() -> u32 {
+    NUCLEUS.load(AtomicOrdering::Relaxed) as u32
+}
+
+/// The candidates a nucleus row keeps before falling back to the whole row: `nucleus` 0 keeps the whole row.
+pub fn nucleus_cap(row_len: usize, nucleus: u32) -> usize {
+    if nucleus == 0 {
+        row_len
+    } else {
+        (nucleus as usize).min(row_len)
+    }
+}
 
 #[derive(thiserror::Error, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SamplingError {
@@ -448,7 +471,7 @@ fn nucleus_row(row: &[f32], position: u64, s: Sampling) -> Result<i64, SamplingE
         total = total.wrapping_add(share(x as f64 / t, top));
     }
     let need = ceil_times(s.top_p, total);
-    let mut first = vec![Share { v: 0.0, id: 0, m: 0 }; NUCLEUS_CANDIDATES.min(row.len())];
+    let mut first = vec![Share { v: 0.0, id: 0, m: 0 }; nucleus_cap(row.len(), nucleus_count())];
     let mut n = 0usize;
     for (i, &x) in row.iter().enumerate() {
         n = offer_share(
@@ -525,6 +548,14 @@ fn nucleus_row(row: &[f32], position: u64, s: Sampling) -> Result<i64, SamplingE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nucleus_cap_is_the_env_count_or_the_whole_row() {
+        assert_eq!(nucleus_cap(129280, 64), 64);
+        assert_eq!(nucleus_cap(129280, 512), 512);
+        assert_eq!(nucleus_cap(10, 64), 10);
+        assert_eq!(nucleus_cap(129280, 0), 129280);
+    }
 
     #[test]
     fn splitmix64_draws_as_exact_sampling_uniform_makes_them() {

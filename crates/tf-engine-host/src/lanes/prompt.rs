@@ -48,6 +48,7 @@ use crate::tri_index;
 use crate::tri_markov::OutType;
 use crate::tri_norm;
 use crate::weights::{Experts, Layer, Linear, Weights};
+use crate::dsv41_sampling;
 use crate::x3gm;
 use crate::x3ld;
 
@@ -180,6 +181,10 @@ pub struct Engine<'a> {
     pub x3ld: &'a x3ld::Kernels<'a>,
     pub x3ld_epi: bool,
     pub x3ld_epi_pd: u32,
+    /// sampling.cu's native kernels (`dsv41_sampling`): the DSpark chain and the full-vocab Markov-Gumbel chain.
+    pub sampling: &'a dsv41_sampling::SamplingKernels<'a>,
+    /// glue.cu's DSpark candidates and full-vocab Markov scoring (`dsv41_glue`).
+    pub glue: &'a dsv41_sampling::GlueKernels<'a>,
     pub ops: &'a Ops<'a>,
     pub exact: &'a Exact<'a>,
     /// TF_DSV41_PF_DENSE=fused's choices; None: the unpack + Triton `_gemm` path.
@@ -201,6 +206,13 @@ impl<'a> Engine<'a> {
     pub fn gather_f32(&self, src: u64, dst: u64, count: usize) -> Result<(), EngineError> {
         self.comm
             .all_gather(src, dst, count, DataType::F32, self.s)?;
+        Ok(())
+    }
+
+    /// An all-gather of `count` f64 words (the full-vocab chain's GumbelTop2 / nucleus records).
+    pub fn gather_f64(&self, src: u64, dst: u64, count: usize) -> Result<(), EngineError> {
+        self.comm
+            .all_gather(src, dst, count, DataType::F64, self.s)?;
         Ok(())
     }
 

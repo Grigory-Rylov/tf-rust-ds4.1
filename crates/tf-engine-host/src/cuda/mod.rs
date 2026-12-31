@@ -39,6 +39,7 @@ pub mod cuda_triton;
 pub mod cuda_vit;
 pub mod cuda_weights;
 pub mod dspark_layout;
+pub mod dsv41_sampling;
 pub mod elf;
 pub mod exact;
 pub mod exl3_experts;

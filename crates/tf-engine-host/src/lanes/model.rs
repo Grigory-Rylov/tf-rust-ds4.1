@@ -39,6 +39,7 @@ use crate::model_plan::{self, ModelPlanError};
 use crate::ops::{self, Ops};
 use crate::pfdense;
 use crate::prompt::{self, Arena, Caches, Chunk, EngramHost, Engine, Rope, Shared, Span};
+use crate::dsv41_sampling;
 use crate::x3gm;
 use crate::x3ld;
 use crate::rank_cache;
@@ -424,6 +425,10 @@ pub struct Model<'a> {
     pub x3ld: x3ld::Kernels<'a>,
     pub x3ld_epi: bool,
     pub x3ld_epi_pd: u32,
+    /// sampling.cu's native kernels (`dsv41_sampling`): the DSpark chain and the full-vocab Markov-Gumbel chain.
+    pub sampling: dsv41_sampling::SamplingKernels<'a>,
+    /// glue.cu's DSpark candidates and full-vocab Markov scoring (`dsv41_glue`).
+    pub glue: dsv41_sampling::GlueKernels<'a>,
     pub streams: usize,
     pub round_ms: Vec<f64>,
     pub round_rows: usize,
@@ -631,6 +636,35 @@ impl<'a> Model<'a> {
         let x3ld = x3ld::Kernels::load(driver, optin, tf_kernels::X3LD, tf_kernels::X3LD_EPI)?;
         let x3ld_epi = serve_knobs::x3ld_epi(&environment::ProcessEnv)?;
         let x3ld_epi_pd = serve_knobs::x3ld_epi_pd(&environment::ProcessEnv)?;
+        // sampling.cu / glue.cu: the DSpark device chain, candidates and full-vocab Markov chain (symbols optional)
+        let sampling = dsv41_sampling::SamplingKernels::load(driver, tf_kernels::SAMPLING);
+        let glue = dsv41_sampling::GlueKernels::load(driver, tf_kernels::GLUE);
+        eprintln!(
+            "draft device kernels: chain={} search={} full_chain={} full_nuc={} stats={} | cands={} markov_full={} markov_fp8={} cands_markov={}",
+            sampling.has_draft_chain(),
+            sampling.has_draft_chain_search(),
+            sampling.has_full_chain(),
+            sampling.has_full_nuc(),
+            sampling.has_stats_pack(),
+            glue.has_cands(),
+            glue.has_markov_full(),
+            glue.has_markov_fp8(),
+            glue.has_cands_markov(),
+        );
+        // TF_DSV41_NUCLEUS (default 512, 0 disables): the host sampler's nucleus candidate count.
+        crate::sampling::set_nucleus_count(serve_knobs::nucleus(&environment::ProcessEnv)?);
+        if serve_knobs::samp_batch(&environment::ProcessEnv)? {
+            eprintln!("sampling: TF_DSV41_SAMP_BATCH=1 is not in this build (the host sampler draws each row)");
+        }
+        if serve_knobs::sampled_cal(&environment::ProcessEnv)? {
+            eprintln!("sampling: TF_DSV41_SAMPLED_CAL is not in this build (the cost table is fixed)");
+        }
+        if let Some(v) = serve_knobs::expert_topp(&environment::ProcessEnv)? {
+            eprintln!("router: TF_DSV41_EXPERT_TOPP={v} is not in this build (no expert top-p prune)");
+        }
+        if serve_knobs::stream_lazy(&environment::ProcessEnv)? {
+            eprintln!("long-context: TF_DSV41_STREAM_LAZY is not in this build");
+        }
         eprintln!(
             "x3ld: epi={} pd={} (gu pd 1) optin={} B; instances: ld {}/15, epi {}/18; decode paths: x3ld_epi -> plain \
              x3ld -> grouped_cp_kernel fallback",
@@ -693,6 +727,8 @@ impl<'a> Model<'a> {
             x3ld: &x3ld,
             x3ld_epi,
             x3ld_epi_pd,
+            sampling: &sampling,
+            glue: &glue,
             ops: &ops,
             exact: &ex,
             pfd: pfd.as_ref(),
@@ -728,6 +764,8 @@ impl<'a> Model<'a> {
             x3ld: &x3ld,
             x3ld_epi,
             x3ld_epi_pd,
+            sampling: &sampling,
+            glue: &glue,
             ops: &ops,
             exact: &ex,
             pfd: pfd.as_ref(),
@@ -884,6 +922,8 @@ impl<'a> Model<'a> {
             x3ld,
             x3ld_epi,
             x3ld_epi_pd,
+            sampling,
+            glue,
             ops,
             ex,
             t,
@@ -967,6 +1007,8 @@ impl<'a> Model<'a> {
             x3ld: &self.x3ld,
             x3ld_epi: self.x3ld_epi,
             x3ld_epi_pd: self.x3ld_epi_pd,
+            sampling: &self.sampling,
+            glue: &self.glue,
             ops: &self.ops,
             exact: &self.ex,
             pfd: self.pfd.as_ref(),

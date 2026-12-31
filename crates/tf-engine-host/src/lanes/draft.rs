@@ -21,11 +21,14 @@ use std::ffi::c_void;
 
 use crate::cuda_abi::CaptureMode;
 use crate::cuda_runtime::{self, Exec};
+use crate::dsv41_sampling;
 use crate::engine::EngineError;
+use crate::environment;
 use crate::exl3_experts;
 use crate::exl3_linear::{self, DType};
 use crate::markov_tokens;
 use crate::prompt::{self, Arena, Chunk, Engine};
+use crate::serve_knobs;
 use crate::tri;
 use crate::tri_attn;
 use crate::tri_basic;
@@ -142,6 +145,11 @@ impl PassGraphs {
         self.map.clear();
     }
 
+    /// Drops every captured pass graph (a failed device launch re-captures the host path).
+    pub fn clear(&mut self) {
+        self.map.clear();
+    }
+
     pub fn count(&self) -> usize {
         self.map.len()
     }
@@ -187,6 +195,52 @@ impl PassGraphs {
 pub struct Key {
     pub streams: u32,
     pub steps: u32,
+}
+
+/// The device path a pass takes: the host Markov loop, the native candidate chain, or the full-vocab chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftPath {
+    Host,
+    Chain,
+    Full,
+}
+
+/// The device draft-chain state (`dspark_dev.zig`'s `Dev`/`Chain` + `initFull`/`initMarkovFp8`): the arena buffers,
+/// the knobs and the symbol availability the pass chooses its path with.
+pub struct DraftDev {
+    pub chain_enabled: bool,
+    pub chain_cuda: bool,
+    pub chain_ok: bool,
+    pub full_ok: bool,
+    pub fp8_on: bool,
+    pub nuc_ok: bool,
+    pub full_nuc_gamma: f64,
+    pub mk_full: u8,
+    pub world: usize,
+    pub k: usize,
+    pub v: usize,
+    pub vocab: usize,
+    pub vocab_lo: usize,
+    pub rank: usize,
+    pub hidden: usize,
+    pub rows_max: usize,
+    pub cand_send: u64,
+    pub cand_gather: u64,
+    pub cand_scr: u64,
+    pub chain_slots: u64,
+    pub chain_out: u64,
+    pub anchor_scores: u64,
+    pub full_params: u64,
+    pub full_part: u64,
+    pub full_local: u64,
+    pub full_gath: u64,
+    pub full_nuc_part: u64,
+    pub full_nuc_local: u64,
+    pub full_nuc_gath: u64,
+    pub full_row_ids: u64,
+    pub full_pos: u64,
+    pub mk_w2_fp8: u64,
+    pub mk_w2_scales: u64,
 }
 
 /// The drafter's buffers and the Markov loop's state, and the last pass's drafts and confidences.
@@ -265,6 +319,12 @@ pub struct Drafter {
     pub arows: u64,
     // the pass's graphs (BatchDraftGraph: one a streams and steps; null: eager)
     pub graphs: Option<*mut PassGraphs>,
+    // the device draft chain / full-vocab chain state (None: the host path)
+    pub dev: Option<DraftDev>,
+    /// A device launch failed: the host path from here on.
+    pub dev_off: bool,
+    /// The proposal calibration (alpha/beta Markov-score scales, draft top_p override).
+    pub cal: dsv41_sampling::ProposalCal,
     // the last pass on the host: each stream's drafts and confidences (`steps` of them)
     pub streams: usize,
     pub steps: usize,
@@ -420,6 +480,128 @@ impl Drafter {
         let ao = a.take(ring * hd * 2)?;
         let apos = a.take(ring * 8)?;
         let arows = a.take(ring * 8)?;
+        // The device draft path (`dspark_dev.zig`'s Dev / Chain / initFull / initMarkovFp8): knobs, symbols, buffers.
+        let env = environment::ProcessEnv;
+        let cal = serve_knobs::proposal_cal(&env)?;
+        let device_on = serve_knobs::draft_graphs(&env)? != 0;
+        let chain_enabled = serve_knobs::draft_chain(&env)?;
+        let chain_cuda = serve_knobs::draft_chain_cuda(&env)?;
+        let mk_full = serve_knobs::markov_full(&env)?;
+        let mk_fp8 = serve_knobs::markov_fp8(&env)?;
+        let ds_nuc_want = serve_knobs::ds_draft_nuc(&env)?;
+        let full_nuc_gamma = serve_knobs::ds_nuc_gamma(&env)?;
+        let world = e.world;
+        let v = e.w.head.n as usize;
+        let vocab = c.vocab as usize;
+        let vocab_lo = e.w.vocab_lo;
+        let k = dsv41_sampling::chain_k(world);
+        let rows_max = MAX_ROWS;
+        let chain_ok = chain_enabled
+            && chain_cuda
+            && e.sampling.has_draft_chain()
+            && e.glue.has_cands()
+            && k > 0
+            && rank > 0
+            && rank <= 512
+            && d > 0;
+        let full_ok = mk_full > 0
+            && rank == 256
+            && world == 2
+            && v > 0
+            && d > 0
+            && e.sampling.has_full_chain()
+            && e.glue.has_markov_full();
+        let fp8_ok = full_ok && mk_fp8 && rank == 256 && e.glue.has_markov_fp8();
+        let nuc_ok = full_ok
+            && ds_nuc_want
+            && e.sampling.has_full_nuc()
+            && (v + dsv41_sampling::FULL_NUC_CHUNK - 1) / dsv41_sampling::FULL_NUC_CHUNK
+                <= dsv41_sampling::FULL_NUC_CHUNKS_MAX;
+        let mut dev = None;
+        if device_on && (chain_ok || full_ok) {
+            let cand_send = a.take(rows_max * 2 * k.max(1) * 4)?;
+            let cand_gather = a.take(rows_max * 2 * k.max(1) * 4 * world)?;
+            let cand_scr = a.take(rows_max * 8 * k.max(1) * 8)?;
+            let chain_slots = a.take(
+                dsv41_sampling::CHAIN_SLOTS_MAX * std::mem::size_of::<dsv41_sampling::DraftChainSlot>(),
+            )?;
+            let chain_out = a.take(3 * rows_max * 4)?;
+            let anchor_scores = a.take(4 * v * 4)?;
+            let full_params = a.take(
+                dsv41_sampling::CHAIN_SLOTS_MAX * std::mem::size_of::<dsv41_sampling::FullSlotParam>(),
+            )?;
+            let full_part = a.take(4 * 128 * 32)?;
+            let full_local = a.take(4 * 32)?;
+            let full_gath = a.take(world * 256)?;
+            let full_nuc_part = a.take(
+                4 * dsv41_sampling::FULL_NUC_CHUNKS_MAX * dsv41_sampling::FULL_NUC_RECORD_BYTES,
+            )?;
+            let full_nuc_local = a.take(4 * dsv41_sampling::FULL_NUC_RECORD_BYTES)?;
+            let full_nuc_gath = a.take(world * 4 * dsv41_sampling::FULL_NUC_RECORD_BYTES)?;
+            let full_row_ids = a.take(rows_max * 8)?;
+            let full_pos = a.take(rows_max * 8)?;
+            let mut mk_w2_fp8 = 0u64;
+            let mut mk_w2_scales = 0u64;
+            let mut fp8_on = false;
+            if fp8_ok {
+                let q_bytes = v * rank;
+                let s_bytes = ((v + 31) / 32) * (rank / 32);
+                let q = a.take(q_bytes)?;
+                let s = a.take(s_bytes)?;
+                e.glue
+                    .markov_pack_fp8(e.s, ds.markov_head, vocab_lo as u32, v, vocab as u32, rank, q, s)?;
+                e.s.synchronize()?;
+                mk_w2_fp8 = q;
+                mk_w2_scales = s;
+                fp8_on = true;
+            }
+            dev = Some(DraftDev {
+                chain_enabled,
+                chain_cuda,
+                chain_ok,
+                full_ok,
+                fp8_on,
+                nuc_ok,
+                full_nuc_gamma,
+                mk_full,
+                world,
+                k,
+                v,
+                vocab,
+                vocab_lo,
+                rank,
+                hidden: d,
+                rows_max,
+                cand_send,
+                cand_gather,
+                cand_scr,
+                chain_slots,
+                chain_out,
+                anchor_scores,
+                full_params,
+                full_part,
+                full_local,
+                full_gath,
+                full_nuc_part,
+                full_nuc_local,
+                full_nuc_gath,
+                full_row_ids,
+                full_pos,
+                mk_w2_fp8,
+                mk_w2_scales,
+            });
+            eprintln!(
+                "draft device path: chain={} full={} fp8={} nuc={} (k={}, V={}, R={})",
+                chain_ok, full_ok, fp8_on, nuc_ok, k, v, rank
+            );
+        } else if device_on {
+            if chain_enabled && !chain_ok {
+                eprintln!("draft chain: disabled (kernels missing or DRAFT_CHAIN_CUDA=0)");
+            }
+            if mk_full > 0 && !full_ok {
+                eprintln!("draft full: disabled (kernels missing, rank!=256, world!=2 or V=0)");
+            }
+        }
         Ok(Drafter {
             ds,
             n,
@@ -483,6 +665,9 @@ impl Drafter {
             apos,
             arows,
             graphs: None,
+            dev,
+            dev_off: false,
+            cal,
             streams: 0,
             steps: 0,
             drafts: [[0; MAX_BLOCK]; MAX_STREAMS],
@@ -664,6 +849,325 @@ impl Drafter {
         Ok(())
     }
 
+    /// The device path this pass takes (`Host` when the knobs/symbols/shapes refuse it).
+    fn device_path(&self, n_streams: usize, probe: Option<Probe>) -> DraftPath {
+        if probe.is_some() || self.dev_off {
+            return DraftPath::Host;
+        }
+        let Some(dev) = self.dev.as_ref() else {
+            return DraftPath::Host;
+        };
+        let n = self.n;
+        let rows = n_streams * n;
+        if n_streams == 0 || n_streams > dsv41_sampling::CHAIN_SLOTS_MAX || rows > MAX_ROWS || n == 0 {
+            return DraftPath::Host;
+        }
+        // The Zig's `use_full` runs the full-vocab chain only for sampled drafts; the Rust drafter is greedy, so its
+        // native chain path (the Zig's greedy path) is the fast path and the full-vocab chain is the fallback.
+        if dev.chain_enabled
+            && dev.chain_ok
+            && dsv41_sampling::chain_shape_ok(dev.world, dev.k, n, n_streams)
+        {
+            return DraftPath::Chain;
+        }
+        // the full-vocab chain (`Dev.fullReady`): world 2, rank 256, one group (`slots <= min(4, 16 / width)`),
+        // width <= FULL_WIDTH_MAX (FULL5 at MARKOV_FULL >= 2), and the gumbel chunks fit `full_part` (128).
+        let group_max = dsv41_sampling::full_group_slots(n);
+        let chunk_sz = if n_streams == 2 { 1024 } else { 2048 };
+        let chunks = (dev.v + chunk_sz - 1) / chunk_sz;
+        if dev.mk_full > 0
+            && dev.full_ok
+            && dev.world == 2
+            && dev.rank == 256
+            && n <= dsv41_sampling::FULL_WIDTH_MAX
+            && (dev.mk_full >= 2 || n <= 3)
+            && group_max >= 1
+            && n_streams <= group_max
+            && chunks <= 128
+        {
+            return DraftPath::Full;
+        }
+        DraftPath::Host
+    }
+
+    /// Uploads the per-pass chain inputs (`dspark_dev.zig`'s `issueNative` / `launchFull` staging): the chain's
+    /// `DraftChainSlot` array, and the full chain's row ids / positions / `FullSlotParam`s.
+    fn stage_device(
+        &self,
+        e: &Engine<'_>,
+        tokens: &[i64],
+        q0: &[i64],
+        n_streams: usize,
+        path: DraftPath,
+    ) -> Result<(), EngineError> {
+        let Some(dev) = self.dev.as_ref() else {
+            return Ok(());
+        };
+        let n = self.n;
+        let s_cap = n_streams.min(dsv41_sampling::CHAIN_SLOTS_MAX);
+        if s_cap == 0 {
+            return Ok(());
+        }
+        let mut anchors = [0u32; dsv41_sampling::CHAIN_SLOTS_MAX];
+        let mut params = [dsv41_sampling::DraftParams::greedy(0); dsv41_sampling::CHAIN_SLOTS_MAX];
+        for s in 0..s_cap {
+            anchors[s] = tokens[s] as u32;
+            params[s] = dsv41_sampling::DraftParams::greedy(q0[s] as u64);
+        }
+        if path == DraftPath::Chain {
+            let mut slots = [dsv41_sampling::DraftChainSlot::default(); dsv41_sampling::CHAIN_SLOTS_MAX];
+            let count = dsv41_sampling::stage_chain_slots(
+                &anchors[..s_cap],
+                &params[..s_cap],
+                &self.cal,
+                &mut slots,
+            )?;
+            prompt::upload(
+                e,
+                dev.chain_slots,
+                &slots[..count],
+                count * std::mem::size_of::<dsv41_sampling::DraftChainSlot>(),
+            )?;
+        } else if path == DraftPath::Full {
+            let rows = s_cap * n;
+            let mut row_ids = [0i64; MAX_ROWS];
+            let mut pos = [0i64; MAX_ROWS];
+            let mut fp = [dsv41_sampling::FullSlotParam::default(); dsv41_sampling::CHAIN_SLOTS_MAX];
+            for s in 0..s_cap {
+                for i in 0..n {
+                    let idx = s * n + i;
+                    row_ids[idx] = if i == 0 { tokens[s] } else { self.noise };
+                    pos[idx] = q0[s] + i as i64;
+                }
+                fp[s] = dsv41_sampling::full_slot_param(&params[s], &self.cal);
+            }
+            prompt::upload(e, dev.full_row_ids, &row_ids[..rows], rows * 8)?;
+            prompt::upload(e, dev.full_pos, &pos[..rows], rows * 8)?;
+            prompt::upload(
+                e,
+                dev.full_params,
+                &fp[..s_cap],
+                s_cap * std::mem::size_of::<dsv41_sampling::FullSlotParam>(),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `TF_DSV41_DRAFT_CHAIN`: the exact top-k candidates of each rank's logits, their all-gather and the native
+    /// CUDA chain over the gathered candidates (one group of `S` slots, the gathered region [W][S n][2k]).
+    fn chain_launches(&self, e: &Engine<'_>, n_streams: usize) -> Result<(), EngineError> {
+        let dev = self.dev.as_ref().ok_or(EngineError::NoDrafter)?;
+        let n = self.n;
+        let rows = n_streams * n;
+        let k = dev.k;
+        let v = dev.v;
+        let id0 = dev.vocab_lo as u32;
+        let parts = 8usize;
+        e.glue
+            .cands_fast(e.s, self.local, v, rows, v, k, id0, parts, dev.cand_scr, dev.cand_send)?;
+        e.gather_f32(dev.cand_send, dev.cand_gather, rows * 2 * k)?;
+        let (out_d, out_c, out_m) = dsv41_sampling::chain_out_ptrs(dev.chain_out, dev.rows_max);
+        e.sampling.draft_chain(
+            e.s,
+            dev.cand_gather,
+            dev.world,
+            k,
+            n,
+            n_streams,
+            n_streams,
+            self.ds.markov_embed,
+            self.ds.markov_head,
+            self.xc,
+            self.confw,
+            dev.hidden,
+            dev.rank,
+            true,
+            dev.chain_slots,
+            out_d,
+            out_c,
+            out_m,
+            self.cal.alpha,
+            self.cal.beta,
+            0,
+        )?;
+        Ok(())
+    }
+
+    /// `TF_DSV41_MARKOV_FULL`: the full-vocab keyed Markov-Gumbel chain (`Dev.launchFull`), `full_group_slots(n)`
+    /// slots a group, `steps` sequential steps, then the confidence head's `ds_conf_finalize`.
+    fn full_launches(&self, e: &Engine<'_>, n_streams: usize, steps: usize) -> Result<(), EngineError> {
+        let dev = self.dev.as_ref().ok_or(EngineError::NoDrafter)?;
+        let n = self.n;
+        let v = dev.v;
+        let ld = v;
+        let id0 = dev.vocab_lo as u32;
+        let world = dev.world;
+        let vocab = dev.vocab as u32;
+        let rank = dev.rank;
+        let d = dev.hidden;
+        let w1 = self.ds.markov_embed;
+        let w2 = self.ds.markov_head;
+        let cw = self.confw;
+        let group_max = dsv41_sampling::full_group_slots(n);
+        if group_max == 0 {
+            return Err(EngineError::BadDraftPass);
+        }
+        let greedy = dsv41_sampling::DraftParams::greedy(0);
+        let fparam = dsv41_sampling::full_slot_param(&greedy, &self.cal);
+        let (out_d0, out_c0, out_m0) = dsv41_sampling::chain_out_ptrs(dev.chain_out, dev.rows_max);
+        let mut g0 = 0usize;
+        while g0 < n_streams {
+            let g_slots = (n_streams - g0).min(group_max);
+            let row_off = g0 * n;
+            let lg = self.local + (row_off * v * 4) as u64;
+            let row_ids = dev.full_row_ids + (row_off * 8) as u64;
+            let pos = dev.full_pos + (row_off * 8) as u64;
+            let sparams = dev.full_params
+                + (g0 * std::mem::size_of::<dsv41_sampling::FullSlotParam>()) as u64;
+            let out_d = out_d0 + (row_off * 4) as u64;
+            let out_c = out_c0 + (row_off * 4) as u64;
+            let out_m = out_m0 + (row_off * 4) as u64;
+            let hid = self.xc + (row_off * d * 2) as u64;
+            let fparams = [fparam; dsv41_sampling::FULL_SLOTS_MAX];
+            let alg = dsv41_sampling::full_alg(dev.nuc_ok, &fparams[..g_slots]);
+            let chunk_sz = if g_slots == 2 { 1024 } else { 2048 };
+            for step_i in 0..steps {
+                let (alpha, beta) = if step_i == 0 {
+                    (self.cal.alpha, self.cal.beta)
+                } else {
+                    (self.cal.alpha_tail, self.cal.beta_tail)
+                };
+                if dev.fp8_on {
+                    e.glue.markov_scores_full_fp8(
+                        e.s,
+                        lg,
+                        ld,
+                        v,
+                        id0,
+                        g_slots,
+                        n,
+                        n,
+                        step_i,
+                        vocab,
+                        row_ids,
+                        out_d,
+                        w1,
+                        dev.mk_w2_fp8,
+                        dev.mk_w2_scales,
+                        rank,
+                        alpha,
+                        beta,
+                        dev.anchor_scores,
+                    )?;
+                } else {
+                    e.glue.markov_scores_full(
+                        e.s,
+                        lg,
+                        ld,
+                        v,
+                        id0,
+                        g_slots,
+                        n,
+                        n,
+                        step_i,
+                        vocab,
+                        row_ids,
+                        out_d,
+                        w1,
+                        w2,
+                        rank,
+                        alpha,
+                        beta,
+                        dev.anchor_scores,
+                    )?;
+                }
+                if alg == 2 {
+                    e.sampling.full_nuc64_local(
+                        e.s,
+                        dev.anchor_scores,
+                        v,
+                        dsv41_sampling::FULL_NUC_CHUNK,
+                        id0,
+                        g_slots,
+                        n,
+                        step_i,
+                        pos,
+                        sparams,
+                        dev.full_nuc_part,
+                        dev.full_nuc_local,
+                    )?;
+                    e.gather_f64(
+                        dev.full_nuc_local,
+                        dev.full_nuc_gath,
+                        dsv41_sampling::FULL_NUC_RECORD_F64 * g_slots,
+                    )?;
+                    e.sampling.full_nuc64_merge(
+                        e.s,
+                        dev.full_nuc_gath,
+                        world,
+                        g_slots,
+                        n,
+                        step_i,
+                        pos,
+                        sparams,
+                        dev.full_nuc_gamma,
+                        out_d,
+                        out_m,
+                    )?;
+                } else {
+                    e.sampling.full_gumbel_top2_local(
+                        e.s,
+                        dev.anchor_scores,
+                        v,
+                        chunk_sz,
+                        id0,
+                        g_slots,
+                        n,
+                        step_i,
+                        pos,
+                        sparams,
+                        dev.full_part,
+                        dev.full_local,
+                    )?;
+                    e.gather_f64(
+                        dev.full_local,
+                        dev.full_gath,
+                        dsv41_sampling::GUMBEL_TOP2_F64 * g_slots,
+                    )?;
+                    e.sampling.full_gumbel_top2_merge(
+                        e.s,
+                        dev.full_gath,
+                        world,
+                        g_slots,
+                        n,
+                        step_i,
+                        sparams,
+                        out_d,
+                        out_m,
+                    )?;
+                }
+            }
+            e.sampling.full_conf_finalize(
+                e.s,
+                hid,
+                cw,
+                w1,
+                row_ids,
+                out_d,
+                d,
+                rank,
+                g_slots,
+                n,
+                n,
+                steps,
+                vocab as usize,
+                out_c,
+            )?;
+            g0 += g_slots;
+        }
+        Ok(())
+    }
+
     /// BatchDraftGraph.run for N streams (tokens at positions q0 in slots): each stream's `steps` drafts and their
     /// confidences into drafts / confs. Each slot's rings hold its positions before q0 (absorbed).
     #[allow(clippy::too_many_arguments)]
@@ -722,39 +1226,77 @@ impl Drafter {
             ho[i * ts] = tokens[i];
         }
         prompt::upload(e, self.out, &ho, n_streams * ts * 8)?;
-        match self.graphs {
-            Some(g) if probe.is_none() => unsafe {
-                (*g).run(self, e, ch, pool, n_streams, steps)?;
-            },
-            _ => self.body(e, ch, pool, n_streams, steps, probe)?,
+        let path = self.device_path(n_streams, probe);
+        if path != DraftPath::Host {
+            self.stage_device(e, tokens, q0, n_streams, path)?;
         }
+        let run = match self.graphs {
+            Some(g) if probe.is_none() => unsafe { (*g).run(self, e, ch, pool, n_streams, steps) },
+            _ => self.body(e, ch, pool, n_streams, steps, probe),
+        };
+        if let Err(err) = run {
+            if path != DraftPath::Host && !self.dev_off {
+                eprintln!("draft device path failed ({err}); the host path from here on");
+                self.dev_off = true;
+                if let Some(g) = self.graphs {
+                    unsafe { (*g).clear() };
+                }
+                self.body(e, ch, pool, n_streams, steps, probe)?;
+            } else {
+                return Err(err);
+            }
+        }
+        let used_device = path != DraftPath::Host && !self.dev_off;
         // one host read: the drafts and the confidences
         e.s.synchronize()?;
-        let mut hc = [0f32; MAX_STREAMS * MAX_BLOCK];
-        e.d.check(
-            unsafe {
-                (e.d.api.cuMemcpyDtoH_v2)(
-                    ho.as_mut_ptr() as *mut c_void,
-                    self.out,
-                    n_streams * ts * 8,
-                )
-            },
-            "cuMemcpyDtoH",
-        )?;
-        e.d.check(
-            unsafe {
-                (e.d.api.cuMemcpyDtoH_v2)(
-                    hc.as_mut_ptr() as *mut c_void,
-                    self.conf,
-                    n_streams * steps * 4,
-                )
-            },
-            "cuMemcpyDtoH",
-        )?;
-        for i in 0..n_streams {
-            for j in 0..steps {
-                self.drafts[i][j] = ho[i * ts + 1 + j];
-                self.confs[i][j] = hc[i * steps + j];
+        if used_device {
+            let dev = self.dev.as_ref().ok_or(EngineError::NoDrafter)?;
+            let rows_max = dev.rows_max;
+            let mut words = [0u32; 3 * MAX_ROWS];
+            e.d.check(
+                unsafe {
+                    (e.d.api.cuMemcpyDtoH_v2)(
+                        words.as_mut_ptr() as *mut c_void,
+                        dev.chain_out,
+                        dsv41_sampling::chain_out_words(rows_max) * 4,
+                    )
+                },
+                "cuMemcpyDtoH",
+            )?;
+            for i in 0..n_streams {
+                for j in 0..steps {
+                    self.drafts[i][j] =
+                        dsv41_sampling::draft_of(&words, rows_max, i, j, n) as i64;
+                    self.confs[i][j] = dsv41_sampling::conf_of(&words, rows_max, i, j, n);
+                }
+            }
+        } else {
+            let mut hc = [0f32; MAX_STREAMS * MAX_BLOCK];
+            e.d.check(
+                unsafe {
+                    (e.d.api.cuMemcpyDtoH_v2)(
+                        ho.as_mut_ptr() as *mut c_void,
+                        self.out,
+                        n_streams * ts * 8,
+                    )
+                },
+                "cuMemcpyDtoH",
+            )?;
+            e.d.check(
+                unsafe {
+                    (e.d.api.cuMemcpyDtoH_v2)(
+                        hc.as_mut_ptr() as *mut c_void,
+                        self.conf,
+                        n_streams * steps * 4,
+                    )
+                },
+                "cuMemcpyDtoH",
+            )?;
+            for i in 0..n_streams {
+                for j in 0..steps {
+                    self.drafts[i][j] = ho[i * ts + 1 + j];
+                    self.confs[i][j] = hc[i * steps + j];
+                }
             }
         }
         self.streams = n_streams;
@@ -858,59 +1400,65 @@ impl Drafter {
             &[DType::F32],
         )?;
         Probe::check(probe, Point::Local, s, self.local)?;
-        // the Markov loop: out [N, steps + 1], each stream's last token first
-        let ts = steps + 1;
-        for i in 0..steps {
-            let (launches, send) =
-                self.mk
-                    .local_best(t, self.local, self.out, ts, n_streams, n, i, self.msc)?;
-            e.run_triton_all(&launches)?;
-            if let Some(send) = send {
-                let g = MarkovGather { e, dst: self.mg };
-                let gaddr = g.run(send, n_streams)?;
-                let l = self
-                    .mk
-                    .pick(t, gaddr, self.mk.world, self.out, ts, n_streams, i)?;
-                e.run_triton(&l)?;
+        match self.device_path(n_streams, probe) {
+            DraftPath::Chain => self.chain_launches(e, n_streams)?,
+            DraftPath::Full => self.full_launches(e, n_streams, steps)?,
+            DraftPath::Host => {
+                // the Markov loop: out [N, steps + 1], each stream's last token first
+                let ts = steps + 1;
+                for i in 0..steps {
+                    let (launches, send) =
+                        self.mk
+                            .local_best(t, self.local, self.out, ts, n_streams, n, i, self.msc)?;
+                    e.run_triton_all(&launches)?;
+                    if let Some(send) = send {
+                        let g = MarkovGather { e, dst: self.mg };
+                        let gaddr = g.run(send, n_streams)?;
+                        let l = self
+                            .mk
+                            .pick(t, gaddr, self.mk.world, self.out, ts, n_streams, i)?;
+                        e.run_triton(&l)?;
+                    }
+                }
+                Probe::check(probe, Point::Markov, s, self.out)?;
+                // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T
+                let rank = c.dspark_markov_rank as usize;
+                let w = d + rank;
+                prompt::fill(e, ch.invalid, 0, 4)?;
+                for i in 0..n_streams {
+                    e.ops.gather_rows(
+                        e.s,
+                        self.ds.markov_embed,
+                        c.vocab as usize,
+                        self.out + (i * ts * 8) as u64,
+                        self.embs + (i * steps * rank * 2) as u64,
+                        rank * 2,
+                        steps,
+                        ch.invalid,
+                    )?;
+                    e.ops.to_f32(
+                        e.s,
+                        self.xc + (i * n * d * 2) as u64,
+                        self.xcf + (i * steps * d * 4) as u64,
+                        steps * d,
+                    )?;
+                }
+                e.ops.to_f32(e.s, self.embs, self.ef, n_streams * steps * rank)?;
+                e.ops
+                    .copy_rows(e.s, self.xcf, d * 4, self.conf_in, w * 4, d * 4, n_streams * steps)?;
+                e.ops.copy_rows(
+                    e.s,
+                    self.ef,
+                    rank * 4,
+                    self.conf_in + (d * 4) as u64,
+                    w * 4,
+                    rank * 4,
+                    n_streams * steps,
+                )?;
+                e.blas
+                    .xv(self.conf_in, self.confw, self.conf, n_streams * steps, w)?;
             }
         }
-        Probe::check(probe, Point::Markov, s, self.out)?;
-        // the confidence head: [xc (fp32), the embedding rows the steps read (fp32)] @ conf^T, a stream's first steps rows
-        let rank = c.dspark_markov_rank as usize;
-        let w = d + rank;
-        prompt::fill(e, ch.invalid, 0, 4)?;
-        for i in 0..n_streams {
-            e.ops.gather_rows(
-                e.s,
-                self.ds.markov_embed,
-                c.vocab as usize,
-                self.out + (i * ts * 8) as u64,
-                self.embs + (i * steps * rank * 2) as u64,
-                rank * 2,
-                steps,
-                ch.invalid,
-            )?;
-            e.ops.to_f32(
-                e.s,
-                self.xc + (i * n * d * 2) as u64,
-                self.xcf + (i * steps * d * 4) as u64,
-                steps * d,
-            )?;
-        }
-        e.ops.to_f32(e.s, self.embs, self.ef, n_streams * steps * rank)?;
-        e.ops
-            .copy_rows(e.s, self.xcf, d * 4, self.conf_in, w * 4, d * 4, n_streams * steps)?;
-        e.ops.copy_rows(
-            e.s,
-            self.ef,
-            rank * 4,
-            self.conf_in + (d * 4) as u64,
-            w * 4,
-            rank * 4,
-            n_streams * steps,
-        )?;
-        e.blas
-            .xv(self.conf_in, self.confw, self.conf, n_streams * steps, w)?;
         Ok(())
     }
 
