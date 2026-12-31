@@ -49,6 +49,7 @@ use crate::tri_markov::OutType;
 use crate::tri_norm;
 use crate::weights::{Experts, Layer, Linear, Weights};
 use crate::x3gm;
+use crate::x3ld;
 
 /// The indexer's `[rows, n_comp]` keys a row block holds at most (model.py: `rb * n_comp <= 2^26 / 4` past 16 rows).
 pub const KEY_ELEMS: usize = 1 << 24;
@@ -175,6 +176,10 @@ pub struct Engine<'a> {
     pub gm_v2: x3gm::GmMode,
     pub gm_v3: bool,
     pub gm_gu2: bool,
+    /// TF_DSV41_X3LD_EPI / _PD: the decode MoE's x3ld expert streamer with fused epilogues (served: on, pd 2).
+    pub x3ld: &'a x3ld::Kernels<'a>,
+    pub x3ld_epi: bool,
+    pub x3ld_epi_pd: u32,
     pub ops: &'a Ops<'a>,
     pub exact: &'a Exact<'a>,
     /// TF_DSV41_PF_DENSE=fused's choices; None: the unpack + Triton `_gemm` path.
@@ -885,6 +890,7 @@ pub fn decode_scratch<'e, 'a>(
     sc.count = take_zero(e, a, sz[11])?;
     sc.members = a.take(sz[12])?;
     fill32(e, sc.members, 0xffff_ffff, sz[12] / 4)?;
+    sc.epi_ticket = take_zero(e, a, sz[13])?;
     Ok(sc)
 }
 
@@ -2353,6 +2359,7 @@ pub fn moe(e: &Engine<'_>, ch: &mut Chunk, li: usize) -> Result<(), EngineError>
     if n < exl3_experts::EXACT_ROWS {
         exl3_experts::decode(
             e.ex,
+            e.x3ld,
             e.s,
             &lay.experts,
             &ch.xsd,
@@ -2363,6 +2370,8 @@ pub fn moe(e: &Engine<'_>, ch: &mut Chunk, li: usize) -> Result<(), EngineError>
             ch.pm,
             n,
             c.swiglu_limit,
+            e.x3ld_epi,
+            e.x3ld_epi_pd,
         )?;
     } else {
         // x3gm (TF_DSV41_GM_V2 / _V3): the served prefill's routed experts; the old Triton path stays as the fallback

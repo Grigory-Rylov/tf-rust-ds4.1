@@ -1204,6 +1204,7 @@ impl Drafter {
         if r < exl3_experts::EXACT_ROWS {
             exl3_experts::decode(
                 e.ex,
+                e.x3ld,
                 e.s,
                 &lay.experts,
                 &self.xsd,
@@ -1214,6 +1215,8 @@ impl Drafter {
                 self.pm,
                 r,
                 c.swiglu_limit,
+                e.x3ld_epi,
+                e.x3ld_epi_pd,
             )?;
         } else {
             exl3_experts::prompt(

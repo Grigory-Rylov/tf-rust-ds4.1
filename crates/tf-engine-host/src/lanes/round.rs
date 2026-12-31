@@ -1313,6 +1313,7 @@ fn moe<'a>(
     rd.mark(e, Phase::MRt)?;
     exl3_experts::decode(
         e.ex,
+        e.x3ld,
         e.s,
         &lay.experts,
         &ch.xsd,
@@ -1323,6 +1324,8 @@ fn moe<'a>(
         rd.pm,
         r,
         c.swiglu_limit,
+        e.x3ld_epi,
+        e.x3ld_epi_pd,
     )?;
     // the prefetch behind the experts: the next layer's attention mix and input linears (an Engram layer: the first
     // 4 MiB of its wkv), after the last layer the head

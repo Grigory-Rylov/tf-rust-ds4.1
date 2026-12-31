@@ -74,3 +74,4 @@ pub mod tri_markov;
 pub mod tri_norm;
 pub mod two_d;
 pub mod x3gm;
+pub mod x3ld;

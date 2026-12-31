@@ -4,8 +4,8 @@ use tf_config::Config;
 use tf_engine_host::knob_types::{KnobError, PfDense};
 use tf_engine_host::serve_knobs::{
     float_linear, gm_v2, gm_v3, kv_norm_store, pf_dense, pf_dense_fp8, prefill_mode, prefill_rows,
-    prefetch_ahead, prompt_split, prompt_tail, router_group_rot, stream_scratch, PrefillMode,
-    PromptTail,
+    prefetch_ahead, prompt_split, prompt_tail, router_group_rot, stream_scratch, x3ld_epi,
+    x3ld_epi_pd, PrefillMode, PromptTail,
 };
 use tf_engine_host::x3gm::GmMode;
 
@@ -34,6 +34,33 @@ fn gm_v2_v3_default_to_the_served_env_and_parse() {
     assert!(!gm_v3(&get_from(&p)).unwrap());
     let p = [("TF_DSV41_GM_V3", "1")];
     assert!(gm_v3(&get_from(&p)).unwrap());
+}
+
+#[test]
+fn x3ld_epi_defaults_to_the_served_env_and_pd_is_1_or_2() {
+    let empty: &[(&str, &str)] = &[];
+    // the served environment runs TF_DSV41_X3LD_EPI=1 and TF_DSV41_X3LD_EPI_PD=2; the Rust defaults match
+    assert!(x3ld_epi(&get_from(empty)).unwrap());
+    assert_eq!(x3ld_epi_pd(&get_from(empty)).unwrap(), 2);
+    assert_eq!(x3ld_epi(&get_from(&[("TF_DSV41_X3LD_EPI", "0")])).unwrap(), false);
+    assert!(x3ld_epi(&get_from(&[("TF_DSV41_X3LD_EPI", "1")])).unwrap());
+    assert_eq!(
+        x3ld_epi(&get_from(&[("TF_DSV41_X3LD_EPI", "2")])),
+        Err(KnobError::InvalidEnvironment)
+    );
+    for pd in [1u32, 2] {
+        let v = pd.to_string();
+        assert_eq!(
+            x3ld_epi_pd(&get_from(&[("TF_DSV41_X3LD_EPI_PD", &v)])).unwrap(),
+            pd
+        );
+    }
+    for bad in ["0", "3", "x"] {
+        assert_eq!(
+            x3ld_epi_pd(&get_from(&[("TF_DSV41_X3LD_EPI_PD", bad)])),
+            Err(KnobError::InvalidEnvironment)
+        );
+    }
 }
 
 #[test]

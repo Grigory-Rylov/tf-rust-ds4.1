@@ -40,6 +40,7 @@ use crate::ops::{self, Ops};
 use crate::pfdense;
 use crate::prompt::{self, Arena, Caches, Chunk, EngramHost, Engine, Rope, Shared, Span};
 use crate::x3gm;
+use crate::x3ld;
 use crate::rank_cache;
 use crate::rank_wants::Split;
 use crate::round::{self, Phase, PhaseTimer, Round};
@@ -419,6 +420,10 @@ pub struct Model<'a> {
     pub gm_v2: x3gm::GmMode,
     pub gm_v3: bool,
     pub gm_gu2: bool,
+    /// TF_DSV41_X3LD_EPI / _PD: the decode MoE's x3ld expert streamer with fused epilogues (served: on, pd 2).
+    pub x3ld: x3ld::Kernels<'a>,
+    pub x3ld_epi: bool,
+    pub x3ld_epi_pd: u32,
     pub streams: usize,
     pub round_ms: Vec<f64>,
     pub round_rows: usize,
@@ -619,6 +624,10 @@ impl<'a> Model<'a> {
         let gm_v2 = serve_knobs::gm_v2(&environment::ProcessEnv)?;
         let gm_v3 = serve_knobs::gm_v3(&environment::ProcessEnv)?;
         let gm_gu2 = serve_knobs::gm_gu2(&environment::ProcessEnv)?;
+        // x3ld / x3ld_epi's decode MoE images (the served exl3_block sources) and the X3LD_* knobs (served: on, pd 2)
+        let x3ld = x3ld::Kernels::load(driver, tf_kernels::X3LD, tf_kernels::X3LD_EPI)?;
+        let x3ld_epi = serve_knobs::x3ld_epi(&environment::ProcessEnv)?;
+        let x3ld_epi_pd = serve_knobs::x3ld_epi_pd(&environment::ProcessEnv)?;
 
         // the RoPE tables (the served build's bits: torch CPU pow and polar), every position a stream reaches
         let half = cfg.rope_dim as usize / 2;
@@ -669,6 +678,9 @@ impl<'a> Model<'a> {
             gm_v2,
             gm_v3,
             gm_gu2,
+            x3ld: &x3ld,
+            x3ld_epi,
+            x3ld_epi_pd,
             ops: &ops,
             exact: &ex,
             pfd: pfd.as_ref(),
@@ -701,6 +713,9 @@ impl<'a> Model<'a> {
             gm_v2,
             gm_v3,
             gm_gu2,
+            x3ld: &x3ld,
+            x3ld_epi,
+            x3ld_epi_pd,
             ops: &ops,
             exact: &ex,
             pfd: pfd.as_ref(),
@@ -854,6 +869,9 @@ impl<'a> Model<'a> {
             gm_v2,
             gm_v3,
             gm_gu2,
+            x3ld,
+            x3ld_epi,
+            x3ld_epi_pd,
             ops,
             ex,
             t,
@@ -934,6 +952,9 @@ impl<'a> Model<'a> {
             gm_v2: self.gm_v2,
             gm_v3: self.gm_v3,
             gm_gu2: self.gm_gu2,
+            x3ld: &self.x3ld,
+            x3ld_epi: self.x3ld_epi,
+            x3ld_epi_pd: self.x3ld_epi_pd,
             ops: &self.ops,
             exact: &self.ex,
             pfd: self.pfd.as_ref(),

@@ -125,6 +125,20 @@ const KERNELS: &[Kernel] = &[
         include: Some("cuda"),
         arch_specific: false,
     },
+    Kernel {
+        name: "x3ld",
+        source: "cuda/exl3_block/x3ld.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
+    Kernel {
+        name: "x3ld_epi",
+        source: "cuda/exl3_block/x3ld_epi.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
 ];
 
 fn nvcc() -> String {

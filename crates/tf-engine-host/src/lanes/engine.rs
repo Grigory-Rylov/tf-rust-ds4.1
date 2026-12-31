@@ -27,6 +27,7 @@ use crate::vision::VisionError;
 use crate::vit::VitError;
 use crate::weights::WeightsError;
 use crate::x3gm::X3gmError;
+use crate::x3ld::X3ldError;
 
 /// Every failure of the prompt path. The wrapped variants carry their source's error; the rest are the conditions
 /// prompt.zig names directly (`error.ChunkTooLong`, `error.ArenaFull`, ...).
@@ -48,6 +49,8 @@ pub enum EngineError {
     Exl3Experts(#[from] ExpertsError),
     #[error("{0}")]
     X3gm(#[from] X3gmError),
+    #[error("{0}")]
+    X3ld(#[from] X3ldError),
     /// The indexer's top-k callback (tri_index's functions return `TopKError`; there is no separate TriIndexError).
         #[error("top-k: {0}")]
     TopK(#[from] TopKError),

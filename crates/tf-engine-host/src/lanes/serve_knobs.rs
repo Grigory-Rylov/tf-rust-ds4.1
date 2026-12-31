@@ -234,12 +234,22 @@ pub fn router_group_rot<E: Env + ?Sized>(get: &E) -> Result<bool> {
     ))
 }
 
-/// TF_DSV41_X3LD_EPI (unset / 0 off, 1 on, else refused).
+/// TF_DSV41_X3LD_EPI (unset / 1 on, 0 off, else refused): the decode MoE's expert epilogues fused into the x3ld
+/// expert streamer (`x3ld_epi.cu`). The Zig default is 0; the Rust engine defaults to the served environment's 1.
 pub fn x3ld_epi<E: Env + ?Sized>(get: &E) -> Result<bool> {
     env(environment::value_bool(
         "TF_DSV41_X3LD_EPI",
         raw(get, "TF_DSV41_X3LD_EPI").as_deref(),
-        false,
+        true,
+    ))
+}
+
+/// TF_DSV41_X3LD_EPI_PD (1 or 2, default 2): the x3ld_epi launches' ring depth (PD).
+pub fn x3ld_epi_pd<E: Env + ?Sized>(get: &E) -> Result<u32> {
+    env(environment::value_u32(
+        "TF_DSV41_X3LD_EPI_PD",
+        raw(get, "TF_DSV41_X3LD_EPI_PD").as_deref(),
+        2,
     ))
 }
 

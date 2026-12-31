@@ -17,6 +17,7 @@ use crate::cuda_launch::{Args, Config};
 use crate::cuda_runtime::{Module, Stream};
 use crate::elf;
 use crate::weights::Experts;
+use crate::x3ld;
 
 /// experts.py's settings (GLM_GATEUP, GLM_DOWN by default_config; PROMPT_TILES; MMA_KB; EXACT_ROWS; DECODE_STAGES).
 pub const EXACT_ROWS: usize = 64;
@@ -56,6 +57,8 @@ pub enum ExpertsError {
     NotAPromptChunk,
     #[error("shape not supported by the served fast path")]
     UnsupportedShape,
+    #[error("x3ld: {0}")]
+    X3ld(#[from] x3ld::X3ldError),
     #[error("CUDA error: {0:?}")]
     Cuda(#[from] CudaError),
 }
@@ -451,17 +454,27 @@ pub struct DecodeScratch {
     pub ids: u64,       // int32 [maxu], zeros
     pub count: u64,     // int32 [1], zeros
     pub members: u64,   // int32 [maxu * ceil(rows / 128) * 128], -1
+    pub epi_ticket: u64, // int32 [epi_ticket_capacity()], zeros: the x3ld_epi launches' last-arrival ticket
 }
 
 impl DecodeScratch {
-    /// Bytes of each buffer, in the field order above (xg .. members); maxu = min(rows * slots, E).
+    /// The x3ld_epi ticket words the scratch holds: gate / up (expert places x member tiles x 128 columns) and down
+    /// (rows x 128 columns) of any window up to `rows`, each word zeroed between launches by its last arriver.
+    pub fn epi_ticket_capacity(rows: usize, slots: usize, d: usize, i: usize, e: usize) -> usize {
+        let maxu = (rows * slots).min(e);
+        let gu = maxu * ((rows + 15) / 16) * (i / 128);
+        let dn = rows * (d / 128);
+        gu.max(dn)
+    }
+
+    /// Bytes of each buffer, in the field order above (xg .. epi_ticket); maxu = min(rows * slots, E).
     pub fn sizes(
         rows: usize,
         slots: usize,
         d: usize,
         i: usize,
         e: usize,
-    ) -> Result<[usize; 13], ExpertsError> {
+    ) -> Result<[usize; 14], ExpertsError> {
         let p = rows * slots;
         let maxu = p.min(e);
         let one: usize = 1;
@@ -480,6 +493,7 @@ impl DecodeScratch {
             4 * maxu,
             4,
             4 * maxu * ((rows + 127) / 128 * 128),
+            4 * Self::epi_ticket_capacity(rows, slots, d, i, e),
         ])
     }
 }
@@ -532,6 +546,53 @@ fn grid_cfg(grid: [usize; 3], block: usize, shared: u32, pdl: bool) -> Config {
     }
 }
 
+/// decode's first launch (experts.cu exl3x_decode_prep_cuda): block 0 adds one to epoch, groups the picks (ids,
+/// count, members) and combines the rows that route no slot; the other blocks rotate gate / up's input rows, a warp
+/// a (member, 128 columns, matrix).
+fn decode_prep_launch(
+    ex: &Experts,
+    sc: &DecodeScratch,
+    x: u64,
+    x_stride: usize,
+    pick: u64,
+    wts: u64,
+    out: u64,
+    r: usize,
+) -> DecodeLaunch {
+    let d: usize = ex.dims as usize;
+    let e: usize = ex.count as usize;
+    let slots = sc.slots;
+    let p = r * slots;
+    let mut prep = Args::new();
+    prep.add(x);
+    prep.add(x_stride as c_int);
+    for v in [pick, ex.suh_g, ex.suh_u, sc.xg, sc.xu] {
+        prep.add(v);
+    }
+    for v in [d, slots, e, r] {
+        prep.add(v as c_int);
+    }
+    for v in [sc.ids, sc.count, sc.members] {
+        prep.add(v);
+    }
+    prep.add(r as c_int); // maxm: the member lists' stride
+    for v in [wts, sc.y, 0u64, out] {
+        prep.add(v); // no add
+    }
+    for v in [d, 1usize] {
+        prep.add(v as c_int); // store_y: a slot that is not routed adds the y it finds
+    }
+    prep.add(sc.epoch);
+    let prep_warps = PREP_THREADS / 32;
+    let blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
+    DecodeLaunch {
+        kernel: DecodeKernel::Prep,
+        range: 0,
+        cfg: grid_cfg([blocks, 1, 1], PREP_THREADS, (2 * p * 4) as u32, false),
+        args: prep,
+    }
+}
+
 /// decode's three launches in order: experts.py _routed_fused, experts.cu exl3x_decode_prep_cuda and
 /// exl3x_grouped_decode_cuda, experts_grouped.cuh grouped_cp_launch.
 #[allow(clippy::too_many_arguments)]
@@ -571,30 +632,7 @@ pub fn decode_launches(
     let maxu = p.min(e); // the window's expert places (Scratch.window): ids [maxu], members [maxu, R]
     let mt = (r + 15) / 16; // a place's 16-row member tiles
 
-    // decode_prep: block 0 adds one to epoch, groups the picks (ids, count, members) and combines the rows that
-    // route no slot; the other blocks rotate gate / up's input rows, a warp a (member, 128 columns, matrix)
-    let mut prep = Args::new();
-    prep.add(x);
-    prep.add(x_stride as c_int);
-    for v in [pick, ex.suh_g, ex.suh_u, sc.xg, sc.xu] {
-        prep.add(v);
-    }
-    for v in [d, slots, e, r] {
-        prep.add(v as c_int);
-    }
-    for v in [sc.ids, sc.count, sc.members] {
-        prep.add(v);
-    }
-    prep.add(r as c_int); // maxm: the member lists' stride
-    for v in [wts, sc.y, 0u64, out] {
-        prep.add(v); // no add
-    }
-    for v in [d, 1usize] {
-        prep.add(v as c_int); // store_y: a slot that is not routed adds the y it finds
-    }
-    prep.add(sc.epoch);
-    let prep_warps = PREP_THREADS / 32;
-    let blocks = 1 + (p * (d / 128) * 2 + prep_warps - 1) / prep_warps;
+    let prep = decode_prep_launch(ex, sc, x, x_stride, pick, wts, out, r);
 
     // gate and up: grid (places, I / 128, 2 matrices x K splits x member tiles), 4 warps copying trellis words
     // through 3-stage rings, the last place first; the program completing a (place, 128 columns) sums the splits
@@ -673,12 +711,7 @@ pub fn decode_launches(
     });
 
     Ok([
-        DecodeLaunch {
-            kernel: DecodeKernel::Prep,
-            range: 0,
-            cfg: grid_cfg([blocks, 1, 1], PREP_THREADS, (2 * p * 4) as u32, false),
-            args: prep,
-        },
+        prep,
         DecodeLaunch {
             kernel: DecodeKernel::GateUp,
             range: range(ex.k2_gu[0], ex.k2_gu[1]),
@@ -920,9 +953,220 @@ pub enum OldKernel {
     DownCombine,
 }
 
+/// The x3ld / x3ld_epi decode path's plan: decode_prep (the grouping and the rotated rows), the gate / up and down
+/// grouped kernels, and the fused epilogues when `TF_DSV41_X3LD_EPI` is on and both checks pass.
+pub struct X3ldPlan {
+    pub prep: DecodeLaunch,
+    pub gu: x3ld::Grouped,
+    pub dn: x3ld::Grouped,
+    pub epi: Option<X3ldEpiPlan>,
+}
+
+/// The two x3ld_epi launches' operands: gate / up (`gu`) and down (`dn`, fp32 out: the MoE partial).
+pub struct X3ldEpiPlan {
+    pub kind: x3ld::EpiKind,
+    pub pd: u32,
+    pub gu: x3ld::Epi,
+    pub dn: x3ld::Epi,
+}
+
+/// The x3ld decode path's plan: decode_prep, then either the two x3ld_epi launches (gate/up and down with their
+/// epilogues in the tail, behind a ticket) or the plain x3ld gate / up + gateup_epilogue and x3ld down +
+/// down_combine. None when the shapes or K2 ranges are outside what the x3ld images serve: `decode` then falls back
+/// to the grouped_cp_kernel path.
+#[allow(clippy::too_many_arguments)]
+pub fn decode_x3ld_launches(
+    ex: &Experts,
+    sc: &DecodeScratch,
+    x: u64,
+    x_stride: usize,
+    pick: u64,
+    wts: u64,
+    out: u64,
+    r: usize,
+    limit: f32,
+    epi: bool,
+    epi_pd: u32,
+) -> Result<Option<X3ldPlan>, ExpertsError> {
+    let d: usize = ex.dims as usize;
+    let i: usize = ex.width as usize;
+    let e: usize = ex.count as usize;
+    let slots = sc.slots;
+    if r == 0 || r > EXACT_ROWS || r > sc.rows {
+        return Err(ExpertsError::NotADecodeWindow);
+    }
+    // the member codes pack the slot in 5 bits (row * 32 + slot)
+    if slots == 0 || slots > 32 {
+        return Ok(None);
+    }
+    let p = r * slots;
+    let maxu = p.min(e);
+    let gu = x3ld::Grouped {
+        x0: sc.xg,
+        x1: sc.xu,
+        tp0: ex.gate_ptr,
+        tp1: ex.up_ptr,
+        k2_0: ex.gate_k2,
+        k2_1: ex.up_k2,
+        uids: sc.ids,
+        ucount: sc.count,
+        members: sc.members,
+        z: sc.z,
+        mats: 2,
+        k: d,
+        n: i,
+        p,
+        sk: 4,
+        slots,
+        maxm: r,
+        nexp: maxu,
+        lo: ex.k2_gu[0],
+        hi: ex.k2_gu[1],
+    };
+    let dn = x3ld::Grouped {
+        x0: sc.xd,
+        x1: sc.xd,
+        tp0: ex.down_ptr,
+        tp1: ex.down_ptr,
+        k2_0: ex.down_k2,
+        k2_1: ex.down_k2,
+        uids: sc.ids,
+        ucount: sc.count,
+        members: sc.members,
+        z: sc.z,
+        mats: 1,
+        k: i,
+        n: d,
+        p,
+        sk: 1,
+        slots,
+        maxm: r,
+        nexp: maxu,
+        lo: ex.k2_d[0],
+        hi: ex.k2_d[1],
+    };
+    // the plain path (x3ld at nt 8, pd 1, probe 0) must serve both projections
+    if x3ld::x3ld_check(&gu, 8, 1, 0).is_err() || x3ld::x3ld_check(&dn, 8, 1, 0).is_err() {
+        return Ok(None);
+    }
+    let prep = decode_prep_launch(ex, sc, x, x_stride, pick, wts, out, r);
+    let mut epi_plan = None;
+    if epi
+        && sc.epi_ticket != 0
+        && pick != 0
+        && x3ld::x3ld_epi_check(&gu, x3ld::EpiKind::Gu, epi_pd).is_ok()
+        && x3ld::x3ld_epi_check(&dn, x3ld::EpiKind::Dn, epi_pd).is_ok()
+    {
+        let words = x3ld::epi_ticket_words(&gu, x3ld::EpiKind::Gu)
+            .max(x3ld::epi_ticket_words(&dn, x3ld::EpiKind::Dn));
+        if words <= DecodeScratch::epi_ticket_capacity(sc.rows, sc.slots, d, i, e) {
+            epi_plan = Some(X3ldEpiPlan {
+                kind: x3ld::EpiKind::Dn,
+                pd: epi_pd,
+                gu: x3ld::Epi {
+                    pick,
+                    sv0: ex.svh_g,
+                    sv1: ex.svh_u,
+                    sd: ex.suh_d,
+                    xd: sc.xd,
+                    e: e as c_int,
+                    limit,
+                    act_mode: ACT_F32,
+                    ticket: sc.epi_ticket,
+                    ..x3ld::Epi::default()
+                },
+                dn: x3ld::Epi {
+                    pick,
+                    sv0: ex.svh_d,
+                    y: sc.y,
+                    wts,
+                    out,
+                    e: e as c_int,
+                    ticket: sc.epi_ticket,
+                    ..x3ld::Epi::default()
+                },
+            });
+        }
+    }
+    Ok(Some(X3ldPlan {
+        prep,
+        gu,
+        dn,
+        epi: epi_plan,
+    }))
+}
+
+/// The x3ld / x3ld_epi decode path on `stream`: decode_prep, then the fused epilogues (x3ld_epi) or the plain x3ld
+/// kernels with gateup_epilogue / down_combine.
+#[allow(clippy::too_many_arguments)]
+fn decode_x3ld(
+    k: &Kernels<'_>,
+    x3ld_k: &x3ld::Kernels<'_>,
+    stream: &Stream<'_>,
+    ex: &Experts,
+    sc: &DecodeScratch,
+    plan: X3ldPlan,
+    pick: u64,
+    wts: u64,
+    out: u64,
+    r: usize,
+    limit: f32,
+) -> Result<(), ExpertsError> {
+    {
+        let mut prep = plan.prep;
+        k.base
+            .function(&k.decode_prep)?
+            .launch(prep.cfg, stream, &mut prep.args)?;
+    }
+    let d: usize = ex.dims as usize;
+    let i: usize = ex.width as usize;
+    let e: usize = ex.count as usize;
+    let p = r * sc.slots;
+    if let Some(ep) = plan.epi {
+        x3ld_k.x3ld_epi(stream, &plan.gu, x3ld::EpiKind::Gu, ep.pd, ep.gu)?;
+        x3ld_k.x3ld_epi(stream, &plan.dn, ep.kind, ep.pd, ep.dn)?;
+        return Ok(());
+    }
+    // gate / up: x3ld, then gateup_epilogue (SK = the gate / up splits, unfolded)
+    x3ld_k.x3ld(stream, &plan.gu, 8, 1, 0, false)?;
+    let mut a = Args::new();
+    for v in [sc.z, pick, ex.svh_g, ex.svh_u, ex.suh_d, sc.xd] {
+        a.add(v);
+    }
+    for v in [p, i, 4, e] {
+        a.add(v as c_int);
+    }
+    a.add(limit);
+    a.add(ACT_F32);
+    k.base
+        .function(&k.gateup_epilogue)?
+        .launch(grid_cfg([p, i / 128, 1], 32, 0, false), stream, &mut a)?;
+    // down: x3ld, then down_combine (one split, store_y = 0: nothing reads y after the combine)
+    x3ld_k.x3ld(stream, &plan.dn, 8, 1, 0, false)?;
+    let mut a = Args::new();
+    for v in [sc.z, pick, ex.svh_d, sc.y, wts, 0u64, out] {
+        a.add(v);
+    }
+    for v in [p, d, 1, e, sc.slots, 0usize] {
+        a.add(v as c_int);
+    }
+    k.base
+        .function(&k.down_combine)?
+        .launch(grid_cfg([r, d / 128, 1], 32 * sc.slots, 0, false), stream, &mut a)?;
+    Ok(())
+}
+
+/// routed(x, pick, wts, ex, s, None, R, limit, ACT_F32, before_down=None, shared_slot=slots - 1) on a decode window
+/// (R < 64), the served Model.moe's one call a layer: out fp32 [R, D] = each row's slots' expert outputs weighted by
+/// wts, summed in slot order. x bf16 [R, D] (row stride x_stride elements), pick int32 and wts fp32 [R, slots]
+/// contiguous, every pick an expert id (the shared expert, the last, in every row's last slot); out need not be
+/// initialized. `TF_DSV41_X3LD_EPI` (default on) takes the x3ld_epi path when its checks pass, else the plain x3ld
+/// path when the shapes fit, else the grouped_cp_kernel path (`decode_launches`); `TF_EXL3_DECODE=old` keeps the old
+/// six-launch path. All on `stream`.
 #[allow(clippy::too_many_arguments)]
 pub fn decode(
     k: &Kernels<'_>,
+    x3ld_k: &x3ld::Kernels<'_>,
     stream: &Stream<'_>,
     ex: &Experts,
     sc: &DecodeScratch,
@@ -933,9 +1177,16 @@ pub fn decode(
     out: u64,
     r: usize,
     limit: f32,
+    x3ld_epi: bool,
+    x3ld_epi_pd: u32,
 ) -> Result<(), ExpertsError> {
     if decode_old_enabled() {
         return decode_old(k, stream, ex, sc, x, x_stride, pick, wts, out, r, limit);
+    }
+    if let Some(plan) =
+        decode_x3ld_launches(ex, sc, x, x_stride, pick, wts, out, r, limit, x3ld_epi, x3ld_epi_pd)?
+    {
+        return decode_x3ld(k, x3ld_k, stream, ex, sc, plan, pick, wts, out, r, limit);
     }
     let mut ls = decode_launches(ex, sc, x, x_stride, pick, wts, out, r, limit)?;
     let mut names: [&str; 3] = [""; 3];
@@ -1318,16 +1569,19 @@ mod tests {
     #[test]
     fn a_tp2_deepseek_v4_1_rank_s_decode_scratch_and_windows() {
         // a decoder layer (D 5120, I 1152, 385 experts, 7 slots) and an MTP layer (129 experts, 4 slots), 64 rows
+        // the last buffer is the x3ld_epi ticket: max(385 * 4 * 9, 64 * 40) and max(129 * 4 * 9, 64 * 40) words
         assert_eq!(
             DecodeScratch::sizes(64, 7, 5120, 1152, 385),
             Ok([
-                4587520, 4587520, 1032192, 16515072, 9175040, 13860, 10240, 4, 1540, 1540, 1540, 4, 197120
+                4587520, 4587520, 1032192, 16515072, 9175040, 13860, 10240, 4, 1540, 1540, 1540, 4, 197120,
+                55440
             ])
         );
         assert_eq!(
             DecodeScratch::sizes(64, 4, 5120, 1152, 129),
             Ok([
-                2621440, 2621440, 589824, 9437184, 5242880, 4644, 10240, 4, 516, 516, 516, 4, 66048
+                2621440, 2621440, 589824, 9437184, 5242880, 4644, 10240, 4, 516, 516, 516, 4, 66048,
+                18576
             ])
         );
         // 1 to 64 rows (no more than the scratch holds; 64: a round of round.max_rows); chunks of 64 and more take
@@ -1349,6 +1603,7 @@ mod tests {
             ids: 0,
             count: 0,
             members: 0,
+            epi_ticket: 0,
         };
         for r in [0usize, 65] {
             assert_eq!(
@@ -1391,6 +1646,7 @@ mod tests {
             ids: 0x2a,
             count: 0x2b,
             members: 0x2c,
+            epi_ticket: 0x2d,
         };
         let mut ls = decode_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0).unwrap();
 
@@ -1659,6 +1915,7 @@ mod tests {
             ids: 0x2a,
             count: 0x2b,
             members: 0x2c,
+            epi_ticket: 0x2d,
         };
         let ls = decode_old_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0).unwrap();
         assert_eq!(ls.len(), 6);
@@ -1743,5 +2000,192 @@ mod tests {
         assert_eq!(ls16[2].2.integer(14), Some(16));
         assert_eq!(ls16[4].1.grid, Dim3 { x: 112, y: 40, z: 1 });
         assert_eq!(ls16[5].1.grid, Dim3 { x: 16, y: 40, z: 1 });
+    }
+
+    #[test]
+    fn decode_x3ld_plan_selects_the_fused_epilogues_plain_x3ld_or_the_fallback() {
+        let ex = ex_tp2();
+        let sc = DecodeScratch {
+            rows: 64,
+            slots: 7,
+            xg: 0x20,
+            xu: 0x21,
+            xd: 0x22,
+            z: 0x23,
+            y: 0x24,
+            cnt_gu: 0x25,
+            cnt_d: 0x26,
+            epoch: 0x27,
+            ready: 0x28,
+            ready_cnt: 0x29,
+            ids: 0x2a,
+            count: 0x2b,
+            members: 0x2c,
+            epi_ticket: 0x2d,
+        };
+        // TF_DSV41_X3LD_EPI on at pd 2: decode_prep + the two fused launches
+        let plan = decode_x3ld_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0, true, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.prep.kernel, DecodeKernel::Prep);
+        assert_eq!(plan.prep.cfg.grid, Dim3 { x: 4481, y: 1, z: 1 });
+        assert_eq!(plan.prep.cfg.block, Dim3 { x: 256, y: 1, z: 1 });
+        assert_eq!(plan.prep.cfg.shared, 2 * 448 * 4);
+        let prep_expected: [u64; 22] = [
+            0x30, 5120, 0x31, 0x17, 0x18, 0x20, 0x21, 5120, 7, 385, 64, 0x2a, 0x2b, 0x2c, 64, 0x32, 0x24, 0, 0x33,
+            5120, 1, 0x27,
+        ];
+        let prep = plan.prep.args.clone();
+        for (i, want) in prep_expected.iter().enumerate() {
+            assert_eq!(prep.integer(i), Some(*want), "prep arg {i}");
+        }
+        assert_eq!(
+            plan.gu,
+            x3ld::Grouped {
+                x0: 0x20,
+                x1: 0x21,
+                tp0: 0x11,
+                tp1: 0x12,
+                k2_0: 0x14,
+                k2_1: 0x15,
+                uids: 0x2a,
+                ucount: 0x2b,
+                members: 0x2c,
+                z: 0x23,
+                mats: 2,
+                k: 5120,
+                n: 1152,
+                p: 448,
+                sk: 4,
+                slots: 7,
+                maxm: 64,
+                nexp: 385,
+                lo: 6,
+                hi: 10,
+            }
+        );
+        assert_eq!(
+            plan.dn,
+            x3ld::Grouped {
+                x0: 0x22,
+                x1: 0x22,
+                tp0: 0x13,
+                tp1: 0x13,
+                k2_0: 0x16,
+                k2_1: 0x16,
+                uids: 0x2a,
+                ucount: 0x2b,
+                members: 0x2c,
+                z: 0x23,
+                mats: 1,
+                k: 1152,
+                n: 5120,
+                p: 448,
+                sk: 1,
+                slots: 7,
+                maxm: 64,
+                nexp: 385,
+                lo: 6,
+                hi: 10,
+            }
+        );
+        let ep = plan.epi.unwrap();
+        assert_eq!(ep.kind, x3ld::EpiKind::Dn);
+        assert_eq!(ep.pd, 2);
+        assert_eq!(
+            ep.gu,
+            x3ld::Epi {
+                pick: 0x31,
+                sv0: 0x19,
+                sv1: 0x1a,
+                sd: 0x1b,
+                xd: 0x22,
+                e: 385,
+                limit: 10.0,
+                act_mode: ACT_F32,
+                ticket: 0x2d,
+                ..x3ld::Epi::default()
+            }
+        );
+        assert_eq!(
+            ep.dn,
+            x3ld::Epi {
+                pick: 0x31,
+                sv0: 0x1c,
+                y: 0x24,
+                wts: 0x32,
+                out: 0x33,
+                e: 385,
+                ticket: 0x2d,
+                ..x3ld::Epi::default()
+            }
+        );
+        // the ticket fits the scratch: max(385 * 4 * 9, 64 * 40) words
+        assert_eq!(
+            x3ld::epi_ticket_words(&plan.gu, x3ld::EpiKind::Gu),
+            385 * 4 * 9
+        );
+        assert_eq!(
+            x3ld::epi_ticket_words(&plan.dn, x3ld::EpiKind::Dn),
+            64 * 40
+        );
+        assert!(x3ld::epi_ticket_words(&plan.gu, x3ld::EpiKind::Gu)
+            <= DecodeScratch::epi_ticket_capacity(64, 7, 5120, 1152, 385));
+
+        // X3LD_EPI off: the same plan without the epilogue operands (plain x3ld + the two epilogue kernels)
+        let plan = decode_x3ld_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0, false, 2)
+            .unwrap()
+            .unwrap();
+        assert!(plan.epi.is_none());
+        assert_eq!(plan.gu.k, 5120);
+
+        // pd 2 with an odd per-warp K chain: the fused tail refuses, plain x3ld (pd 1) serves the shape
+        let mut odd = ex;
+        odd.dims = 768;
+        odd.width = 128;
+        let plan = decode_x3ld_launches(&odd, &sc, 0x30, 768, 0x31, 0x32, 0x33, 64, 10.0, true, 2)
+            .unwrap()
+            .unwrap();
+        assert!(plan.epi.is_none());
+        // ... and pd 1 serves it fused
+        let plan = decode_x3ld_launches(&odd, &sc, 0x30, 768, 0x31, 0x32, 0x33, 64, 10.0, true, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.epi.unwrap().pd, 1);
+
+        // an unsupported K2 range (4..16) or width: fall back to grouped_cp_kernel
+        let mut wide = ex;
+        wide.k2_gu = [4, 16];
+        assert!(decode_x3ld_launches(&wide, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0, true, 2)
+            .unwrap()
+            .is_none());
+        let mut thin = ex;
+        thin.width = 192; // not a multiple of 128
+        assert!(decode_x3ld_launches(&thin, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0, true, 2)
+            .unwrap()
+            .is_none());
+        // more than 32 slots: the member codes cannot pack it
+        let mut many = sc;
+        many.slots = 33;
+        assert!(decode_x3ld_launches(&ex, &many, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0, true, 2)
+            .unwrap()
+            .is_none());
+
+        // a window of 8 rows: 1 member tile, maxm 8, P 56, nexp 56
+        let plan = decode_x3ld_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 8, 10.0, true, 2)
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.gu.p, 56);
+        assert_eq!(plan.gu.maxm, 8);
+        assert_eq!(plan.gu.nexp, 56);
+        assert_eq!(plan.prep.cfg.grid, Dim3 { x: 561, y: 1, z: 1 });
+
+        // rows outside the decode window
+        for r in [0usize, 65] {
+            assert_eq!(
+                decode_x3ld_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, r, 10.0, true, 2).err(),
+                Some(ExpertsError::NotADecodeWindow)
+            );
+        }
     }
 }

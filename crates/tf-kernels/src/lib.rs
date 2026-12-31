@@ -17,6 +17,8 @@ pub static X3GM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x3gm.fatbin")
 pub static X3GM3: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x3gm3.fatbin"));
 pub static X3GM_PLAN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x3gm_plan.fatbin"));
 pub static PREFILL_GLUE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill_glue.fatbin"));
+pub static X3LD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x3ld.fatbin"));
+pub static X3LD_EPI: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x3ld_epi.fatbin"));
 
 /// The images the prompt engine's modules load, by the names `ops::Ops::load`, `exact::Exact::load` and the model use.
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +35,8 @@ pub struct KernelImages<'a> {
     pub x3gm3: &'a [u8],
     pub x3gm_plan: &'a [u8],
     pub prefill_glue: &'a [u8],
+    pub x3ld: &'a [u8],
+    pub x3ld_epi: &'a [u8],
 }
 
 impl<'a> KernelImages<'a> {
@@ -51,6 +55,8 @@ impl<'a> KernelImages<'a> {
             x3gm3: X3GM3,
             x3gm_plan: X3GM_PLAN,
             prefill_glue: PREFILL_GLUE,
+            x3ld: X3LD,
+            x3ld_epi: X3LD_EPI,
         }
     }
 }
@@ -77,6 +83,8 @@ mod tests {
             ("x3gm3", X3GM3),
             ("x3gm_plan", X3GM_PLAN),
             ("prefill_glue", PREFILL_GLUE),
+            ("x3ld", X3LD),
+            ("x3ld_epi", X3LD_EPI),
         ] {
             assert!(image.len() > 16, "{name} is empty");
             assert_eq!(&image[..4], &[0x50, 0xed, 0x55, 0xba], "{name} is not a CUDA fatbin");
