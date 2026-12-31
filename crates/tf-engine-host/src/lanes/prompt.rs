@@ -37,7 +37,9 @@ use crate::exl3_experts::{self, DecodeScratch, Scratch};
 use crate::exl3_linear::{self, DType};
 use crate::exl3_prefill;
 use crate::idx_split;
+use crate::knob_types::PfDense;
 use crate::ops::Ops;
+use crate::pfdense;
 use crate::tri::{self, Tri, TritonLaunch};
 use crate::tri_attn;
 use crate::tri_basic;
@@ -166,8 +168,13 @@ pub struct Engine<'a> {
     pub pf: &'a exl3_prefill::Kernels<'a>,
     pub lin: &'a exl3_linear::Kernels<'a>,
     pub ex: &'a exl3_experts::Kernels<'a>,
+    pub pfdense: &'a pfdense::Kernels<'a>,
     pub ops: &'a Ops<'a>,
     pub exact: &'a Exact<'a>,
+    /// TF_DSV41_PF_DENSE=fused's choices; None: the unpack + Triton `_gemm` path.
+    pub pfd: Option<&'a PfDense>,
+    /// TF_DSV41_PF_DENSE_FP8: the fused dense GEMM's FP8 QMMA fast path.
+    pub pfd_fp8: bool,
     pub c: &'a Config,
     pub w: &'a Weights<DeviceBuffer<'a>>,
     pub world: usize,
@@ -343,6 +350,7 @@ pub struct Chunk {
     pub ekg: u64, // fp32 [world, cap, hc * D + D]: its gather
     pub kv: u64,  // bf16 [cap, hc * D + D]: the ranks' sum
     pub ws: exl3_prefill::Workspace,
+    pub pfd_scratch: pfdense::Fp8Scratch, // the fused dense GEMM's FP8 rows and scales
     pub blas_ws: u64, // cuBLAS workspace
     // the grouped EXL3 linears of decode-sized rows (1..128): rotated rows, split-K partials, each layer's counters
     pub gxh: u64, // fp16 [128, the largest group's sum of K]
@@ -448,6 +456,7 @@ impl Default for Chunk {
             ekg: 0,
             kv: 0,
             ws: exl3_prefill::Workspace::default(),
+            pfd_scratch: pfdense::Fp8Scratch::default(),
             blas_ws: 0,
             gxh: 0,
             gz: 0,
@@ -650,6 +659,13 @@ impl Chunk {
             w: a.take(max_kn * 2)?,
             h: a.take(128 * 128 * 2)?,
         };
+        if e.pfd.is_some() && e.pfd_fp8 {
+            let (x8, xsc) = pfdense::Fp8Scratch::bytes(cap, max_xk);
+            ch.pfd_scratch = pfdense::Fp8Scratch {
+                x8: a.take(x8)?,
+                xsc: a.take(xsc)?,
+            };
+        }
         ch.blas_ws = a.take(Blas::workspace_bytes)?;
         // grouped linears: every layer's counters (int32 [8 N / 128], zeros, left zero by each launch), the largest
         // group's rotated rows and partials at 128 rows
@@ -1217,6 +1233,11 @@ fn mm_rows(
     os: usize,
 ) -> Result<(), EngineError> {
     if m > 128 {
+        if let Some(p) = e.pfd {
+            if PfDense::eligible(l.k as i64, l.n as i64, l.k2, false) {
+                return mm_pfd(e, ch, m, l, p, x, ldx, out, out_type, os);
+            }
+        }
         let launch = exl3_prefill::matmul(
             e.pf,
             e.t,
@@ -1248,6 +1269,72 @@ fn mm_rows(
         &[os],
         &[dt],
     )
+}
+
+/// TF_DSV41_PF_DENSE=fused: rot_in into the workspace (or the FP8 path's fused rot and quant), then one pfdense GEMM
+/// over the whole layer, its trellis decoded in the kernel.
+#[allow(clippy::too_many_arguments)]
+fn mm_pfd(
+    e: &Engine<'_>,
+    ch: &Chunk,
+    m: usize,
+    l: &Linear,
+    p: &PfDense,
+    x: u64,
+    ldx: usize,
+    out: u64,
+    out_type: OutType,
+    os: usize,
+) -> Result<(), EngineError> {
+    let (k, n, k2) = (l.k as usize, l.n as usize, l.k2);
+    let s = exl3_linear::strides(l);
+    let c = p.pick(k, n, k2, m);
+    let args = pfdense::Args {
+        xh: ch.ws.xh,
+        t: l.words,
+        stride_k: s[0],
+        stride_nb: s[1],
+        svh: l.svh,
+        bias: 0,
+        out,
+        o_stride: os as i64,
+        m: m as i32,
+        k: l.k as i32,
+        n: l.n as i32,
+        group: c[1] as i32,
+        out_type: pfdense::OutType::from(out_type) as i32,
+    };
+    let scratch = e.pfd_fp8.then_some(ch.pfd_scratch);
+    let words = pfdense::word_count(k, n, k2);
+    // the fused rot + quant kernel reads the input rows at stride K: only a contiguous input takes it (wo_a's group
+    // slice of o is a view with the full head width as its row stride)
+    let fuse_rot_fp8 =
+        (k2 == 10 || k2 == 12) && m >= 128 && k % 128 == 0 && k <= 16384 && n % 128 == 0 && ldx == k;
+    if !fuse_rot_fp8 {
+        exl3_prefill::rot_in(e.pf, e.s, x, DType::Bf16, ldx, l.suh, ch.ws.xh, m, k)?;
+    }
+    if fuse_rot_fp8
+        && pfdense::gemm_rot_fp8(
+            e.pfdense,
+            e.s,
+            args,
+            x,
+            DType::Bf16,
+            l.suh,
+            k2,
+            false,
+            c[0] as usize,
+            words,
+            scratch,
+        )?
+    {
+        return Ok(());
+    }
+    if fuse_rot_fp8 {
+        exl3_prefill::rot_in(e.pf, e.s, x, DType::Bf16, ldx, l.suh, ch.ws.xh, m, k)?;
+    }
+    pfdense::gemm(e.pfdense, e.s, args, k2, false, c[0] as usize, words, scratch)?;
+    Ok(())
 }
 
 /// mm of the chunk's rows.

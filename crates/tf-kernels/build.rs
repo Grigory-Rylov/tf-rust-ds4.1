@@ -69,6 +69,34 @@ const KERNELS: &[Kernel] = &[
         include: None,
         arch_specific: true,
     },
+    Kernel {
+        name: "pfdense_k8",
+        source: "cuda/exl3_block/pfdense_k8.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
+    Kernel {
+        name: "pfdense_k10",
+        source: "cuda/exl3_block/pfdense_k10.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
+    Kernel {
+        name: "pfdense_k12",
+        source: "cuda/exl3_block/pfdense_k12.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
+    Kernel {
+        name: "pfdense_k16",
+        source: "cuda/exl3_block/pfdense_k16.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
 ];
 
 fn nvcc() -> String {

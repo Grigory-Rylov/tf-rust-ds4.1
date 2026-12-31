@@ -13,6 +13,7 @@ use crate::exl3_linear::Exl3LinearError;
 use crate::exl3_prefill::PrefillError;
 use crate::idx_split::SplitError;
 use crate::ops::OpsError;
+use crate::pfdense::PfdenseError;
 use crate::checkpoint::CheckpointError;
 use crate::cuda_nccl;
 use crate::link::LinkError;
@@ -206,4 +207,8 @@ pub enum EngineError {
     Vision(#[from] VisionError),
     #[error("NCCL: {0:?}")]
     Nccl(#[from] cuda_nccl::NcclError),
+    #[error("{0}")]
+    Pfdense(#[from] PfdenseError),
+    #[error("knob: {0}")]
+    Knob(#[from] crate::knob_types::KnobError),
 }

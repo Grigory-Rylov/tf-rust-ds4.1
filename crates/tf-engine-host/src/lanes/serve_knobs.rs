@@ -44,6 +44,15 @@ pub fn pf_dense<E: Env + ?Sized>(get: &E) -> Result<Option<PfDense>> {
     Ok(Some(p))
 }
 
+/// TF_DSV41_PF_DENSE_FP8 (0 or 1, default on): the fused dense GEMM's FP8 QMMA fast path.
+pub fn pf_dense_fp8<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_PF_DENSE_FP8",
+        raw(get, "TF_DSV41_PF_DENSE_FP8").as_deref(),
+        true,
+    ))
+}
+
 /// pf4k.TARGET: the only prefill segment above 2,048 rows.
 pub const PF4K_ROWS: u32 = 4096;
 

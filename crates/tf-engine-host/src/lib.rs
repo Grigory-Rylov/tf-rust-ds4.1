@@ -64,6 +64,7 @@ pub use cuda::lookup;
 pub use cuda::markov_tokens;
 pub use cuda::nvfp4;
 pub use cuda::ops;
+pub use cuda::pfdense;
 pub use cuda::qmmf;
 pub use cuda::rdma_plan;
 pub use cuda::rowmode;

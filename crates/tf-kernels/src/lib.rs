@@ -9,6 +9,10 @@ pub static DSV41_OPS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsv41_op
 pub static DSV41_TORCH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsv41_torch.fatbin"));
 pub static DSV41_RDMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsv41_rdma.fatbin"));
 pub static DSV41_EXPERTS_PAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/dsv41_experts_par.fatbin"));
+pub static PFDENSE_K8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfdense_k8.fatbin"));
+pub static PFDENSE_K10: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfdense_k10.fatbin"));
+pub static PFDENSE_K12: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfdense_k12.fatbin"));
+pub static PFDENSE_K16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfdense_k16.fatbin"));
 
 /// The images the prompt engine's modules load, by the names `ops::Ops::load`, `exact::Exact::load` and the model use.
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +21,10 @@ pub struct KernelImages<'a> {
     pub torch_movement: &'a [u8],
     pub dsv41_ops: &'a [u8],
     pub dsv41_torch: &'a [u8],
+    pub pfdense_k8: &'a [u8],
+    pub pfdense_k10: &'a [u8],
+    pub pfdense_k12: &'a [u8],
+    pub pfdense_k16: &'a [u8],
 }
 
 impl<'a> KernelImages<'a> {
@@ -27,6 +35,10 @@ impl<'a> KernelImages<'a> {
             torch_movement: TORCH_MOVEMENT,
             dsv41_ops: DSV41_OPS,
             dsv41_torch: DSV41_TORCH,
+            pfdense_k8: PFDENSE_K8,
+            pfdense_k10: PFDENSE_K10,
+            pfdense_k12: PFDENSE_K12,
+            pfdense_k16: PFDENSE_K16,
         }
     }
 }
@@ -45,6 +57,10 @@ mod tests {
             ("dsv41_torch", DSV41_TORCH),
             ("dsv41_rdma", DSV41_RDMA),
             ("dsv41_experts_par", DSV41_EXPERTS_PAR),
+            ("pfdense_k8", PFDENSE_K8),
+            ("pfdense_k10", PFDENSE_K10),
+            ("pfdense_k12", PFDENSE_K12),
+            ("pfdense_k16", PFDENSE_K16),
         ] {
             assert!(image.len() > 16, "{name} is empty");
             assert_eq!(&image[..4], &[0x50, 0xed, 0x55, 0xba], "{name} is not a CUDA fatbin");

@@ -31,14 +31,17 @@ use crate::exact::Exact;
 use crate::exl3_experts;
 use crate::exl3_linear;
 use crate::exl3_prefill;
+use crate::knob_types::PfDense;
 use crate::link::Link;
 use crate::model_host::AlignedImage;
 use crate::model_plan::{self, ModelPlanError};
 use crate::ops::{self, Ops};
+use crate::pfdense;
 use crate::prompt::{self, Arena, Caches, Chunk, EngramHost, Engine, Rope, Shared, Span};
 use crate::rank_cache;
 use crate::rank_wants::Split;
 use crate::round::{self, Phase, PhaseTimer, Round};
+use crate::serve_knobs;
 use crate::tri::Tri;
 use crate::tri_markov;
 use crate::weights::{self, CudaDevice};
@@ -405,6 +408,10 @@ pub struct Model<'a> {
     pub rank: u32,
     pub world: u32,
     pub config: tf_config::EngineConfig,
+    /// TF_DSV41_PF_DENSE=fused's choices; None: the unpack + Triton `_gemm` path.
+    pub pfd: Option<PfDense>,
+    /// TF_DSV41_PF_DENSE_FP8: the fused dense GEMM's FP8 QMMA fast path.
+    pub pfd_fp8: bool,
     pub streams: usize,
     pub round_ms: Vec<f64>,
     pub round_rows: usize,
@@ -418,6 +425,7 @@ pub struct Model<'a> {
     pub fan: Fan,
     pub set: aot::Set<'a>,
     pub pf: exl3_prefill::Kernels<'a>,
+    pub pfdense: pfdense::Kernels<'a>,
     pub lin: exl3_linear::Kernels<'a>,
     pub exk: exl3_experts::Kernels<'a>,
     pub ops: Ops<'a>,
@@ -561,6 +569,15 @@ impl<'a> Model<'a> {
         let linear = read_kit(&o.kit_dir, "linear.cubin")?;
         let linear_img = AlignedImage::from_bytes(&linear);
         let pf = exl3_prefill::Kernels::load(driver, linear_img.bytes())?;
+        let pfd_kernels = pfdense::Kernels::load(
+            driver,
+            tf_kernels::PFDENSE_K8,
+            tf_kernels::PFDENSE_K10,
+            tf_kernels::PFDENSE_K12,
+            tf_kernels::PFDENSE_K16,
+        )?;
+        let pfd = serve_knobs::pf_dense(&environment::ProcessEnv)?;
+        let pfd_fp8 = serve_knobs::pf_dense_fp8(&environment::ProcessEnv)?;
         let grouped = read_kit(&o.kit_dir, "linear_grouped.cubin")?;
         let grouped_img = AlignedImage::from_bytes(&grouped);
         let lin = exl3_linear::Kernels::load(driver, grouped_img.bytes())?;
@@ -627,8 +644,11 @@ impl<'a> Model<'a> {
             pf: &pf,
             lin: &lin,
             ex: &exk,
+            pfdense: &pfd_kernels,
             ops: &ops,
             exact: &ex,
+            pfd: pfd.as_ref(),
+            pfd_fp8,
             c: &cfg,
             w: &w,
             world: sp.world as usize,
@@ -652,8 +672,11 @@ impl<'a> Model<'a> {
             pf: &pf,
             lin: &lin,
             ex: &exk,
+            pfdense: &pfd_kernels,
             ops: &ops,
             exact: &ex,
+            pfd: pfd.as_ref(),
+            pfd_fp8,
             c: &cfg,
             w: &w,
             world: sp.world as usize,
@@ -781,6 +804,8 @@ impl<'a> Model<'a> {
             rank: o.rank,
             world: o.world,
             config: o.config.clone(),
+            pfd,
+            pfd_fp8,
             streams: o.streams,
             round_ms,
             round_rows: o.round_rows,
@@ -794,6 +819,7 @@ impl<'a> Model<'a> {
             fan,
             set,
             pf,
+            pfdense: pfd_kernels,
             lin,
             exk,
             ops,
@@ -871,8 +897,11 @@ impl<'a> Model<'a> {
             pf: &self.pf,
             lin: &self.lin,
             ex: &self.exk,
+            pfdense: &self.pfdense,
             ops: &self.ops,
             exact: &self.ex,
+            pfd: self.pfd.as_ref(),
+            pfd_fp8: self.pfd_fp8,
             c: &self.cfg,
             w: &self.w,
             world: self.world as usize,

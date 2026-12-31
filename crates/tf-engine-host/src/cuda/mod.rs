@@ -54,6 +54,7 @@ pub mod lookup;
 pub mod markov_tokens;
 pub mod nvfp4;
 pub mod ops;
+pub mod pfdense;
 pub mod qmmf;
 pub mod rdma_plan;
 pub mod rowmode;

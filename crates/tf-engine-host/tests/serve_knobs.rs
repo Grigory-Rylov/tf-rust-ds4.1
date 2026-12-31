@@ -3,8 +3,8 @@
 use tf_config::Config;
 use tf_engine_host::knob_types::{KnobError, PfDense};
 use tf_engine_host::serve_knobs::{
-    float_linear, kv_norm_store, pf_dense, prefill_mode, prefill_rows, prefetch_ahead, prompt_split,
-    prompt_tail, router_group_rot, stream_scratch, PrefillMode, PromptTail,
+    float_linear, kv_norm_store, pf_dense, pf_dense_fp8, prefill_mode, prefill_rows, prefetch_ahead,
+    prompt_split, prompt_tail, router_group_rot, stream_scratch, PrefillMode, PromptTail,
 };
 
 fn get_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
@@ -127,6 +127,19 @@ fn serve_knob_readers_pf_dense_modes_prefill_rows_prefetch_ahead_and_prefill_mod
     let t = pf_dense(&get).unwrap().unwrap();
     assert_eq!(t.pick(4096, 1024, 10, 2048), [2, 8]);
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn pf_dense_fp8_is_on_unless_explicitly_zero() {
+    let empty: &[(&str, &str)] = &[];
+    assert!(pf_dense_fp8(&get_from(empty)).unwrap());
+    assert!(pf_dense_fp8(&get_from(&[("TF_DSV41_PF_DENSE_FP8", "1")])).unwrap());
+    assert!(!pf_dense_fp8(&get_from(&[("TF_DSV41_PF_DENSE_FP8", "0")])).unwrap());
+    assert!(pf_dense_fp8(&get_from(&[("TF_DSV41_PF_DENSE_FP8", " ")])).unwrap());
+    assert_eq!(
+        pf_dense_fp8(&get_from(&[("TF_DSV41_PF_DENSE_FP8", "false")])),
+        Err(KnobError::InvalidEnvironment)
+    );
 }
 
 #[test]
