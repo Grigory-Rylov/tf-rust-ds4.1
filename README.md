@@ -190,21 +190,21 @@ Other knob experiments (C=1 / C=4, same bench):
   (S=2: C=1 35.4/54.1, C=4 52.5/74.9; S=4: C=1 35.9/55.1, C=4 52.4/74.9 vs S=3 35.5/54.6 and
   52.5/74.7). The ring depth is not the limit; S=3 stays. (Rebuilt cubins are bit-identical in
   SASS to the kit's; the variant knobs remain for future kernel experiments.)
-- DSpark block width (`TF_DSV41_DSPARK_WIDTH`, default 5): two missing AOT variants were captured
-  from the Triton sources (`_hc_mix_part` WORLD=2 POSTED=1 RB=2; `_rowmm_parts` N=128 BN=16 RB=3)
-  and merged into the kit on both ranks (197 -> 199 kernels). With them W=3 runs at C=1:
-  system 35.1 / decode 53.3 / ITL 18.8 ms / MTP 66% — parity with the default W=5 (35.5 / 54.6 /
-  18.3 / 67%). W=3 at C=4, W=2 and W=4 still need more captured variants (`_rowmm_parts` for the
-  batched row shapes; W=4's engine did not come up). Sweep paused; default stays 5.
+- DSpark block width (`TF_DSV41_DSPARK_WIDTH`, default 5): the kit was completed with the variants
+  the draft pass needs for every block width (211 kernels on both ranks): `_rowmm_parts` N=128
+  RB=1..16 (BN=16 for rows 1..6, BN=8 for rows 7..16; the draft gate launches with rows =
+  streams * width) and `_hc_mix_part` RB=1,2,3,4,8. W=3 at C=1: system 35.1 / decode 53.3 /
+  ITL 18.8 ms / MTP 66% — parity with the default W=5 (35.5 / 54.6 / 18.3 / 67%). W=2/3/4 at
+  C=1/C=4 are ready to run; default stays 5.
 
 ## Known limitations
 
-- **AOT kit variant coverage.** The Triton kernel variants come from the Zig-built kit
-  (`aot.json`); Triton sources are not in this repo. A launch shape the kit did not capture
-  fails with `no captured Triton variant of <kernel> for this launch`. With the current kit
-  `TF_DSV41_DSPARK_WIDTH=2/4` fails on `_hc_mix_part` (posted RB=2 missing), `=3` fails on
-  `_rowmm_parts` (N=128 RB=3 missing); only the checkpoint default 5 works, and a 3-stream
-  draft pass (rows=15, N=128 RB=15) is likewise not in the kit.
+- **AOT kit variant coverage.** The Triton kernel variants come from the kit (`aot.json`);
+  the Triton sources live in bertholomus/TensorFold branch `deepseek-v41-tp2`
+  (`src/tensorfold/families/deepseek_v41/cuda/kernels.py`), not in this repo. A launch shape
+  the kit did not capture fails with `no captured Triton variant of <kernel> for this launch`.
+  The kit now covers `_rowmm_parts` N=128/384 RB=1..16, `_rowmm2r` RB=3..16, `_hc_mix_part`
+  RB=1,2,3,4,8 and `_hc_mix_pf` RB=1..8.
 - **Tool calls are parsed natively.** With `tools` in the request the engine renders them into
   the prompt and parses DSML replies with `tf-tools`: `message.tool_calls`
   (`{id, type: "function", function: {name, arguments}}`), `finish_reason: "tool_calls"`, and
