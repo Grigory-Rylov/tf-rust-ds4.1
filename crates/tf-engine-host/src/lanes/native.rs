@@ -541,7 +541,7 @@ pub fn open_config(
                     stream,
                     exact,
                     blas,
-                    blas_workspace: Blas::workspace_bytes as u64,
+                    blas_workspace: m.ch.blas_ws,
                     model_dir: std::path::Path::new(Box::leak(model_dir.into_boxed_str())),
                     kit_dir: std::path::Path::new(Box::leak(kit_dir.into_boxed_str())),
                     has_vision_bias: true,
