@@ -201,6 +201,19 @@ if [ "$MODE" = "smoke" ]; then
   RESP=$(curl -s --max-time 300 -N "$API/v1/chat/completions" -H 'Content-Type: application/json' \
     -d "{\"model\":\"DeepSeek-V4.1-Flash-1017\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Moscow? Use the get_weather tool.\"}],\"tools\":$TOOLS,\"max_tokens\":256}")
   say "tools stream response: $(echo "$RESP" | head -c 3000)"
+elif [ "$MODE" = "vision" ]; then
+  # a 64x64 PNG: white background with a red disc
+  PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAvElEQVR4nO3ZsQ2AMAxEUSZh/6GYhIoCCYnOsR0fwf+UPv+1yXYuvk0dEB0A9QCoB0A9AOoBUA/Ae8e+W07ijWkAY3o6IwHgSE9kRAHB+rjBD0hJjzOcgPR6t8EDmFTvM/QDTK13GMYABfWjhk6AsvohQxtAcb3dAAAAAAAAAAAAAOCLBmNVJ0ClwZ7UDFBjGOrp9y70B8A8g6Ok6+t0LiMS0P6H5ll9+j1+KdUDoB4A9QCoB0A9AOotD7gAIbn0bqqdkWYAAAAASUVORK5CYII='
+  say "POST /v1/chat/completions with an image_url data URL (non-stream)"
+  RESP=$(curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"DeepSeek-V4.1-Flash-1017\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What color is the shape in this image? Answer in one word.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$PNG_B64\"}}]}],\"max_tokens\":128}")
+  say "vision non-stream response: $(echo "$RESP" | head -c 2000)"
+  say "POST /v1/chat/completions with an image_url data URL (stream)"
+  RESP=$(curl -s --max-time 300 -N "$API/v1/chat/completions" -H 'Content-Type: application/json' \
+    -d "{\"model\":\"DeepSeek-V4.1-Flash-1017\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What color is the shape in this image? Answer in one word.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$PNG_B64\"}}]}],\"max_tokens\":128}")
+  say "vision stream response: $(echo "$RESP" | head -c 3000)"
+  say "serve.log vision lines:"
+  timeout 20 ssh -o BatchMode=yes "$R0" "grep -a -i 'vision\|image' $DATA/serve.log | head -10" | tee -a "$LOG"
 elif [ "$MODE" = "parallel" ]; then
   say "running bench-parallel-decode.py (CONCURRENCY=${CONCURRENCY:-1,2,4}, MAX_TOKENS=${PMAX:-512}, RUNS=${PRUNS:-2})"
   if timeout "${PBENCH_TIMEOUT:-1500}" python3 "$BENCHPAR" -u "$API" \
