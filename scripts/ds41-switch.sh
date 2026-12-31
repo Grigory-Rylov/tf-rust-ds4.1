@@ -56,6 +56,11 @@ ENGRAM_AIO="${ENGRAM_AIO:-1}"               # TF_DS_ENGRAM_AIO: 1 = Engram reads
 HC_SIDE="${HC_SIDE:-1}"                     # TF_DS_HC_SIDE: 1 = the mHC mixes' side work on a stream of its own (measured +1-2%)
 FIX_K="${FIX_K:-}"                          # TF_DS_FIX_K: force the draft depth k (2..5); empty = the depth rule
 ROUND_ENV=""; [ -n "$ROUND_ROWS" ] && ROUND_ENV="TF_DS_ROUND_ROWS=$ROUND_ROWS"
+PF_DENSE="${PF_DENSE:-}"                    # TF_DSV41_PF_DENSE (off|fused): fused pfdense dense prefill GEMM
+PF_DENSE_FP8="${PF_DENSE_FP8:-}"            # TF_DSV41_PF_DENSE_FP8 (1 default, 0 off): the FP8 QMMA pfdense path
+PF_ENV=""
+[ -n "$PF_DENSE" ] && PF_ENV="$PF_ENV TF_DSV41_PF_DENSE=$PF_DENSE"
+[ -n "$PF_DENSE_FP8" ] && PF_ENV="$PF_ENV TF_DSV41_PF_DENSE_FP8=$PF_DENSE_FP8"
 PASS_ROWS="${PASS_ROWS:-}"                  # TF_DS_PASS_ROWS: a prompt segment's rows past PASS_FROM (2048 or 4096)
 PASS_FROM="${PASS_FROM:-}"                  # TF_DS_PASS_FROM: positions below it take RESUME_ROWS (2048) segments
 PASS_ENV=""
@@ -78,7 +83,7 @@ MIX_ENV=""; [ -n "$NCCL_MIX" ] && MIX_ENV="NCCL_GRAPH_MIXING_SUPPORT=$NCCL_MIX"
 CUBIN_ENV=""; [ -n "$CB_CUBIN" ] && CUBIN_ENV="TF_EXL3_CB_CUBIN=$CB_CUBIN"
 [ -n "$DECODE_STAGES" ] && CUBIN_ENV="$CUBIN_ENV TF_EXL3_DECODE_STAGES=$DECODE_STAGES"
 PROFILE_ENV="TF_DS_PROFILE=$PROFILE TF_EXL3_DECODE=$DECODE TF_DS_ENGRAM_AIO=$ENGRAM_AIO TF_DS_HC_SIDE=$HC_SIDE $FIXK_ENV $FILL_ENV $MIX_ENV $CUBIN_ENV"
-COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $PASS_ENV $PROFILE_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
+COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $PASS_ENV $PF_ENV $PROFILE_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
 
 RESTORED=0
 zig_up() { curl -s --max-time 3 "$ZIG_API/v1/models" >/dev/null 2>&1; }
