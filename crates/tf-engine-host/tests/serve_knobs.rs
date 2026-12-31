@@ -3,9 +3,11 @@
 use tf_config::Config;
 use tf_engine_host::knob_types::{KnobError, PfDense};
 use tf_engine_host::serve_knobs::{
-    float_linear, kv_norm_store, pf_dense, pf_dense_fp8, prefill_mode, prefill_rows, prefetch_ahead,
-    prompt_split, prompt_tail, router_group_rot, stream_scratch, PrefillMode, PromptTail,
+    float_linear, gm_v2, gm_v3, kv_norm_store, pf_dense, pf_dense_fp8, prefill_mode, prefill_rows,
+    prefetch_ahead, prompt_split, prompt_tail, router_group_rot, stream_scratch, PrefillMode,
+    PromptTail,
 };
+use tf_engine_host::x3gm::GmMode;
 
 fn get_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
     move |name| {
@@ -14,6 +16,24 @@ fn get_from<'a>(pairs: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<Stri
             .find(|(k, _)| *k == name)
             .map(|(_, v)| (*v).to_string())
     }
+}
+
+#[test]
+fn gm_v2_v3_default_to_the_served_env_and_parse() {
+    let empty: &[(&str, &str)] = &[];
+    // the served environment runs TF_DSV41_GM_V2=1, TF_DSV41_GM_V3=1; the Rust defaults match
+    assert_eq!(gm_v2(&get_from(empty)).unwrap(), GmMode::One);
+    assert!(gm_v3(&get_from(empty)).unwrap());
+    for (value, mode) in [("0", GmMode::Off), ("1", GmMode::One), ("split", GmMode::Split)] {
+        let p = [("TF_DSV41_GM_V2", value)];
+        assert_eq!(gm_v2(&get_from(&p)).unwrap(), mode, "GM_V2={value}");
+    }
+    let p = [("TF_DSV41_GM_V2", "2")];
+    assert_eq!(gm_v2(&get_from(&p)), Err(KnobError::InvalidEnvironment));
+    let p = [("TF_DSV41_GM_V3", "0")];
+    assert!(!gm_v3(&get_from(&p)).unwrap());
+    let p = [("TF_DSV41_GM_V3", "1")];
+    assert!(gm_v3(&get_from(&p)).unwrap());
 }
 
 #[test]

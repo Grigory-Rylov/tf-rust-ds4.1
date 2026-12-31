@@ -48,6 +48,7 @@ use crate::tri_index;
 use crate::tri_markov::OutType;
 use crate::tri_norm;
 use crate::weights::{Experts, Layer, Linear, Weights};
+use crate::x3gm;
 
 /// The indexer's `[rows, n_comp]` keys a row block holds at most (model.py: `rb * n_comp <= 2^26 / 4` past 16 rows).
 pub const KEY_ELEMS: usize = 1 << 24;
@@ -169,6 +170,11 @@ pub struct Engine<'a> {
     pub lin: &'a exl3_linear::Kernels<'a>,
     pub ex: &'a exl3_experts::Kernels<'a>,
     pub pfdense: &'a pfdense::Kernels<'a>,
+    /// TF_DSV41_GM_V2 / _V3 / _GU2: the x3gm prompt MoE (v1 / v2 / v3, GU2's 128-member gate/up plan).
+    pub gm: &'a x3gm::Kernels<'a>,
+    pub gm_v2: x3gm::GmMode,
+    pub gm_v3: bool,
+    pub gm_gu2: bool,
     pub ops: &'a Ops<'a>,
     pub exact: &'a Exact<'a>,
     /// TF_DSV41_PF_DENSE=fused's choices; None: the unpack + Triton `_gemm` path.
@@ -339,6 +345,23 @@ pub struct Chunk {
     pub gm_rs: usize,
     pub y_neg: bool, // TF_DS_2D_YX: ga's and gm's rank-1 slot at cap * D holds -0.0 (written once)
     pub xs: Scratch,
+    // x3gm's prompt MoE scratch: the routed picks and fp16-rounded weights [cap * slots], the ticket
+    // [2 * x3gm::MAX_WIDTHS], the width mask [cap * slots] and the plan sets at bm 64 and bm 128 (order [cap * slots],
+    // pe / poff / pcnt [plan_passes], npass [1]); the routed rows are the xs scratch's xg / xu / xd and z.
+    pub gm_pk: u64,
+    pub gm_w6: u64,
+    pub gm_ticket: u64,
+    pub gm_masked: u64,
+    pub gm_order: u64,
+    pub gm_pe: u64,
+    pub gm_poff: u64,
+    pub gm_pcnt: u64,
+    pub gm_npass: u64,
+    pub gm_order2: u64,
+    pub gm_pe2: u64,
+    pub gm_poff2: u64,
+    pub gm_pcnt2: u64,
+    pub gm_npass2: u64,
     // Model._moe_scratch's decode scratch: windows under 64 rows (a prompt's small chunk, every decode round), one for
     // every layer of the same slots and experts, its epoch carried from call to call
     pub xsd: DecodeScratch,
@@ -448,6 +471,20 @@ impl Default for Chunk {
             gm_rs: 0,
             y_neg: false,
             xs: Scratch::default(),
+            gm_pk: 0,
+            gm_w6: 0,
+            gm_ticket: 0,
+            gm_masked: 0,
+            gm_order: 0,
+            gm_pe: 0,
+            gm_poff: 0,
+            gm_pcnt: 0,
+            gm_npass: 0,
+            gm_order2: 0,
+            gm_pe2: 0,
+            gm_poff2: 0,
+            gm_pcnt2: 0,
+            gm_npass2: 0,
             xsd: DecodeScratch::default(),
             gl: 0,
             cidxp: 0,
@@ -630,6 +667,31 @@ impl Chunk {
         xs.work_gu = a.take(sz[9])?;
         xs.work_d = a.take(sz[10])?;
         ch.xs = xs;
+        // x3gm's prompt MoE scratch, sized for the chunk's rows and the largest expert count
+        let gm_pairs = cap * sl;
+        let gm_emax = e
+            .w
+            .layers
+            .iter()
+            .map(|l| l.experts.count as usize)
+            .max()
+            .unwrap_or(1);
+        let gm_tmax = x3gm::plan_passes(gm_pairs, gm_emax, x3gm::BM);
+        let gm_tmax2 = x3gm::plan_passes(gm_pairs, gm_emax, x3gm::BM2);
+        ch.gm_pk = a.take(gm_pairs * 4)?;
+        ch.gm_w6 = a.take(gm_pairs * 4)?;
+        ch.gm_masked = a.take(gm_pairs * 4)?;
+        ch.gm_ticket = a.take(2 * x3gm::MAX_WIDTHS * 4)?;
+        ch.gm_order = a.take(gm_pairs * 4)?;
+        ch.gm_pe = a.take(gm_tmax * 4)?;
+        ch.gm_poff = a.take(gm_tmax * 4)?;
+        ch.gm_pcnt = a.take(gm_tmax * 4)?;
+        ch.gm_npass = a.take(4)?;
+        ch.gm_order2 = a.take(gm_pairs * 4)?;
+        ch.gm_pe2 = a.take(gm_tmax2 * 4)?;
+        ch.gm_poff2 = a.take(gm_tmax2 * 4)?;
+        ch.gm_pcnt2 = a.take(gm_tmax2 * 4)?;
+        ch.gm_npass2 = a.take(4)?;
         ch.xsd = decode_scratch(e, a, &ex, sl)?;
         ch.gl = a.take(16 * (d / 256) * c.experts as usize * 4)?;
         // prefill.Workspace: the largest prompt GEMM's rotated input and W_q (fp16) over every layer, and the Hadamard
@@ -2303,19 +2365,62 @@ pub fn moe(e: &Engine<'_>, ch: &mut Chunk, li: usize) -> Result<(), EngineError>
             c.swiglu_limit,
         )?;
     } else {
-        exl3_experts::prompt(
+        // x3gm (TF_DSV41_GM_V2 / _V3): the served prefill's routed experts; the old Triton path stays as the fallback
+        // for shapes, widths or kernels the x3gm images do not serve
+        let ex = &lay.experts;
+        let sc = x3gm::Scratch {
+            pk: ch.gm_pk,
+            w6: ch.gm_w6,
+            ticket: ch.gm_ticket,
+            masked: ch.gm_masked,
+            order: ch.gm_order,
+            pe: ch.gm_pe,
+            poff: ch.gm_poff,
+            pcnt: ch.gm_pcnt,
+            npass: ch.gm_npass,
+            order2: ch.gm_order2,
+            pe2: ch.gm_pe2,
+            poff2: ch.gm_poff2,
+            pcnt2: ch.gm_pcnt2,
+            npass2: ch.gm_npass2,
+            xg: ch.xs.xg,
+            xu: ch.xs.xu,
+            xd: ch.xs.xd,
+            y: ch.xs.z,
+        };
+        let ran = x3gm::prompt(
+            e.gm,
             e.ex,
             e.s,
-            &lay.experts,
-            &ch.xs,
+            ex,
+            &sc,
             ch.x,
             d,
             ch.pick,
             ch.wts,
             ch.pm,
             n,
+            sl,
             c.swiglu_limit,
+            e.gm_v2,
+            e.gm_v3,
+            e.gm_gu2,
         )?;
+        if !ran {
+            exl3_experts::prompt(
+                e.ex,
+                e.s,
+                ex,
+                &ch.xs,
+                ch.x,
+                d,
+                ch.pick,
+                ch.wts,
+                ch.pm,
+                n,
+                c.swiglu_limit,
+            )?;
+        }
     }
     Ok(())
 }

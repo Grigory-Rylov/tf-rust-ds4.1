@@ -117,6 +117,7 @@ pub struct Kernels<'a> {
     pub rot_in: String, // <__nv_bfloat16>
     pub gateup_epilogue: String,
     pub down_combine: String,
+    pub combine: String,
     pub decode_prep: String, // <__nv_bfloat16>
     pub mma: [Option<String>; 3],  // grouped_mma_kernel<CB, LO, HI, FOLD true, KB 4> by range()
     pub rows: [Option<String>; 3], // grouped_rows_kernel<CB, 8, 4, 1, LO, HI, 2, FOLD false> by range()
@@ -141,10 +142,11 @@ impl<'a> Kernels<'a> {
         let mut rot_in: Option<String> = None;
         let mut gateup_epilogue: Option<String> = None;
         let mut down_combine: Option<String> = None;
+        let mut combine: Option<String> = None;
         let mut decode_prep: Option<String> = None;
         let mut group: Option<String> = None;
         let mut found: u16 = 0;
-        const PLAIN: [(&[u8], u16); 8] = [
+        const PLAIN: [(&[u8], u16); 9] = [
             (b"18group_count_kernelE", 1),
             (b"18group_place_kernelE", 2),
             (b"16work_list_kernelE", 4),
@@ -153,6 +155,7 @@ impl<'a> Kernels<'a> {
             (b"19down_combine_kernelE", 32),
             (b"18decode_prep_kernelI13__nv_bfloat16E", 64),
             (b"12group_kernelE", 128),
+            (b"14combine_kernelE", 256),
         ];
         let mut names = elf::Symbols::init(base_cubin).ok_or(ExpertsError::BadCubin)?;
         while let Some(name) = names.next() {
@@ -171,12 +174,13 @@ impl<'a> Kernels<'a> {
                     16 => gateup_epilogue = Some(owned),
                     32 => down_combine = Some(owned),
                     64 => decode_prep = Some(owned),
+                    256 => combine = Some(owned),
                     _ => group = Some(owned),
                 }
                 found |= bit;
             }
         }
-        if found != 255 {
+        if found != 511 {
             return Err(ExpertsError::MissingKernel);
         }
         let mut mma: [Option<String>; 3] = std::array::from_fn(|_| None);
@@ -265,6 +269,7 @@ impl<'a> Kernels<'a> {
             rot_in: rot_in.ok_or(ExpertsError::MissingKernel)?,
             gateup_epilogue: gateup_epilogue.ok_or(ExpertsError::MissingKernel)?,
             down_combine: down_combine.ok_or(ExpertsError::MissingKernel)?,
+            combine: combine.ok_or(ExpertsError::MissingKernel)?,
             decode_prep: decode_prep.ok_or(ExpertsError::MissingKernel)?,
             mma,
             rows,
@@ -1203,6 +1208,30 @@ pub fn prompt(
     Ok(())
 }
 
+/// exl3x_combine_cuda: out [rows, D] fp32 = each row's slots' y [rows * slots, D] weighted by wts, summed in slot
+/// order (fmaf chain from 0). The x3gm path's routed down output is already epilogued, so this is the combine alone.
+pub fn combine(
+    k: &Kernels<'_>,
+    stream: &Stream<'_>,
+    y: u64,
+    wts: u64,
+    out: u64,
+    rows: usize,
+    d: usize,
+    slots: usize,
+) -> Result<(), ExpertsError> {
+    let mut a = Args::new();
+    for v in [y, wts, out] {
+        a.add(v);
+    }
+    for v in [d, slots] {
+        a.add(v as c_int);
+    }
+    let cfg = grid_cfg([rows, (d + 255) / 256, 1], 256, 0, false);
+    k.base.function(&k.combine)?.launch(cfg, stream, &mut a)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1227,6 +1256,8 @@ mod tests {
             width: 1152,
             k2_gu: [6, 10],
             k2_d: [6, 10],
+            gm_widths: [(1 << 6) | (1 << 8) | (1 << 10), (1 << 6) | (1 << 8) | (1 << 10)],
+            gm_gu_same: true,
             down_k: 1152,
             down_n: 5120,
             shared_gate: [0; 2],

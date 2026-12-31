@@ -13,6 +13,10 @@ pub static PFDENSE_K8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfdense
 pub static PFDENSE_K10: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfdense_k10.fatbin"));
 pub static PFDENSE_K12: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfdense_k12.fatbin"));
 pub static PFDENSE_K16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pfdense_k16.fatbin"));
+pub static X3GM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x3gm.fatbin"));
+pub static X3GM3: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x3gm3.fatbin"));
+pub static X3GM_PLAN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/x3gm_plan.fatbin"));
+pub static PREFILL_GLUE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prefill_glue.fatbin"));
 
 /// The images the prompt engine's modules load, by the names `ops::Ops::load`, `exact::Exact::load` and the model use.
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +29,10 @@ pub struct KernelImages<'a> {
     pub pfdense_k10: &'a [u8],
     pub pfdense_k12: &'a [u8],
     pub pfdense_k16: &'a [u8],
+    pub x3gm: &'a [u8],
+    pub x3gm3: &'a [u8],
+    pub x3gm_plan: &'a [u8],
+    pub prefill_glue: &'a [u8],
 }
 
 impl<'a> KernelImages<'a> {
@@ -39,6 +47,10 @@ impl<'a> KernelImages<'a> {
             pfdense_k10: PFDENSE_K10,
             pfdense_k12: PFDENSE_K12,
             pfdense_k16: PFDENSE_K16,
+            x3gm: X3GM,
+            x3gm3: X3GM3,
+            x3gm_plan: X3GM_PLAN,
+            prefill_glue: PREFILL_GLUE,
         }
     }
 }
@@ -61,6 +73,10 @@ mod tests {
             ("pfdense_k10", PFDENSE_K10),
             ("pfdense_k12", PFDENSE_K12),
             ("pfdense_k16", PFDENSE_K16),
+            ("x3gm", X3GM),
+            ("x3gm3", X3GM3),
+            ("x3gm_plan", X3GM_PLAN),
+            ("prefill_glue", PREFILL_GLUE),
         ] {
             assert!(image.len() > 16, "{name} is empty");
             assert_eq!(&image[..4], &[0x50, 0xed, 0x55, 0xba], "{name} is not a CUDA fatbin");

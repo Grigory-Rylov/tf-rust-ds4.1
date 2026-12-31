@@ -128,6 +128,10 @@ pub struct Experts {
     pub width: u32,
     pub k2_gu: [u32; 2],
     pub k2_d: [u32; 2],
+    /// x3gm's widths present (bit k2): every expert's gate/up (w1) and down (w2) K2s, the shared expert included.
+    pub gm_widths: [u32; 2],
+    /// gate and up share every expert's width (the x3gm gate/up kernel dispatches both from one K2 table).
+    pub gm_gu_same: bool,
     pub down_k: u32,
     pub down_n: u32,
     pub shared_gate: [u64; 2],
@@ -790,6 +794,8 @@ impl<'d, 's, D: Device> Loader<'d, 's, D> {
             width: width as u32,
             k2_gu: [0, 0],
             k2_d: [0, 0],
+            gm_widths: [0, 0],
+            gm_gu_same: true,
             down_k: down_k as u32,
             down_n: down_n as u32,
             shared_gate: [ptrs[n], sizes[n] as u64],
@@ -831,6 +837,23 @@ impl<'d, 's, D: Device> Loader<'d, 's, D> {
         }
         x.k2_gu = k2_gu;
         x.k2_d = k2_d;
+        // x3gm's widths present (bit k2) over every expert the tables hold (the shared one last); gate == up per expert
+        let mut gm_widths = [0u32; 2];
+        let mut gm_gu_same = true;
+        for e in 0..e_count {
+            let kg = k2s[e] as u32;
+            let ku = k2s[e_count + e] as u32;
+            let kd = k2s[2 * e_count + e] as u32;
+            gm_gu_same &= kg == ku;
+            if kg < 32 {
+                gm_widths[0] |= 1 << kg;
+            }
+            if kd < 32 {
+                gm_widths[1] |= 1 << kd;
+            }
+        }
+        x.gm_widths = gm_widths;
+        x.gm_gu_same = gm_gu_same;
 
         #[derive(Clone, Copy)]
         struct Stack {

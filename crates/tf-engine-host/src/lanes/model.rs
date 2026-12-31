@@ -17,6 +17,7 @@ use tf_config::Config;
 use crate::aot;
 use crate::comm::{self, Comm};
 use crate::cublas::Blas;
+use crate::cuda_abi::DeviceAttribute;
 use crate::cuda_driver::Driver;
 use crate::cuda_memory::DeviceBuffer;
 use crate::cuda_nccl::{Library, UniqueId};
@@ -38,6 +39,7 @@ use crate::model_plan::{self, ModelPlanError};
 use crate::ops::{self, Ops};
 use crate::pfdense;
 use crate::prompt::{self, Arena, Caches, Chunk, EngramHost, Engine, Rope, Shared, Span};
+use crate::x3gm;
 use crate::rank_cache;
 use crate::rank_wants::Split;
 use crate::round::{self, Phase, PhaseTimer, Round};
@@ -412,6 +414,11 @@ pub struct Model<'a> {
     pub pfd: Option<PfDense>,
     /// TF_DSV41_PF_DENSE_FP8: the fused dense GEMM's FP8 QMMA fast path.
     pub pfd_fp8: bool,
+    /// TF_DSV41_GM_V2 / _V3 / _GU2: the x3gm prompt MoE (served: v2 one-plan, v3, GU2 off).
+    pub gm: x3gm::Kernels<'a>,
+    pub gm_v2: x3gm::GmMode,
+    pub gm_v3: bool,
+    pub gm_gu2: bool,
     pub streams: usize,
     pub round_ms: Vec<f64>,
     pub round_rows: usize,
@@ -599,6 +606,19 @@ impl<'a> Model<'a> {
             tf_kernels::DSV41_OPS,
         )?;
         let ex = Exact::load(driver, tf_kernels::DSV41_TORCH)?;
+        // x3gm's prompt MoE images (the served exl3_block sources) and the GM_* knobs (defaults: the served env)
+        let sms = ctx.attribute(DeviceAttribute::MultiprocessorCount)? as u32;
+        let gm = x3gm::Kernels::load(
+            driver,
+            sms,
+            tf_kernels::X3GM,
+            tf_kernels::X3GM3,
+            tf_kernels::X3GM_PLAN,
+            tf_kernels::PREFILL_GLUE,
+        )?;
+        let gm_v2 = serve_knobs::gm_v2(&environment::ProcessEnv)?;
+        let gm_v3 = serve_knobs::gm_v3(&environment::ProcessEnv)?;
+        let gm_gu2 = serve_knobs::gm_gu2(&environment::ProcessEnv)?;
 
         // the RoPE tables (the served build's bits: torch CPU pow and polar), every position a stream reaches
         let half = cfg.rope_dim as usize / 2;
@@ -645,6 +665,10 @@ impl<'a> Model<'a> {
             lin: &lin,
             ex: &exk,
             pfdense: &pfd_kernels,
+            gm: &gm,
+            gm_v2,
+            gm_v3,
+            gm_gu2,
             ops: &ops,
             exact: &ex,
             pfd: pfd.as_ref(),
@@ -673,6 +697,10 @@ impl<'a> Model<'a> {
             lin: &lin,
             ex: &exk,
             pfdense: &pfd_kernels,
+            gm: &gm,
+            gm_v2,
+            gm_v3,
+            gm_gu2,
             ops: &ops,
             exact: &ex,
             pfd: pfd.as_ref(),
@@ -822,6 +850,10 @@ impl<'a> Model<'a> {
             pfdense: pfd_kernels,
             lin,
             exk,
+            gm,
+            gm_v2,
+            gm_v3,
+            gm_gu2,
             ops,
             ex,
             t,
@@ -898,6 +930,10 @@ impl<'a> Model<'a> {
             lin: &self.lin,
             ex: &self.exk,
             pfdense: &self.pfdense,
+            gm: &self.gm,
+            gm_v2: self.gm_v2,
+            gm_v3: self.gm_v3,
+            gm_gu2: self.gm_gu2,
             ops: &self.ops,
             exact: &self.ex,
             pfd: self.pfd.as_ref(),

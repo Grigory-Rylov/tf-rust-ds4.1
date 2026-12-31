@@ -97,6 +97,34 @@ const KERNELS: &[Kernel] = &[
         include: Some("cuda"),
         arch_specific: false,
     },
+    Kernel {
+        name: "x3gm",
+        source: "cuda/exl3_block/x3gm.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
+    Kernel {
+        name: "x3gm3",
+        source: "cuda/exl3_block/x3gm3.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
+    Kernel {
+        name: "x3gm_plan",
+        source: "cuda/exl3_block/x3gm_plan.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
+    Kernel {
+        name: "prefill_glue",
+        source: "cuda/deepseek_v41/prefill_glue.cu",
+        flags: &["-O3", "--fmad=false"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
 ];
 
 fn nvcc() -> String {

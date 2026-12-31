@@ -83,6 +83,7 @@ pub use cuda::tri_index;
 pub use cuda::tri_markov;
 pub use cuda::tri_norm;
 pub use cuda::two_d;
+pub use cuda::x3gm;
 pub use weights::carveout;
 pub use weights::catalog;
 pub use weights::checkpoint;

@@ -127,6 +127,22 @@ pub fn gm_gu2<E: Env + ?Sized>(get: &E) -> Result<bool> {
     ))
 }
 
+/// TF_DSV41_GM_V2 (0 / 1 / split, default 1 = one): prefill's routed experts on x3gm v2; 0 = v1.
+/// The Zig default is 0; the Rust engine defaults to the served environment's `GM_V2=1`.
+pub fn gm_v2<E: Env + ?Sized>(get: &E) -> Result<crate::cuda::x3gm::GmMode> {
+    let raw = raw(get, "TF_DSV41_GM_V2");
+    crate::cuda::x3gm::GmMode::parse(raw.as_deref()).ok_or(KnobError::InvalidEnvironment)
+}
+
+/// TF_DSV41_GM_V3 (0 / 1, default 1): prefill's x3gm through v3 (gm3_kernel); unset or 0: v2 (same bits).
+pub fn gm_v3<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_GM_V3",
+        raw(get, "TF_DSV41_GM_V3").as_deref(),
+        true,
+    ))
+}
+
 /// TF_DSV41_PF_OVERLAP_SITE (0 / 1, with PF_OVERLAP >= 2).
 pub fn pf_overlap_site<E: Env + ?Sized>(get: &E) -> Result<bool> {
     env(environment::value_bool(
