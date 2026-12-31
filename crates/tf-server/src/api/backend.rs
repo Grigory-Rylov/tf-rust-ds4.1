@@ -161,6 +161,7 @@ impl<E: Engine> ServerBackend<E> {
     }
 
     fn plan_config(&self) -> PlanConfig {
+        let info = self.engine.info();
         PlanConfig {
             served_name: self.config.served_name.clone(),
             model_ids: self.config.model_ids.clone(),
@@ -172,6 +173,7 @@ impl<E: Engine> ServerBackend<E> {
             prompt_logprobs: self.prompt_logprobs,
             strict: self.strict,
             decode_ids: None,
+            images: info.vision,
         }
     }
 

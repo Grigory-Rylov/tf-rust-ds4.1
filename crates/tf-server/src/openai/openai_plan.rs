@@ -30,6 +30,9 @@ pub struct PlanConfig {
     pub prompt_logprobs: bool,
     pub strict: bool,
     pub decode_ids: Option<DecodeIds>,
+    /// The engine serves images (`Info.lane_vision` or `Info.vision`): image content parts are passed through to the
+    /// template instead of refused.
+    pub images: bool,
 }
 
 impl Default for PlanConfig {
@@ -45,6 +48,7 @@ impl Default for PlanConfig {
             prompt_logprobs: false,
             strict: false,
             decode_ids: None,
+            images: false,
         }
     }
 }
@@ -163,6 +167,7 @@ pub fn plan(body: &Value, is_chat: bool, config: &PlanConfig) -> Result<Plan, Cx
             body.get(b"messages"),
             "system",
             config.needs_user_after_tool,
+            config.images,
         )?;
         input.tools = tool_specs::active(body.get(b"tools"), body.get(b"tool_choice"))?;
     } else if let Some(m) = body.get(b"messages") {
@@ -172,6 +177,7 @@ pub fn plan(body: &Value, is_chat: bool, config: &PlanConfig) -> Result<Plan, Cx
                     Some(m),
                     "system",
                     config.needs_user_after_tool,
+                    config.images,
                 )?;
             }
         }
@@ -435,12 +441,14 @@ fn trim_bytes(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// `normalize_messages` (text only): leading system/developer text merged, later ones kept as the
-/// late system role; a template needing a user query gains one after a trailing tool run.
+/// `normalize_messages`: leading system/developer text merged, later ones kept as the late system role; a template
+/// needing a user query gains one after a trailing tool run. With `images`, image content parts are kept in the
+/// message's content array (the template renders them through its image hook); without, they are refused.
 pub fn normalize_messages(
     messages: Option<&Value>,
     late_system: &str,
     needs_user_after_tool: bool,
+    images: bool,
 ) -> Result<Value, Cx> {
     let Some(Value::Array(list)) = messages else {
         return Err(Cx::refuse("messages must be a non-empty list"));
@@ -467,24 +475,38 @@ pub fn normalize_messages(
         let content = obj.get(b"content");
         let mut item = if let Some(Value::Array(parts)) = content {
             let mut text: Vec<u8> = Vec::new();
+            let mut has_image = false;
             for part in parts {
-                let typed = part.as_object().is_some_and(|po| {
-                    matches!(po.get(b"type"), Some(Value::String(t)) if t.as_slice() == b"text")
-                });
-                if !typed || fields::has_media(part) {
-                    return Err(Cx::refuse(
-                        "this server accepts text parts only; image, audio and video inputs are unsupported",
-                    ));
+                let kind = part
+                    .as_object()
+                    .and_then(|po| po.get(b"type"))
+                    .and_then(Value::as_str);
+                match kind {
+                    Some(b"text") | Some(b"input_text") | Some(b"output_text") => {
+                        if let Some(t) = part.get(b"text") {
+                            let Value::String(t) = t else {
+                                return Err(Cx::refuse(
+                                    "a text content part must contain a text string",
+                                ));
+                            };
+                            text.extend_from_slice(t);
+                        }
+                    }
+                    Some(b"image_url") | Some(b"image") | Some(b"input_image") if images => {
+                        has_image = true;
+                    }
+                    _ => {
+                        return Err(Cx::refuse(
+                            "this server accepts text parts only; image, audio and video inputs are unsupported",
+                        ));
+                    }
                 }
-                let Some(t) = part.get(b"text") else {
-                    return Err(Cx::refuse("a text content part must contain a text string"));
-                };
-                let Value::String(t) = t else {
-                    return Err(Cx::refuse("a text content part must contain a text string"));
-                };
-                text.extend_from_slice(t);
             }
-            with_field(obj, b"content", Value::String(text))
+            if has_image {
+                obj.clone()
+            } else {
+                with_field(obj, b"content", Value::String(text))
+            }
         } else if content.is_none() || matches!(content, Some(Value::Null)) {
             with_field(obj, b"content", Value::String(Vec::new()))
         } else if !matches!(content, Some(Value::String(_))) {
@@ -527,11 +549,17 @@ pub fn normalize_messages(
                 continue;
             };
             if role == b"user" {
-                let text = message.get(b"content").and_then(Value::as_str).unwrap_or(b"");
-                let trimmed = trim_bytes(text);
-                if !(trimmed.starts_with(b"<tool_response>")
-                    && trimmed.ends_with(b"</tool_response>"))
-                {
+                let content = message.get(b"content");
+                let is_query = match content {
+                    Some(Value::String(text)) => {
+                        let trimmed = trim_bytes(text);
+                        !(trimmed.starts_with(b"<tool_response>")
+                            && trimmed.ends_with(b"</tool_response>"))
+                    }
+                    Some(Value::Array(_)) => true,
+                    _ => false,
+                };
+                if is_query {
                     has_query = true;
                 }
             } else if role == b"tool" {
@@ -850,6 +878,35 @@ mod tests {
             "{{\"messages\":[{{\"role\":\"user\",\"content\":\"hi\"}}]{extra}}}"
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn image_parts_pass_through_only_when_images_are_served() {
+        let body = br#"{"messages":[{"role":"user","content":[{"type":"text","text":"what is it?"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}"#;
+        let cfg = config();
+        let refused = chat(&cfg, body).unwrap_err();
+        assert_eq!(refused.kind, Kind::Request);
+        let mut with_images = config();
+        with_images.images = true;
+        let p = chat(&with_images, body).unwrap();
+        let messages = p.input.messages.as_array().unwrap();
+        let parts = messages[0].get(b"content").and_then(Value::as_array).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[1].get(b"image_url").and_then(|v| v.get(b"url")).and_then(Value::as_str),
+            Some(b"data:image/png;base64,AAAA".as_slice())
+        );
+        // A text-only message still flattens to a string with images served.
+        let p = chat(
+            &with_images,
+            br#"{"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]}]}"#,
+        )
+        .unwrap();
+        let messages = p.input.messages.as_array().unwrap();
+        assert_eq!(
+            messages[0].get(b"content").and_then(Value::as_str),
+            Some(b"ab".as_slice())
+        );
     }
 
     #[test]

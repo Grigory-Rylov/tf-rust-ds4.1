@@ -14,11 +14,13 @@ use tf_lanes::config::Model as Facts;
 use tf_lanes::prompt_cache;
 use tf_lanes::stream::LaneVision;
 
+use crate::cublas::Blas;
 use crate::cuda_driver::Driver;
 use crate::engine::EngineError;
 use crate::lanes::Lanes;
 use crate::model::{self, Model};
 use crate::rank_cache;
+use crate::vision::{Vision, VisionCpu, VisionDeps};
 
 pub const MODEL_TYPE: &str = "deepseek_v41";
 pub const FORMATS: &[&str] = &["exl3-mul1"];
@@ -366,8 +368,34 @@ pub enum OpenError {
 ///
 /// Field order matters: `m` drops before `_driver`, so the model's `&'static Driver` never outlives its owner.
 pub struct State {
+    /// The vision tower's CPU half (behind the `LaneVision` hook): dropped before the model it borrows.
+    _vision_cpu: Option<Box<VisionCpu>>,
+    /// The vision tower on the model's stream (rank 0, engine thread only): dropped before the model.
+    _vision: Option<Box<Vision<'static>>>,
     _m: Box<Model<'static>>,
     _driver: Box<Driver>,
+}
+
+/// The `LaneVision` hook's prepare: the image's bytes into its span (CPU only, safe on request threads; the
+/// engine thread's `Vision::rows` runs on the tower's GPU half).
+fn vision_prepare(
+    ctx: *mut std::ffi::c_void,
+    bytes: &[u8],
+    problem: &mut &'static str,
+) -> Result<tf_lanes::stream::Prepared, tf_lanes::stream::PrepareError> {
+    // SAFETY: ctx is the `VisionCpu` owned by `State` beside the model; it lives as long as the backend.
+    let cpu = unsafe { &*(ctx as *const VisionCpu) };
+    match cpu.prepare(bytes) {
+        Ok(p) => Ok(tf_lanes::stream::Prepared {
+            tokens: p.tokens as u32,
+            payload: p.payload,
+        }),
+        Err(e) => {
+            // The hook's problem is `&'static str`: the refusal's words are kept for the error's lifetime.
+            *problem = Box::leak(e.to_string().into_boxed_str());
+            Err(tf_lanes::stream::PrepareError::BadImage)
+        }
+    }
 }
 
 /// What the native server drives: the lane backend, the facts its round loop reads, and how to free it.
@@ -461,6 +489,8 @@ pub fn open_config(
         return Err(OpenError::Native(NativeError::BadRank));
     }
     let config = model_opts.config.clone();
+    let model_dir = model_opts.model_dir.clone();
+    let kit_dir = model_opts.kit_dir.clone();
     let driver_box = Box::new(Driver::open().map_err(|e| OpenError::Cuda(format!("{e:?}")))?);
     // SAFETY: `driver_box` is moved into `State` beside `m` and is dropped after `m` (field order), so the
     // model's `&'static Driver` never dangles while the model lives.
@@ -494,7 +524,59 @@ pub fn open_config(
             eprintln!("dsv41: rank 0 cannot watch its followers: {e}");
         }
     }
+    // A vision checkpoint's tower on rank 0 (the ViT encode runs on the engine thread; prepare on request threads).
+    // SAFETY: m_ptr came from Box::into_raw just above and is owned by State from here on; the borrows outlive the
+    // tower, which sits in State beside the model and is dropped first.
+    let (vision, vision_cpu, lane_vision) = {
+        let m = unsafe { &*m_ptr };
+        match (m.vision_bias, m.image_token) {
+            (true, Some(token)) => {
+                let stream: &'static crate::cuda_runtime::Stream<'static> =
+                    unsafe { &*(std::ptr::addr_of!((*m_ptr).stream)) };
+                let exact: &'static crate::exact::Exact<'static> =
+                    unsafe { &*(std::ptr::addr_of!((*m_ptr).ex)) };
+                let blas: &'static Blas = unsafe { &*(std::ptr::addr_of!((*m_ptr).blas)) };
+                let deps = VisionDeps {
+                    driver: m.d,
+                    stream,
+                    exact,
+                    blas,
+                    blas_workspace: Blas::workspace_bytes as u64,
+                    model_dir: std::path::Path::new(Box::leak(model_dir.into_boxed_str())),
+                    kit_dir: std::path::Path::new(Box::leak(kit_dir.into_boxed_str())),
+                    has_vision_bias: true,
+                    image_token: token,
+                };
+                match Vision::open(deps) {
+                    Ok(v) => {
+                        let cpu = Box::new(v.cpu());
+                        let ctx = &*cpu as *const VisionCpu as *mut std::ffi::c_void;
+                        let tower = Box::new(v);
+                        let tower_ptr = &*tower as *const Vision<'static> as *mut Vision<'static>;
+                        lanes.vision = Some(tower_ptr);
+                        (
+                            Some(tower),
+                            Some(cpu),
+                            Some(LaneVision {
+                                ctx,
+                                placeholder: crate::vision::PLACEHOLDER,
+                                token,
+                                prepare: vision_prepare,
+                            }),
+                        )
+                    }
+                    Err(e) => {
+                        eprintln!("dsv41: vision tower not opened: {e}");
+                        (None, None, None)
+                    }
+                }
+            }
+            _ => (None, None, None),
+        }
+    };
     let state = State {
+        _vision_cpu: vision_cpu,
+        _vision: vision,
         // SAFETY: m_ptr came from Box::into_raw just above and is owned here from now on.
         _m: unsafe { Box::from_raw(m_ptr) },
         _driver: driver_box,
@@ -508,7 +590,7 @@ pub fn open_config(
         learn_bytes: 0,
         ctx: Box::into_raw(Box::new(state)),
         snaps,
-        lane_vision: None,
+        lane_vision,
         fill_rounds,
         config,
     })

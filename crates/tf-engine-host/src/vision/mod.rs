@@ -7,6 +7,7 @@
 //! Zig `Model`.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use crate::cuda_driver::{CudaError, Driver};
 use crate::cuda_memory::DeviceBuffer;
@@ -70,8 +71,72 @@ pub struct Vision<'a> {
     tower: Tower<'a>,
     span: DeviceBuffer<'a>,
     scratch: DeviceBuffer<'a>,
-    pil: Option<Pil>,
+    pil: Arc<Mutex<Option<Pil>>>,
     token: u32,
+}
+
+/// The CPU half of the vision path (decode, plan, patchify): `prepare` runs on request threads while the engine
+/// thread runs [`Vision::rows`] on the GPU tower, so the two never share a `&mut`; the Pillow child is behind a
+/// mutex shared with the tower's `Vision`.
+pub struct VisionCpu {
+    cfg: Config,
+    pil: Arc<Mutex<Option<Pil>>>,
+}
+
+impl VisionCpu {
+    /// The image's bytes into its prepared payload (the picture decoded, planned, padded and patchified).
+    pub fn prepare(&self, bytes: &[u8]) -> Result<Prepared, VisionError> {
+        let rgb = self.decode(bytes)?;
+        let pic = picture::from_rgb(&rgb, self.cfg);
+        let g = pic.grid;
+        let mut payload = vec![0u8; HEADER_BYTES + pic.patches.len() * 2];
+        for (i, x) in [g.best_h, g.best_w, g.n_vit_h, g.n_vit_w, g.n_llm_h, g.n_llm_w]
+            .into_iter()
+            .enumerate()
+        {
+            payload[i * 4..i * 4 + 4].copy_from_slice(&(x as u32).to_le_bytes());
+        }
+        for (i, p) in pic.patches.iter().enumerate() {
+            payload[HEADER_BYTES + i * 2..HEADER_BYTES + i * 2 + 2].copy_from_slice(&p.to_le_bytes());
+        }
+        Ok(Prepared {
+            tokens: g.span_tokens(),
+            payload,
+        })
+    }
+
+    /// The image's RGB as the lane's Pillow decodes it: `picture.rs`'s PNG, else Pillow's own (the refusal in the
+    /// lane's words on `BadImage`).
+    fn decode(&self, bytes: &[u8]) -> Result<Rgb, VisionError> {
+        match picture::decode_png(bytes) {
+            Ok(rgb) => return Ok(rgb),
+            Err(picture::Error::TooLarge) => {
+                return Err(VisionError::BadImage(format!(
+                    "Image size ({} pixels) exceeds limit of {} pixels, decompression bomb DOS attack.",
+                    picture::pixels(bytes).unwrap_or(0),
+                    picture::MAX_PIXELS
+                )));
+            }
+            Err(_) => {} // not a PNG this decoder reads: Pillow's
+        }
+        let mut guard = self.pil.lock().unwrap_or_else(|e| e.into_inner());
+        let p = guard.as_mut().ok_or_else(|| {
+            VisionError::BadImage(
+                "image input: cannot identify image file (no Pillow on this server for formats other than PNG)"
+                    .to_string(),
+            )
+        })?;
+        match p.decode(bytes) {
+            Ok(Decoded::Rgb(rgb)) => Ok(rgb),
+            Ok(Decoded::Refused(m)) => Err(VisionError::BadImage(m)),
+            Err(e) => {
+                eprintln!("{{\"vision\": \"Pillow's child failed ({e})\"}}");
+                Err(VisionError::BadImage(
+                    "image input: the image decoder failed".to_string(),
+                ))
+            }
+        }
+    }
 }
 
 impl<'a> Vision<'a> {
@@ -123,9 +188,17 @@ impl<'a> Vision<'a> {
             tower,
             span,
             scratch,
-            pil,
+            pil: Arc::new(Mutex::new(pil)),
             token: deps.image_token,
         })
+    }
+
+    /// The CPU half for the request threads (a share of this tower's config and Pillow child).
+    pub fn cpu(&self) -> VisionCpu {
+        VisionCpu {
+            cfg: self.cfg,
+            pil: Arc::clone(&self.pil),
+        }
     }
 
     /// The config's image token id (the template's placeholder's id).
@@ -139,56 +212,8 @@ impl<'a> Vision<'a> {
     }
 
     /// The image's bytes into its prepared payload (the picture decoded, planned, padded and patchified).
-    pub fn prepare(&mut self, bytes: &[u8]) -> Result<Prepared, VisionError> {
-        let rgb = self.decode(bytes)?;
-        let pic = picture::from_rgb(&rgb, self.cfg);
-        let g = pic.grid;
-        let mut payload = vec![0u8; HEADER_BYTES + pic.patches.len() * 2];
-        for (i, x) in [g.best_h, g.best_w, g.n_vit_h, g.n_vit_w, g.n_llm_h, g.n_llm_w]
-            .into_iter()
-            .enumerate()
-        {
-            payload[i * 4..i * 4 + 4].copy_from_slice(&(x as u32).to_le_bytes());
-        }
-        for (i, p) in pic.patches.iter().enumerate() {
-            payload[HEADER_BYTES + i * 2..HEADER_BYTES + i * 2 + 2].copy_from_slice(&p.to_le_bytes());
-        }
-        Ok(Prepared {
-            tokens: g.span_tokens(),
-            payload,
-        })
-    }
-
-    /// The image's RGB as the lane's Pillow decodes it: `picture.rs`'s PNG, else Pillow's own (the refusal in the
-    /// lane's words on `BadImage`).
-    fn decode(&mut self, bytes: &[u8]) -> Result<Rgb, VisionError> {
-        match picture::decode_png(bytes) {
-            Ok(rgb) => return Ok(rgb),
-            Err(picture::Error::TooLarge) => {
-                return Err(VisionError::BadImage(format!(
-                    "Image size ({} pixels) exceeds limit of {} pixels, could be decompression bomb DOS attack.",
-                    picture::pixels(bytes).unwrap_or(0),
-                    picture::MAX_PIXELS
-                )));
-            }
-            Err(_) => {} // not a PNG this decoder reads: Pillow's
-        }
-        let p = self.pil.as_mut().ok_or_else(|| {
-            VisionError::BadImage(
-                "image input: cannot identify image file (no Pillow on this server for formats other than PNG)"
-                    .to_string(),
-            )
-        })?;
-        match p.decode(bytes) {
-            Ok(Decoded::Rgb(rgb)) => Ok(rgb),
-            Ok(Decoded::Refused(m)) => Err(VisionError::BadImage(m)),
-            Err(e) => {
-                eprintln!("{{\"vision\": \"Pillow's child failed ({e})\"}}");
-                Err(VisionError::BadImage(
-                    "image input: the image decoder failed".to_string(),
-                ))
-            }
-        }
+    pub fn prepare(&self, bytes: &[u8]) -> Result<Prepared, VisionError> {
+        self.cpu().prepare(bytes)
     }
 
     /// A prepared picture's span rows bf16 [tokens, 5120] appended to `out` (the tower on the model's stream, then the

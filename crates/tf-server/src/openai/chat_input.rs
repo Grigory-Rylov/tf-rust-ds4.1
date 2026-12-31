@@ -194,12 +194,135 @@ pub fn resolve_thinking_budget(
     Ok(eff.min(u32::MAX as i64) as u32)
 }
 
+fn is_image_part(name: &[u8]) -> bool {
+    name == b"image_url" || name == b"image" || name == b"input_image"
+}
+
+/// The `url` of an image part: the part's own `url`, or the `url` inside its `image_url` / `image` / `input_image`
+/// value (a string or an object).
+fn image_part_url(part: &Value) -> Option<&[u8]> {
+    if let Some(s) = str_field(part, b"url") {
+        return Some(s);
+    }
+    for key in [b"image_url".as_slice(), b"image", b"input_image"] {
+        match part.get(key) {
+            Some(Value::String(s)) => return Some(s),
+            Some(v) => {
+                if let Some(s) = str_field(v, b"url") {
+                    return Some(s);
+                }
+            }
+            None => {}
+        }
+    }
+    None
+}
+
+/// Each image part of `messages` in order (`image_url` / `image` / `input_image` content parts): its `url` (a
+/// `data:` URL), or an empty slice when the part carries none.
+pub fn image_parts(messages: &Value) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let Value::Array(items) = messages else {
+        return out;
+    };
+    for msg in items {
+        let Some(Value::Array(parts)) = msg.get(b"content") else {
+            continue;
+        };
+        for part in parts {
+            let Some(t) = str_field(part, b"type") else {
+                continue;
+            };
+            if !is_image_part(t) {
+                continue;
+            }
+            out.push(image_part_url(part).map(|u| u.to_vec()).unwrap_or_default());
+        }
+    }
+    out
+}
+
+fn base64_value(c: u8) -> Option<u32> {
+    match c {
+        b'A'..=b'Z' => Some((c - b'A') as u32),
+        b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+        b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
+}
+
+/// Base64 (standard or URL-safe alphabet, optional padding, ASCII whitespace ignored).
+pub fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() / 4 * 3 + 3);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &c in input {
+        if matches!(c, b'\n' | b'\r' | b' ' | b'\t') {
+            continue;
+        }
+        if c == b'=' {
+            break;
+        }
+        let v = base64_value(c)?;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1u32 << bits) - 1;
+        }
+    }
+    Some(out)
+}
+
+/// A `data:<mime>;base64,<payload>` URL's decoded bytes.
+pub fn decode_data_url(url: &[u8]) -> Option<Vec<u8>> {
+    let rest = url.strip_prefix(b"data:")?;
+    let comma = rest.iter().position(|&b| b == b',')?;
+    let meta = &rest[..comma];
+    if !meta.ends_with(b";base64") {
+        return None;
+    }
+    base64_decode(&rest[comma + 1..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn json(text: &[u8]) -> Value {
         tf_json::parse(text).unwrap()
+    }
+
+    #[test]
+    fn image_parts_keeps_order_and_urls() {
+        let m = json(
+            br#"[{"role":"user","content":[{"type":"text","text":"a"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"input_image","image_url":"data:image/jpeg;base64,AA=="}]},{"role":"user","content":"plain"},{"role":"user","content":[{"type":"image"}]}]"#,
+        );
+        assert_eq!(
+            image_parts(&m),
+            vec![
+                b"data:image/png;base64,AAAA".to_vec(),
+                b"data:image/jpeg;base64,AA==".to_vec(),
+                Vec::new(),
+            ]
+        );
+        assert!(image_parts(&json(br#"[{"role":"user","content":"plain"}]"#)).is_empty());
+    }
+
+    #[test]
+    fn data_urls_decode_base64() {
+        assert_eq!(decode_data_url(b"data:image/png;base64,AAAA"), Some(vec![0, 0, 0]));
+        assert_eq!(decode_data_url(b"data:image/png;base64,AA=="), Some(vec![0]));
+        assert_eq!(decode_data_url(b"data:image/png;base64,AA"), Some(vec![0]));
+        assert_eq!(decode_data_url(b"data:image/png;base64,QUJD"), Some(b"ABC".to_vec()));
+        assert_eq!(decode_data_url(b"data:image/png;base64,QU\nJD"), Some(b"ABC".to_vec()));
+        assert_eq!(decode_data_url(b"https://x/y.png"), None);
+        assert_eq!(decode_data_url(b"data:image/png,raw"), None);
+        assert_eq!(decode_data_url(b"data:image/png;base64,!!!"), None);
+        assert_eq!(base64_decode(b"-_8"), Some(vec![0xfb, 0xff]));
     }
 
     #[test]

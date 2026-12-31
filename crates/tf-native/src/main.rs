@@ -195,7 +195,7 @@ impl EngineStatus for LaneEngine {
             context_window: self.info.context_window,
             lanes: self.info.lanes,
             policy: self.info.policy.clone(),
-            vision: self.info.vision.is_some(),
+            vision: self.info.vision.is_some() || self.info.lane_vision.is_some(),
             prompt_cache: self.info.prompt_cache,
         }
     }
@@ -234,16 +234,28 @@ impl LaneEngine {
         add_generation_prompt: bool,
         thinking: bool,
         tools: &[Value],
+        image: Option<template::ImageHook<'_>>,
     ) -> Result<Vec<u32>, Cx> {
         let mut problem = Problem::default();
         let mut o = template::Options::new();
         o.thinking = thinking;
         o.add_generation_prompt = add_generation_prompt;
         o.tools = tools;
+        o.image = image;
         let text = template::render(messages, &o, &mut problem)
             .map_err(|_| Cx::refuse(problem.message))?;
         Ok(self.tok.0.encode_alloc(&text))
     }
+}
+
+/// FNV-1a 32: an image payload's digest for the prompt cache key (its rows are keyed by content).
+fn fnv1a32(bytes: &[u8]) -> u32 {
+    let mut h = 0x811c_9dc5u32;
+    for &b in bytes {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
 }
 
 /// The reply's text as tokens arrive: with thinking on, the bytes before `THINK_END` are reasoning
@@ -333,7 +345,7 @@ impl ServerEngine for LaneEngine {
         messages: &Value,
         add_generation_prompt: bool,
     ) -> Result<Vec<u32>, Cx> {
-        self.render_messages_with(messages, add_generation_prompt, self.thinking, &[])
+        self.render_messages_with(messages, add_generation_prompt, self.thinking, &[], None)
     }
 
     fn complete(
@@ -353,10 +365,86 @@ impl ServerEngine for LaneEngine {
             Some(tf_tools::Tools::init(&input.tools))
         };
         let tool_ids = tf_tools::IdSource::counted();
+        let image_urls = tf_server::openai::chat_input::image_parts(&input.messages);
+        let lane_vision = self.info.lane_vision;
+        if !image_urls.is_empty() && lane_vision.is_none() {
+            return Err(Cx::refuse(
+                "this build serves text only: image input is not available",
+            ));
+        }
+        let mut lane_images: Vec<api::LaneImage> = Vec::new();
+        let mut cache_key: Vec<u32> = Vec::new();
         let prompt: Vec<u32> = match &input.prompt {
             Some(tf_server::openai_plan::Prompt::Ids(ids)) => ids.clone(),
             Some(tf_server::openai_plan::Prompt::Text(text)) => self.tok.0.encode_alloc(text),
-            None => self.render_messages_with(&input.messages, true, thinking, &input.tools)?,
+            None if image_urls.is_empty() => {
+                self.render_messages_with(&input.messages, true, thinking, &input.tools, None)?
+            }
+            None => {
+                let lv = lane_vision.ok_or_else(|| {
+                    Cx::refuse("this build serves text only: image input is not available")
+                })?;
+                let placeholder = lv.placeholder;
+                let hook = move |_part: &Value| -> Vec<u8> { placeholder.as_bytes().to_vec() };
+                let ids = self.render_messages_with(
+                    &input.messages,
+                    true,
+                    thinking,
+                    &input.tools,
+                    Some(&hook),
+                )?;
+                let mut prepared = Vec::with_capacity(image_urls.len());
+                for url in &image_urls {
+                    if url.is_empty() {
+                        return Err(Cx::refuse("an image part has no image_url.url"));
+                    }
+                    let bytes = tf_server::openai::chat_input::decode_data_url(url).ok_or_else(
+                        || Cx::refuse("image_url must be a data: URL with base64 content"),
+                    )?;
+                    let mut problem: &'static str = "";
+                    match (lv.prepare)(lv.ctx, &bytes, &mut problem) {
+                        Ok(p) => prepared.push(p),
+                        Err(_) if problem.is_empty() => return Err(Cx::refuse("bad image")),
+                        Err(_) => return Err(Cx::refuse(problem)),
+                    }
+                }
+                let mut expanded = Vec::with_capacity(ids.len() + 1024);
+                let mut next = 0usize;
+                for &t in &ids {
+                    if t == lv.token && next < prepared.len() {
+                        let p = &prepared[next];
+                        if p.tokens == 0 {
+                            return Err(Cx::refuse("the image prepared to an empty span"));
+                        }
+                        lane_images.push(api::LaneImage {
+                            at: expanded.len() as u32,
+                            tokens: p.tokens,
+                            bytes: p.payload.clone(),
+                            rows: false,
+                        });
+                        expanded.extend(std::iter::repeat(lv.token).take(p.tokens as usize));
+                        next += 1;
+                    } else {
+                        expanded.push(t);
+                    }
+                }
+                if next != prepared.len() {
+                    return Err(Cx::refuse(
+                        "the prompt's image placeholders do not match its image parts",
+                    ));
+                }
+                // Each image's span in the cache key is spelled by the image's digest (different images never
+                // share cached rows).
+                cache_key = expanded.clone();
+                for (img, p) in lane_images.iter().zip(&prepared) {
+                    let digest = fnv1a32(&p.payload) | 1;
+                    let at = img.at as usize;
+                    for (i, pos) in (at..at + img.tokens as usize).enumerate() {
+                        cache_key[pos] = digest.wrapping_add(i as u32);
+                    }
+                }
+                expanded
+            }
         };
         if prompt.is_empty() {
             return Err(Cx::refuse("the prompt is empty"));
@@ -403,6 +491,8 @@ impl ServerEngine for LaneEngine {
         let eos = [eos_id];
         let request = api::Request {
             prompt: &prompt,
+            lane_images: &lane_images,
+            cache_key: &cache_key,
             max_tokens,
             sampling: Some(sampling),
             eos: &eos,
@@ -1082,7 +1172,7 @@ fn run(args: Args) -> Result<(), String> {
         ),
         startup: String::new(),
         efforts: Vec::new(),
-        lane_vision: None,
+        lane_vision: loaded.lane_vision,
         warm_turns: false,
         plain_only: !facts.mtp,
         prompt_cache_plan: None,

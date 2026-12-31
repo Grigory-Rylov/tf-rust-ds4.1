@@ -417,6 +417,8 @@ pub struct Model<'a> {
     pub spans: Vec<Span>,
     pub img_buf: Option<DeviceBuffer<'a>>,
     pub image_token: Option<u32>,
+    /// `layers.<i>.ffn.gate.bias_vl` loaded (the kit's `vision/gate_bias_vl.safetensors`): the model reads images.
+    pub vision_bias: bool,
     pub prof: bool,
     pub timer: Option<Box<PhaseTimer<'a>>>,
     pub ptimer: Option<Box<PhaseTimer<'a>>>,
@@ -791,6 +793,7 @@ impl<'a> Model<'a> {
             spans: Vec::new(),
             img_buf: None,
             image_token,
+            vision_bias: false,
             prof: false,
             timer: None,
             ptimer: None,
@@ -815,7 +818,7 @@ impl<'a> Model<'a> {
                     .join("gate_bias_vl.safetensors"),
             };
             match m.load_vision_bias(&path) {
-                Ok(()) => {}
+                Ok(()) => m.vision_bias = true,
                 Err(EngineError::Io(e))
                     if o.vision_bias.is_none() && e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
