@@ -15,7 +15,7 @@ R0=g@192.168.1.213
 R1=g@192.168.1.214
 DATA=/home/g/ds41-rust-data
 MODEL=/home/g/dsv41-2.9-exl3-v3/model
-ENGRAM=/home/g/engram-1214
+ENGRAM_BASE=/home/g/.cache/dsv41-tensorfold/engram-8108c1f4  # packed per-rank shards (as Zig): $ENGRAM_BASE-r0 / -r1
 TOKEN_MAP=/home/g/dsv41-2.9-exl3-v3/engram/dsv41_token_map.json
 MASTER=10.100.80.1
 TP_PORT=29571
@@ -62,7 +62,7 @@ MIX_ENV=""; [ -n "$NCCL_MIX" ] && MIX_ENV="NCCL_GRAPH_MIXING_SUPPORT=$NCCL_MIX"
 CUBIN_ENV=""; [ -n "$CB_CUBIN" ] && CUBIN_ENV="TF_EXL3_CB_CUBIN=$CB_CUBIN"
 [ -n "$DECODE_STAGES" ] && CUBIN_ENV="$CUBIN_ENV TF_EXL3_DECODE_STAGES=$DECODE_STAGES"
 PROFILE_ENV="TF_DS_PROFILE=$PROFILE TF_EXL3_DECODE=$DECODE TF_DS_ENGRAM_AIO=$ENGRAM_AIO TF_DS_HC_SIDE=$HC_SIDE $FIXK_ENV $FILL_ENV $MIX_ENV $CUBIN_ENV"
-COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_ENGRAM=$ENGRAM TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $PROFILE_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
+COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $PROFILE_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
 
 RESTORED=0
 zig_up() { curl -s --max-time 3 "$ZIG_API/v1/models" >/dev/null 2>&1; }
@@ -136,7 +136,7 @@ say "zig stopped, :8888 free"
 
 # 3. Start rank 0 on 213.
 say "starting rust rank 0 on 213:8889"
-timeout 30 ssh -o BatchMode=yes "$R0" "{ cd $DATA && rm -f serve.log && setsid nohup env $COMMON_ENV TF_TP_RANK=0 $BIN0 serve $MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 --parallel 4 --prompt-cache-gib $PROMPT_CACHE_GIB > $DATA/serve.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
+timeout 30 ssh -o BatchMode=yes "$R0" "{ cd $DATA && rm -f serve.log && setsid nohup env $COMMON_ENV TF_DS_ENGRAM=$ENGRAM_BASE-r0 TF_TP_RANK=0 $BIN0 serve $MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 --parallel 4 --prompt-cache-gib $PROMPT_CACHE_GIB > $DATA/serve.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
 
 listening=0
 for i in $(seq 1 120); do
@@ -153,7 +153,7 @@ say "rank 0 listening on :$TP_PORT"
 
 # 4. Start rank 1 (follow) on 214.
 say "starting rust rank 1 (follow) on 214"
-timeout 30 ssh -o BatchMode=yes "$R1" "{ cd $DATA && rm -f follow.log && setsid nohup env $COMMON_ENV TF_TP_RANK=1 $BIN1 follow $MODEL $DATA/kit --context 524288 --pool 524288 --streams 4 > $DATA/follow.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
+timeout 30 ssh -o BatchMode=yes "$R1" "{ cd $DATA && rm -f follow.log && setsid nohup env $COMMON_ENV TF_DS_ENGRAM=$ENGRAM_BASE-r1 TF_TP_RANK=1 $BIN1 follow $MODEL $DATA/kit --context 524288 --pool 524288 --streams 4 > $DATA/follow.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
 
 # 5. Wait for the HTTP API on 213:8889.
 up=0

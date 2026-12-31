@@ -101,8 +101,13 @@ mod linux {
         left: usize,
         /// Per read: where its row goes (None: nothing copied, a touch).
         dst: Vec<Option<usize>>,
+        /// A packed read's scales (its FP8 values at `dst`), `w_bytes` / `s_bytes` long.
+        dst_s: Vec<Option<usize>>,
         skew: Vec<usize>,
         bytes: Vec<usize>,
+        packed: bool,
+        w_bytes: usize,
+        s_bytes: usize,
         failed: bool,
         touch: bool,
     }
@@ -154,7 +159,24 @@ mod linux {
                 if e.res < (b.skew[j] + b.bytes[j]) as i64 {
                     b.failed = true;
                 } else if let Some(d) = b.dst[j] {
-                    if b.bytes[j] > 0 {
+                    if b.packed {
+                        let at =
+                            (((b.first + j as u64) % slots) as usize) * SLOT + b.skew[j];
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                (ring + at) as *const u8,
+                                d as *mut u8,
+                                b.w_bytes,
+                            );
+                            if let Some(ds) = b.dst_s[j] {
+                                std::ptr::copy_nonoverlapping(
+                                    (ring + at + b.w_bytes) as *const u8,
+                                    ds as *mut u8,
+                                    b.s_bytes,
+                                );
+                            }
+                        }
+                    } else if b.bytes[j] > 0 {
                         let at =
                             (((b.first + j as u64) % slots) as usize) * SLOT + b.skew[j];
                         unsafe {
@@ -180,17 +202,23 @@ mod linux {
         out_w: Option<&mut [u8]>,
         out_s: Option<&mut [u8]>,
     ) -> Result<u64, EngramIoError> {
-        let reads = ids.len().checked_mul(2).ok_or(EngramIoError::TooManyRows)?;
+        let reads = if t.packed {
+            ids.len()
+        } else {
+            ids.len().checked_mul(2).ok_or(EngramIoError::TooManyRows)?
+        };
         if reads > inner.slots || reads >= 1 << 20 {
             return Err(EngramIoError::TooManyRows);
         }
+        let rb_packed = t.row_w + t.row_s;
         if t.row_w.checked_add(BLOCK).is_none_or(|x| x > SLOT)
             || t.row_s.checked_add(BLOCK).is_none_or(|x| x > SLOT)
+            || (t.packed && rb_packed.checked_add(BLOCK).is_none_or(|x| x > SLOT))
         {
             return Err(EngramIoError::RowTooWide);
         }
         for &x in ids {
-            if x < 0 || x as u64 >= t.rows {
+            if !t.row_valid(x) {
                 return Err(EngramIoError::RowOutOfRange); // before the batch allocates
             }
         }
@@ -228,31 +256,46 @@ mod linux {
         let mut skew = vec![0usize; reads];
         let mut bytes = vec![0usize; reads];
         let mut dst: Vec<Option<usize>> = vec![None; reads];
+        let mut dst_s: Vec<Option<usize>> = vec![None; reads];
         let mut cbs = vec![Iocb::default(); reads];
         for j in 0..reads {
-            let i = j >> 1;
-            let sc = (j & 1) == 1;
-            let rb = if sc { t.row_s } else { t.row_w };
+            let (i, sc) = if t.packed {
+                (j, false)
+            } else {
+                (j >> 1, (j & 1) == 1)
+            };
             let row = ids[i] as u64; // checked above
-            let base = if sc { t.base_s } else { t.base_w };
-            let off = base + row * rb as u64;
+            let (rb, off, fd) = if t.packed {
+                (
+                    rb_packed,
+                    t.base_w + (row - t.lo) * rb_packed as u64,
+                    fd_w,
+                )
+            } else if sc {
+                (t.row_s, t.base_s + row * t.row_s as u64, fd_s)
+            } else {
+                (t.row_w, t.base_w + row * t.row_w as u64, fd_w)
+            };
             let lo = off & !(BLOCK as u64 - 1);
             skew[j] = (off - lo) as usize;
             bytes[j] = rb;
             dst[j] = if touch {
                 None
-            } else if sc {
-                Some(s_ptr + i * t.row_s)
-            } else {
+            } else if t.packed || !sc {
                 Some(w_ptr + i * t.row_w)
+            } else {
+                Some(s_ptr + i * t.row_s)
             };
+            if t.packed && !touch {
+                dst_s[j] = Some(s_ptr + i * t.row_s);
+            }
             let buf = (ring + (((head + j as u64) % slots) as usize) * SLOT) as u64;
             let span = skew[j] as u64 + rb as u64;
             let nbytes = (span + BLOCK as u64 - 1) & !(BLOCK as u64 - 1);
             cbs[j] = Iocb {
                 data: (id << 20) | j as u64,
                 lio_opcode: IOCB_CMD_PREAD,
-                fildes: (if sc { fd_s } else { fd_w }) as u32,
+                fildes: fd as u32,
                 buf,
                 nbytes,
                 offset: lo as i64,
@@ -264,8 +307,12 @@ mod linux {
             n: reads,
             left: reads,
             dst,
+            dst_s,
             skew,
             bytes,
+            packed: t.packed,
+            w_bytes: t.row_w,
+            s_bytes: t.row_s,
             failed: false,
             touch,
         };
@@ -483,7 +530,7 @@ pub use fallback::Aio;
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use crate::engram_io::test_support::{write_safetensors, TempDir};
+    use crate::engram_io::test_support::{write_packed, write_safetensors, TempDir};
     use crate::engram_io::{EngramIoError, Pool, Tables};
 
     fn splitmix64(state: &mut u64) -> u64 {
@@ -510,7 +557,7 @@ mod tests {
             .map(|i| ((i * 7 + 3) % 251) as u8)
             .collect();
         write_safetensors(&tmp.path, 1, rows, 100, 3, &data);
-        let t = Tables::open(&tmp.path).unwrap();
+        let t = Tables::open(&tmp.path, 0, 1).unwrap();
         let tab = *t.layers.get(&1).unwrap();
         let mut pool = Pool::init(2).unwrap();
         let Some(mut aio) = open_aio(16) else {
@@ -555,7 +602,7 @@ mod tests {
             .map(|i| ((i * 7 + 3) % 251) as u8)
             .collect();
         write_safetensors(&tmp.path, 1, rows, 100, 3, &data);
-        let t = Tables::open(&tmp.path).unwrap();
+        let t = Tables::open(&tmp.path, 0, 1).unwrap();
         let tab = *t.layers.get(&1).unwrap();
         let Some(mut aio) = open_aio(16) else {
             return;
@@ -583,6 +630,53 @@ mod tests {
         aio.wait(id).unwrap();
         assert_eq!(want_w, w);
         assert_eq!(want_s, sc);
+        aio.deinit();
+        pool.deinit();
+        t.close();
+    }
+
+    #[test]
+    fn aio_packed_rows_equal_the_pools() {
+        let rows = 40usize;
+        let (row_w, row_s) = (256usize, 8usize);
+        let tmp = TempDir::new("aio-packed");
+        let data: Vec<u8> = (0..rows * (row_w + row_s))
+            .map(|i| ((i * 7 + 3) % 251) as u8)
+            .collect();
+        write_packed(&tmp.path, 1, rows, row_w, row_s, &data);
+        let t = Tables::open(&tmp.path, 0, 1).unwrap();
+        let tab = *t.layers.get(&1).unwrap();
+        assert!(tab.packed);
+        let mut pool = Pool::init(2).unwrap();
+        let Some(mut aio) = open_aio(16) else {
+            return;
+        };
+        let mut seed = 11u64;
+        for round in 0..12 {
+            let mut ids = [0i64; 6];
+            for x in ids.iter_mut() {
+                *x = (splitmix64(&mut seed) % rows as u64) as i64;
+            }
+            let mut want_w = [0u8; 6 * 256];
+            let mut want_s = [0u8; 6 * 8];
+            pool.gather(tab, &ids, &mut want_w, &mut want_s).unwrap();
+            let mut got_w = [0u8; 6 * 256];
+            let mut got_s = [0u8; 6 * 8];
+            if round % 3 == 0 {
+                aio.touch(tab, &ids[0..2]).unwrap();
+            }
+            let id = aio.start(tab, &ids, &mut got_w, &mut got_s).unwrap();
+            aio.wait(id).unwrap();
+            assert_eq!(want_w, got_w, "round {round} weights");
+            assert_eq!(want_s, got_s, "round {round} scales");
+        }
+        // an id past the shard is refused
+        let mut w = [0u8; 256];
+        let mut s = [0u8; 8];
+        assert_eq!(
+            aio.start(tab, &[rows as i64], &mut w, &mut s),
+            Err(EngramIoError::RowOutOfRange)
+        );
         aio.deinit();
         pool.deinit();
         t.close();

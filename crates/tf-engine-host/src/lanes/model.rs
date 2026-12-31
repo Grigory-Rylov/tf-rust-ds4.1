@@ -713,7 +713,7 @@ impl<'a> Model<'a> {
                 }
             }
             let hasher = Hasher::init(&cfg, &map, mult);
-            let tables = Tables::open(edir)?;
+            let tables = Tables::open(edir, sp.rank as usize, sp.world as usize)?;
             let pool = Pool::init(64)?;
             let mut host = EngramHost::init(
                 &cfg,

@@ -75,6 +75,9 @@ pub enum EngramIoError {
 /// One layer's table: `[rows, row_w]` FP8 weights and `[rows, row_s]` E8M0 scales, by file and offset;
 /// `fd_wd` / `fd_sd` the same files through O_DIRECT (-1 where the file system refuses it: the buffered
 /// ones serve).
+/// A packed shard (`engram-l<layer>-r<rank>of<world>.bin`) holds one `row_w + row_s` record per row —
+/// the FP8 values then their E8M0 scales — for rows `[lo, hi)` of the table's `rows` (`fd_w` / `fd_wd`
+/// the shard's descriptors, `base_w` its header).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Table {
     pub fd_w: i32,
@@ -86,6 +89,91 @@ pub struct Table {
     pub rows: u64,
     pub fd_wd: i32,
     pub fd_sd: i32,
+    pub packed: bool,
+    pub lo: u64,
+    pub hi: u64,
+}
+
+impl Table {
+    /// Whether `id` names a row this table's files hold.
+    pub fn row_valid(&self, id: i64) -> bool {
+        if id < 0 {
+            return false;
+        }
+        let r = id as u64;
+        if self.packed {
+            r >= self.lo && r < self.hi
+        } else {
+            r < self.rows
+        }
+    }
+}
+
+/// `engram-l<layer>-r<rank>of<world>.bin` -> (layer, rank, world).
+fn packed_shard_name(name: &str) -> Option<(u32, u32, u32)> {
+    let rest = name.strip_prefix("engram-l")?.strip_suffix(".bin")?;
+    let (layer, rest) = rest.split_once("-r")?;
+    let (rank, world) = rest.split_once("of")?;
+    Some((layer.parse().ok()?, rank.parse().ok()?, world.parse().ok()?))
+}
+
+/// One packed shard opened: its header parsed, a buffered and (where the file system takes it) an
+/// O_DIRECT descriptor.
+fn open_packed_shard(path: &Path, fds: &mut Vec<i32>) -> Result<(u32, Table), EngramIoError> {
+    use tf_engram::rows::{Header, HEADER_BYTES, ROW_BYTES, VALUES};
+    let file = std::fs::File::open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            EngramIoError::FileNotFound
+        } else {
+            EngramIoError::Io(e.to_string())
+        }
+    })?;
+    let size = file
+        .metadata()
+        .map_err(|_| EngramIoError::BadEngramTable)?
+        .len();
+    let mut head = [0u8; 48];
+    file.read_exact_at(&mut head, 0)
+        .map_err(|_| EngramIoError::BadEngramTable)?;
+    let h = Header::parse(&head, size).map_err(|_| EngramIoError::BadEngramTable)?;
+    let layer = u32::try_from(h.layer).map_err(|_| EngramIoError::BadEngramTable)?;
+    drop(file);
+    let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|_| EngramIoError::FileNotFound)?;
+    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(EngramIoError::FileNotFound);
+    }
+    fds.push(fd);
+    let mut dfd: i32 = -1;
+    if O_DIRECT_FLAG != 0 {
+        let d = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | O_DIRECT_FLAG,
+            )
+        };
+        if d >= 0 {
+            fds.push(d);
+            dfd = d;
+        }
+    }
+    Ok((
+        layer,
+        Table {
+            fd_w: fd,
+            base_w: HEADER_BYTES,
+            row_w: VALUES,
+            fd_s: fd,
+            base_s: HEADER_BYTES,
+            row_s: ROW_BYTES as usize - VALUES,
+            rows: h.total,
+            fd_wd: dfd,
+            fd_sd: dfd,
+            packed: true,
+            lo: h.lo,
+            hi: h.hi,
+        },
+    ))
 }
 
 /// Every Engram table found in a directory: the open descriptors and, by Engram layer id
@@ -96,8 +184,10 @@ pub struct Tables {
 }
 
 impl Tables {
-    /// Every `*.safetensors` in `dir` whose header names a layer's engram.embed weight or scale.
-    pub fn open(dir: &Path) -> Result<Tables, EngramIoError> {
+    /// Every Engram table in `dir`: the packed shards `engram-l<layer>-r<rank>of<world>.bin` of this
+    /// rank when there are any, else every `*.safetensors` whose header names a layer's engram.embed
+    /// weight or scale.
+    pub fn open(dir: &Path, rank: usize, world: usize) -> Result<Tables, EngramIoError> {
         let rd = std::fs::read_dir(dir).map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 EngramIoError::FileNotFound
@@ -109,18 +199,37 @@ impl Tables {
             fds: Vec::new(),
             layers: HashMap::new(),
         };
-        let mut halves: HashMap<u32, [Option<Half>; 2]> = HashMap::new();
+        let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
         for ent in rd {
             let ent = ent.map_err(|e| EngramIoError::Io(e.to_string()))?;
             let name_os = ent.file_name();
             let Some(name) = name_os.to_str() else {
                 continue;
             };
+            entries.push((name.to_owned(), dir.join(&name_os)));
+        }
+        for (name, path) in &entries {
+            let Some((layer, r, w)) = packed_shard_name(name) else {
+                continue;
+            };
+            if r as usize != rank || w as usize != world {
+                continue;
+            }
+            let (hlayer, tab) = open_packed_shard(path, &mut t.fds)?;
+            if hlayer != layer {
+                return Err(EngramIoError::BadEngramTable);
+            }
+            t.layers.insert(layer, tab);
+        }
+        if !t.layers.is_empty() {
+            return Ok(t);
+        }
+        let mut halves: HashMap<u32, [Option<Half>; 2]> = HashMap::new();
+        for (name, path) in &entries {
             if !name.ends_with(".safetensors") {
                 continue;
             }
-            let path = dir.join(&name_os);
-            let file = std::fs::File::open(&path).map_err(|e| {
+            let file = std::fs::File::open(path).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::NotFound {
                     EngramIoError::FileNotFound
                 } else {
@@ -219,6 +328,9 @@ impl Tables {
                     rows: w.rows,
                     fd_wd: w.dfd,
                     fd_sd: s.dfd,
+                    packed: false,
+                    lo: 0,
+                    hi: w.rows,
                 },
             );
         }
@@ -668,7 +780,7 @@ fn work(job: &Job, bounce: &mut [u8]) {
             return;
         }
         let id = ids[i];
-        if id < 0 || id as u64 >= t.rows {
+        if !t.row_valid(id) {
             job.failed.store(true, Ordering::Relaxed);
         } else {
             let row = id as u64;
@@ -689,19 +801,40 @@ fn work(job: &Job, bounce: &mut [u8]) {
                     t.row_s,
                 )
             };
-            let at_w = t.base_w + row * t.row_w as u64;
-            let at_s = t.base_s + row * t.row_s as u64;
-            let w_ok = if job.direct && t.fd_wd >= 0 {
-                read_direct(t.fd_wd, bounce, w, at_w)
+            let ok = if t.packed {
+                // one record per row: the FP8 values then their scales
+                let at = t.base_w + (row - t.lo) * (t.row_w + t.row_s) as u64;
+                let mut rec = [0u8; tf_engram::rows::ROW_BYTES as usize];
+                let rec = &mut rec[..t.row_w + t.row_s];
+                let r = if job.direct && t.fd_wd >= 0 {
+                    read_direct(t.fd_wd, bounce, rec, at)
+                } else {
+                    pread_all(t.fd_w, rec, at)
+                };
+                match r {
+                    Ok(()) => {
+                        w.copy_from_slice(&rec[..t.row_w]);
+                        s.copy_from_slice(&rec[t.row_w..]);
+                        Ok(())
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
-                pread_all(t.fd_w, w, at_w)
+                let at_w = t.base_w + row * t.row_w as u64;
+                let at_s = t.base_s + row * t.row_s as u64;
+                let w_ok = if job.direct && t.fd_wd >= 0 {
+                    read_direct(t.fd_wd, bounce, w, at_w)
+                } else {
+                    pread_all(t.fd_w, w, at_w)
+                };
+                let s_ok = if job.direct && t.fd_sd >= 0 {
+                    read_direct(t.fd_sd, bounce, s, at_s)
+                } else {
+                    pread_all(t.fd_s, s, at_s)
+                };
+                w_ok.and(s_ok)
             };
-            let s_ok = if job.direct && t.fd_sd >= 0 {
-                read_direct(t.fd_sd, bounce, s, at_s)
-            } else {
-                pread_all(t.fd_s, s, at_s)
-            };
-            if w_ok.is_err() || s_ok.is_err() {
+            if ok.is_err() {
                 job.failed.store(true, Ordering::Relaxed);
             }
         }
@@ -744,6 +877,41 @@ pub(crate) mod test_support {
         }
     }
 
+    /// Write a toy packed shard `engram-l<layer>-r0of1.bin`: the header, then `rows` records of
+    /// `row_w` weight bytes and `row_s` scale bytes.
+    pub fn write_packed(
+        dir: &Path,
+        layer: u32,
+        rows: usize,
+        row_w: usize,
+        row_s: usize,
+        data: &[u8],
+    ) {
+        let h = tf_engram::rows::Header {
+            layer: layer as u64,
+            lo: 0,
+            hi: rows as u64,
+            total: rows as u64,
+            row_bytes: (row_w + row_s) as u64,
+        };
+        let mut file = vec![0u8; tf_engram::rows::HEADER_BYTES as usize];
+        for (i, v) in [
+            tf_engram::rows::MAGIC,
+            h.layer,
+            h.lo,
+            h.hi,
+            h.total,
+            h.row_bytes,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            file[8 * i..8 * i + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        file.extend_from_slice(data);
+        std::fs::write(dir.join(format!("engram-l{layer}-r0of1.bin")), file).unwrap();
+    }
+
     /// Write a toy safetensors file with a layer's `[rows, row_w]` weight and `[rows, row_s]` scale
     /// tensors (both U8) followed by `data`.
     pub fn write_safetensors(
@@ -769,7 +937,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{write_safetensors, TempDir};
+    use super::test_support::{write_packed, write_safetensors, TempDir};
     use super::*;
 
     #[test]
@@ -777,7 +945,7 @@ mod tests {
         let tmp = TempDir::new("pool");
         let data: Vec<u8> = (0..30u8).collect();
         write_safetensors(&tmp.path, 14, 6, 4, 1, &data);
-        let t = Tables::open(&tmp.path).unwrap();
+        let t = Tables::open(&tmp.path, 0, 1).unwrap();
         let tab = *t.layers.get(&14).unwrap();
         assert_eq!(tab.row_w, 4);
         let mut pool = Pool::init(3).unwrap();
@@ -817,7 +985,7 @@ mod tests {
         let tmp = TempDir::new("pool-reuse");
         let data: Vec<u8> = (0..30u8).collect();
         write_safetensors(&tmp.path, 14, 6, 4, 1, &data);
-        let t = Tables::open(&tmp.path).unwrap();
+        let t = Tables::open(&tmp.path, 0, 1).unwrap();
         let tab = *t.layers.get(&14).unwrap();
         let mut pool = Pool::init(3).unwrap();
         let mut w = [0u8; 3 * 4];
@@ -845,6 +1013,47 @@ mod tests {
             .unwrap();
         assert_eq!(&w[0..8], &[0, 1, 2, 3, 12, 13, 14, 15]);
         assert_eq!(&s[0..2], &[24, 27]);
+        pool.deinit();
+        t.close();
+    }
+
+    #[test]
+    fn a_packed_shard_reads_its_rows_like_the_release_tables() {
+        let tmp = TempDir::new("packed");
+        let rows = 6usize;
+        let (row_w, row_s) = (256usize, 8usize);
+        let data: Vec<u8> = (0..rows * (row_w + row_s))
+            .map(|i| ((i * 7 + 3) % 251) as u8)
+            .collect();
+        write_packed(&tmp.path, 14, rows, row_w, row_s, &data);
+        let t = Tables::open(&tmp.path, 0, 1).unwrap();
+        let tab = *t.layers.get(&14).unwrap();
+        assert!(tab.packed);
+        assert_eq!((tab.lo, tab.hi, tab.rows), (0, rows as u64, rows as u64));
+        let mut pool = Pool::init(3).unwrap();
+        let ids = [5i64, 0, 2];
+        let mut w = [0u8; 3 * 256];
+        let mut s = [0u8; 3 * 8];
+        pool.gather(tab, &ids, &mut w, &mut s).unwrap();
+        for (i, &id) in ids.iter().enumerate() {
+            let rec = &data[id as usize * (row_w + row_s)..][..row_w + row_s];
+            assert_eq!(&w[i * row_w..][..row_w], &rec[..row_w]);
+            assert_eq!(&s[i * row_s..][..row_s], &rec[row_w..]);
+        }
+        // the O_DIRECT path (or the buffered one where the test's file system refuses it): the same bytes
+        w.fill(0);
+        s.fill(0);
+        pool.gather_direct(tab, &ids, &mut w, &mut s).unwrap();
+        for (i, &id) in ids.iter().enumerate() {
+            let rec = &data[id as usize * (row_w + row_s)..][..row_w + row_s];
+            assert_eq!(&w[i * row_w..][..row_w], &rec[..row_w]);
+            assert_eq!(&s[i * row_s..][..row_s], &rec[row_w..]);
+        }
+        // an id past the shard fails
+        assert_eq!(
+            pool.gather(tab, &[rows as i64], &mut w[..256], &mut s[..8]),
+            Err(EngramIoError::ReadFailed)
+        );
         pool.deinit();
         t.close();
     }
