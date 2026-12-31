@@ -10,10 +10,10 @@
 
 use std::ffi::c_int;
 
-use crate::cuda_abi::Dim3;
+use crate::cuda_abi::{Dim3, FunctionAttribute};
 use crate::cuda_driver::{CudaError, Driver};
 use crate::cuda_launch::{Args as LaunchArgs, Config};
-use crate::cuda_runtime::{Module, Stream};
+use crate::cuda_runtime::{shared_fits, Module, Stream};
 use crate::exl3_experts;
 use crate::exl3_linear::DType;
 use crate::weights::Experts;
@@ -398,14 +398,31 @@ pub struct Kernels<'a> {
     gm3: [Option<Gm>; 11],
 }
 
-fn load_gm(m: &Module<'_>, name: &str, shape: GmShape) -> Result<Option<Gm>, X3gmError> {
+/// Loads an instance the way Zig's `gmResolve` does: refuses a variant whose static + dynamic shared memory exceeds
+/// the device's opt-in limit *before* opting it in (`fitShared`), so no `cuFuncSetAttribute` error is raised.
+fn load_gm(
+    m: &Module<'_>,
+    name: &str,
+    shape: GmShape,
+    optin: u32,
+) -> Result<Option<Gm>, X3gmError> {
     let f = m
         .function(name)
         .map_err(|_| X3gmError::MissingKernel {
             name: name.to_string(),
         })?;
-    if shape.smem > 0 && f.allow_dynamic_shared(shape.smem).is_err() {
-        return Ok(None);
+    if shape.smem > 0 {
+        let static_bytes = f.attribute(FunctionAttribute::SharedSizeBytes)? as u32;
+        if !shared_fits(static_bytes, shape.smem, optin) {
+            eprintln!(
+                "dsv41 kernel refused on this GPU ({static_bytes} + {} B shared > {optin}): {name}",
+                shape.smem
+            );
+            return Ok(None);
+        }
+        if f.allow_dynamic_shared(shape.smem).is_err() {
+            return Ok(None);
+        }
     }
     let per_sm = f.occupancy(shape.threads, shape.smem as usize)?;
     if per_sm == 0 {
@@ -430,6 +447,7 @@ impl<'a> Kernels<'a> {
     pub fn load(
         d: &'a Driver,
         sms: u32,
+        optin: u32,
         x3gm: &[u8],
         x3gm3: &[u8],
         x3gm_plan: &[u8],
@@ -448,13 +466,13 @@ impl<'a> Kernels<'a> {
                 for cfg in 0..GU_TILES.len() {
                     let name = gm_gu_symbol(xm, k2, cfg);
                     let shape = GmShape::of(2, xm, k2, GU_TILES[cfg]);
-                    gm_gu[ki][(xm - 1) as usize][cfg] = load_gm(&m_x3gm, &name, shape)?;
+                    gm_gu[ki][(xm - 1) as usize][cfg] = load_gm(&m_x3gm, &name, shape, optin)?;
                 }
             }
             for cfg in 0..DN_TILES.len() {
                 let name = gm_dn_symbol(k2, cfg);
                 let shape = GmShape::of(1, 1, k2, DN_TILES[cfg]);
-                gm_dn[ki][cfg] = load_gm(&m_x3gm, &name, shape)?;
+                gm_dn[ki][cfg] = load_gm(&m_x3gm, &name, shape, optin)?;
             }
         }
 
@@ -474,23 +492,25 @@ impl<'a> Kernels<'a> {
             for (ci, &cfg) in V2_GU.iter().enumerate() {
                 let name = gm2_gu_symbol(xm, cfg);
                 let shape = gm2_shape(2, xm, GU_TILES[cfg]);
-                gm2_gu[(xm - 1) as usize][ci] = load_gm(&m_x3gm, &name, shape)?;
+                gm2_gu[(xm - 1) as usize][ci] = load_gm(&m_x3gm, &name, shape, optin)?;
             }
         }
         let gm2_dn = load_gm(
             &m_x3gm,
             &gm2_dn_symbol(V2_DN[0]),
             gm2_shape(1, 1, DN_TILES[V2_DN[0]]),
+            optin,
         )?;
         let gm2_gu2 = load_gm(
             &m_x3gm3,
             &gm2_gu_symbol(2, GU2_CFG),
             gm2_shape(2, 2, GU_TILES[GU2_CFG]),
+            optin,
         )?;
         let mut gm3: [Option<Gm>; 11] = Default::default();
         for (i, v) in V3_VARIANTS.iter().enumerate() {
             let shape = gm2_shape(v.mats, v.xm, v.t);
-            gm3[i] = load_gm(&m_x3gm3, &gm3_symbol(v), shape)?;
+            gm3[i] = load_gm(&m_x3gm3, &gm3_symbol(v), shape, optin)?;
         }
 
         let gm_plan = require(&m_plan, GM_PLAN_SYMBOL)?;

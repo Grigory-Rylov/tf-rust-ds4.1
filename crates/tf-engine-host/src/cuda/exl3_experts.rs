@@ -962,12 +962,21 @@ pub struct X3ldPlan {
     pub epi: Option<X3ldEpiPlan>,
 }
 
-/// The two x3ld_epi launches' operands: gate / up (`gu`) and down (`dn`, fp32 out: the MoE partial).
+/// The two x3ld_epi launches' operands: gate / up (`gu`) and down (`dn`, fp32 out: the MoE partial). The gate / up
+/// launch is the served `pd = 1` instance; down takes `TF_DSV41_X3LD_EPI_PD` (default 2).
 pub struct X3ldEpiPlan {
     pub kind: x3ld::EpiKind,
-    pub pd: u32,
+    pub gu_pd: u32,
+    pub dn_pd: u32,
     pub gu: x3ld::Epi,
     pub dn: x3ld::Epi,
+}
+
+/// Logs the first decode plan of the process (once): which path ran and why, so serve.log shows whether decode took
+/// x3ld_epi, plain x3ld or the grouped_cp_kernel fallback.
+fn log_x3ld_plan(msg: impl FnOnce() -> String) {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| eprintln!("x3ld: first decode plan: {}", msg()));
 }
 
 /// The x3ld decode path's plan: decode_prep, then either the two x3ld_epi launches (gate/up and down with their
@@ -1046,47 +1055,99 @@ pub fn decode_x3ld_launches(
         hi: ex.k2_d[1],
     };
     // the plain path (x3ld at nt 8, pd 1, probe 0) must serve both projections
-    if x3ld::x3ld_check(&gu, 8, 1, 0).is_err() || x3ld::x3ld_check(&dn, 8, 1, 0).is_err() {
+    let gu_check = x3ld::x3ld_check(&gu, 8, 1, 0);
+    let dn_check = x3ld::x3ld_check(&dn, 8, 1, 0);
+    if gu_check.is_err() || dn_check.is_err() {
+        log_x3ld_plan(|| {
+            format!(
+                "path=grouped_cp_kernel fallback (x3ld_check gu={:?} dn={:?}) r={r} D={d} I={i} E={e} \
+                 slots={slots} k2_gu={:?} k2_d={:?}",
+                gu_check.as_ref().err(),
+                dn_check.as_ref().err(),
+                ex.k2_gu,
+                ex.k2_d
+            )
+        });
         return Ok(None);
     }
     let prep = decode_prep_launch(ex, sc, x, x_stride, pick, wts, out, r);
     let mut epi_plan = None;
-    if epi
-        && sc.epi_ticket != 0
-        && pick != 0
-        && x3ld::x3ld_epi_check(&gu, x3ld::EpiKind::Gu, epi_pd).is_ok()
-        && x3ld::x3ld_epi_check(&dn, x3ld::EpiKind::Dn, epi_pd).is_ok()
-    {
-        let words = x3ld::epi_ticket_words(&gu, x3ld::EpiKind::Gu)
-            .max(x3ld::epi_ticket_words(&dn, x3ld::EpiKind::Dn));
-        if words <= DecodeScratch::epi_ticket_capacity(sc.rows, sc.slots, d, i, e) {
-            epi_plan = Some(X3ldEpiPlan {
-                kind: x3ld::EpiKind::Dn,
-                pd: epi_pd,
-                gu: x3ld::Epi {
-                    pick,
-                    sv0: ex.svh_g,
-                    sv1: ex.svh_u,
-                    sd: ex.suh_d,
-                    xd: sc.xd,
-                    e: e as c_int,
-                    limit,
-                    act_mode: ACT_F32,
-                    ticket: sc.epi_ticket,
-                    ..x3ld::Epi::default()
-                },
-                dn: x3ld::Epi {
-                    pick,
-                    sv0: ex.svh_d,
-                    y: sc.y,
-                    wts,
-                    out,
-                    e: e as c_int,
-                    ticket: sc.epi_ticket,
-                    ..x3ld::Epi::default()
-                },
-            });
+    let mut epi_why = String::new();
+    if epi {
+        // gate / up is the served pd = 1 instance; down takes TF_DSV41_X3LD_EPI_PD (1 or 2)
+        let gu_epi = x3ld::x3ld_epi_check(&gu, x3ld::EpiKind::Gu, 1);
+        let dn_epi = x3ld::x3ld_epi_check(&dn, x3ld::EpiKind::Dn, epi_pd);
+        match (gu_epi, dn_epi) {
+            (Ok(gc), Ok(dc)) => {
+                let words = x3ld::epi_ticket_words(&gu, x3ld::EpiKind::Gu)
+                    .max(x3ld::epi_ticket_words(&dn, x3ld::EpiKind::Dn));
+                let cap = DecodeScratch::epi_ticket_capacity(sc.rows, sc.slots, d, i, e);
+                if sc.epi_ticket != 0 && pick != 0 && words <= cap {
+                    epi_plan = Some(X3ldEpiPlan {
+                        kind: x3ld::EpiKind::Dn,
+                        gu_pd: 1,
+                        dn_pd: epi_pd,
+                        gu: x3ld::Epi {
+                            pick,
+                            sv0: ex.svh_g,
+                            sv1: ex.svh_u,
+                            sd: ex.suh_d,
+                            xd: sc.xd,
+                            e: e as c_int,
+                            limit,
+                            act_mode: ACT_F32,
+                            ticket: sc.epi_ticket,
+                            ..x3ld::Epi::default()
+                        },
+                        dn: x3ld::Epi {
+                            pick,
+                            sv0: ex.svh_d,
+                            y: sc.y,
+                            wts,
+                            out,
+                            e: e as c_int,
+                            ticket: sc.epi_ticket,
+                            ..x3ld::Epi::default()
+                        },
+                    });
+                    epi_why = format!(
+                        "gu_pd=1 dn_pd={epi_pd} gu_range={} dn_range={} ticket_words={words}/{cap}",
+                        gc.range, dc.range
+                    );
+                } else {
+                    epi_why = format!(
+                        "refused: ticket_words={words} cap={cap} ticket=0x{:x} pick=0x{pick:x}",
+                        sc.epi_ticket
+                    );
+                }
+            }
+            (g, d) => {
+                epi_why = format!("refused: gu={:?} dn={:?}", g.err(), d.err());
+            }
         }
+    } else {
+        epi_why.push_str("off");
+    }
+    if epi_plan.is_some() {
+        log_x3ld_plan(|| {
+            format!(
+                "path=x3ld_epi ({epi_why}) range={} r={r} D={d} I={i} E={e} slots={slots} P={p} maxm={r} nexp={maxu} \
+                 k2_gu={:?} k2_d={:?}",
+                gu_check.as_ref().expect("checked above").range,
+                ex.k2_gu,
+                ex.k2_d
+            )
+        });
+    } else {
+        log_x3ld_plan(|| {
+            format!(
+                "path=plain x3ld + gateup_epilogue/down_combine (epi {epi_why}) range={} r={r} D={d} I={i} E={e} \
+                 slots={slots} P={p} maxm={r} nexp={maxu} k2_gu={:?} k2_d={:?}",
+                gu_check.as_ref().expect("checked above").range,
+                ex.k2_gu,
+                ex.k2_d
+            )
+        });
     }
     Ok(Some(X3ldPlan {
         prep,
@@ -1123,8 +1184,8 @@ fn decode_x3ld(
     let e: usize = ex.count as usize;
     let p = r * sc.slots;
     if let Some(ep) = plan.epi {
-        x3ld_k.x3ld_epi(stream, &plan.gu, x3ld::EpiKind::Gu, ep.pd, ep.gu)?;
-        x3ld_k.x3ld_epi(stream, &plan.dn, ep.kind, ep.pd, ep.dn)?;
+        x3ld_k.x3ld_epi(stream, &plan.gu, x3ld::EpiKind::Gu, ep.gu_pd, ep.gu)?;
+        x3ld_k.x3ld_epi(stream, &plan.dn, ep.kind, ep.dn_pd, ep.dn)?;
         return Ok(());
     }
     // gate / up: x3ld, then gateup_epilogue (SK = the gate / up splits, unfolded)
@@ -2091,7 +2152,8 @@ mod tests {
         );
         let ep = plan.epi.unwrap();
         assert_eq!(ep.kind, x3ld::EpiKind::Dn);
-        assert_eq!(ep.pd, 2);
+        assert_eq!(ep.gu_pd, 1); // the served gate / up launch is pd 1
+        assert_eq!(ep.dn_pd, 2); // TF_DSV41_X3LD_EPI_PD default
         assert_eq!(
             ep.gu,
             x3ld::Epi {
@@ -2139,19 +2201,28 @@ mod tests {
         assert!(plan.epi.is_none());
         assert_eq!(plan.gu.k, 5120);
 
-        // pd 2 with an odd per-warp K chain: the fused tail refuses, plain x3ld (pd 1) serves the shape
+        // a shape with an odd per-warp K chain still serves the fused path: gate / up is pd 1, down's K chain (I/64)
+        // is even whenever I is a multiple of 128
         let mut odd = ex;
         odd.dims = 768;
         odd.width = 128;
         let plan = decode_x3ld_launches(&odd, &sc, 0x30, 768, 0x31, 0x32, 0x33, 64, 10.0, true, 2)
             .unwrap()
             .unwrap();
-        assert!(plan.epi.is_none());
-        // ... and pd 1 serves it fused
+        let ep = plan.epi.unwrap();
+        assert_eq!((ep.gu_pd, ep.dn_pd), (1, 2));
+        // TF_DSV41_X3LD_EPI_PD=1: down takes the pd 1 instance
         let plan = decode_x3ld_launches(&odd, &sc, 0x30, 768, 0x31, 0x32, 0x33, 64, 10.0, true, 1)
             .unwrap()
             .unwrap();
-        assert_eq!(plan.epi.unwrap().pd, 1);
+        assert_eq!(plan.epi.unwrap().dn_pd, 1);
+        // a missing ticket pointer: the fused path refuses, plain x3ld serves the shape
+        let mut no_ticket = sc;
+        no_ticket.epi_ticket = 0;
+        let plan = decode_x3ld_launches(&ex, &no_ticket, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0, true, 2)
+            .unwrap()
+            .unwrap();
+        assert!(plan.epi.is_none());
 
         // an unsupported K2 range (4..16) or width: fall back to grouped_cp_kernel
         let mut wide = ex;
@@ -2187,5 +2258,65 @@ mod tests {
                 Some(ExpertsError::NotADecodeWindow)
             );
         }
+    }
+
+    #[test]
+    fn decode_x3ld_plan_takes_x3ld_epi_for_the_served_checkpoint_shape() {
+        // the served DeepSeek-V4.1-Flash-1214 checkpoint on a TP2 rank: D 5120, expert width 2304/2 = 1152 (2304
+        // moe_intermediate_size, 128-column blocks split over two ranks), E 385 (384 routed + shared), slots 7
+        // (topk 6 + shared), K2 5 / 6 / 8 (trellis w16 / 8) in every projection -> k2 ranges [5, 8] -> the (2, 10)
+        // instances; x3ld_epi gate/up pd 1, down pd 2
+        let mut ex = ex_tp2();
+        ex.k2_gu = [5, 8];
+        ex.k2_d = [5, 8];
+        let sc = DecodeScratch {
+            rows: 64,
+            slots: 7,
+            xg: 0x20,
+            xu: 0x21,
+            xd: 0x22,
+            z: 0x23,
+            y: 0x24,
+            cnt_gu: 0x25,
+            cnt_d: 0x26,
+            epoch: 0x27,
+            ready: 0x28,
+            ready_cnt: 0x29,
+            ids: 0x2a,
+            count: 0x2b,
+            members: 0x2c,
+            epi_ticket: 0x2d,
+        };
+        assert_eq!(x3ld::range_index(5, 8), Some(1));
+        // C=4: r 4 rows, P 28, one member tile, nexp 28
+        let plan = decode_x3ld_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 4, 10.0, true, 2)
+            .unwrap()
+            .unwrap();
+        let ep = plan.epi.expect("x3ld_epi must serve the served checkpoint shape");
+        assert_eq!((ep.gu_pd, ep.dn_pd), (1, 2));
+        assert_eq!((plan.gu.p, plan.gu.maxm, plan.gu.nexp), (28, 4, 28));
+        assert_eq!((plan.gu.lo, plan.gu.hi), (5, 8));
+        assert_eq!((plan.dn.lo, plan.dn.hi), (5, 8));
+        // both projections pass x3ld_epi_check at the served settings
+        assert!(x3ld::x3ld_epi_check(&plan.gu, x3ld::EpiKind::Gu, 1).is_ok());
+        assert!(x3ld::x3ld_epi_check(&plan.dn, x3ld::EpiKind::Dn, 2).is_ok());
+        assert_eq!(x3ld::epi_ticket_words(&plan.gu, x3ld::EpiKind::Gu), 28 * 1 * 9);
+        assert_eq!(x3ld::epi_ticket_words(&plan.dn, x3ld::EpiKind::Dn), 4 * 40);
+        assert!(x3ld::epi_ticket_words(&plan.gu, x3ld::EpiKind::Gu)
+            <= DecodeScratch::epi_ticket_capacity(64, 7, 5120, 1152, 385));
+        // C=1: r 1 row, P 7, nexp 7
+        let plan = decode_x3ld_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 1, 10.0, true, 2)
+            .unwrap()
+            .unwrap();
+        assert!(plan.epi.is_some());
+        assert_eq!((plan.gu.p, plan.gu.maxm, plan.gu.nexp), (7, 1, 7));
+        assert_eq!(x3ld::epi_ticket_words(&plan.gu, x3ld::EpiKind::Gu), 7 * 1 * 9);
+        // r 64 (a round of round.max_rows): 4 member tiles, nexp capped at E 385
+        let plan = decode_x3ld_launches(&ex, &sc, 0x30, 5120, 0x31, 0x32, 0x33, 64, 10.0, true, 2)
+            .unwrap()
+            .unwrap();
+        assert!(plan.epi.is_some());
+        assert_eq!((plan.gu.p, plan.gu.maxm, plan.gu.nexp), (448, 64, 385));
+        assert_eq!(x3ld::epi_ticket_words(&plan.gu, x3ld::EpiKind::Gu), 385 * 4 * 9);
     }
 }

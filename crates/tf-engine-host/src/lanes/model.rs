@@ -613,9 +613,12 @@ impl<'a> Model<'a> {
         let ex = Exact::load(driver, tf_kernels::DSV41_TORCH)?;
         // x3gm's prompt MoE images (the served exl3_block sources) and the GM_* knobs (defaults: the served env)
         let sms = ctx.attribute(DeviceAttribute::MultiprocessorCount)? as u32;
+        // context.querySharedOptin: the device's opt-in shared memory per block, at least the 48 KiB floor
+        let optin = (ctx.attribute(DeviceAttribute::MaxSharedMemoryPerBlockOptin)? as u32).max(48 * 1024);
         let gm = x3gm::Kernels::load(
             driver,
             sms,
+            optin,
             tf_kernels::X3GM,
             tf_kernels::X3GM3,
             tf_kernels::X3GM_PLAN,
@@ -625,9 +628,18 @@ impl<'a> Model<'a> {
         let gm_v3 = serve_knobs::gm_v3(&environment::ProcessEnv)?;
         let gm_gu2 = serve_knobs::gm_gu2(&environment::ProcessEnv)?;
         // x3ld / x3ld_epi's decode MoE images (the served exl3_block sources) and the X3LD_* knobs (served: on, pd 2)
-        let x3ld = x3ld::Kernels::load(driver, tf_kernels::X3LD, tf_kernels::X3LD_EPI)?;
+        let x3ld = x3ld::Kernels::load(driver, optin, tf_kernels::X3LD, tf_kernels::X3LD_EPI)?;
         let x3ld_epi = serve_knobs::x3ld_epi(&environment::ProcessEnv)?;
         let x3ld_epi_pd = serve_knobs::x3ld_epi_pd(&environment::ProcessEnv)?;
+        eprintln!(
+            "x3ld: epi={} pd={} (gu pd 1) optin={} B; instances: ld {}/15, epi {}/18; decode paths: x3ld_epi -> plain \
+             x3ld -> grouped_cp_kernel fallback",
+            if x3ld_epi { "on" } else { "off" },
+            x3ld_epi_pd,
+            optin,
+            x3ld.ld_instances(),
+            x3ld.epi_instances(),
+        );
 
         // the RoPE tables (the served build's bits: torch CPU pow and polar), every position a stream reaches
         let half = cfg.rope_dim as usize / 2;

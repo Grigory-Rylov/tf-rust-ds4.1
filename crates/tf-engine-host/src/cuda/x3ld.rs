@@ -9,10 +9,10 @@
 
 use std::ffi::c_int;
 
-use crate::cuda_abi::Dim3;
+use crate::cuda_abi::{Dim3, FunctionAttribute};
 use crate::cuda_driver::{CudaError, Driver};
 use crate::cuda_launch::{Args, Config};
-use crate::cuda_runtime::{Module, Stream};
+use crate::cuda_runtime::{shared_fits, Module, Stream};
 
 /// The (lo, hi) K2 ranges x3ld / x3ld_epi are built for, tried in order (`exl3_block_exl3.zig` `ranges`).
 pub const RANGES: [[u32; 2]; 3] = [[8, 8], [2, 10], [2, 12]];
@@ -308,8 +308,15 @@ pub struct Kernels<'a> {
 }
 
 impl<'a> Kernels<'a> {
-    /// Loads the two images and resolves every instance.
-    pub fn load(d: &'a Driver, x3ld: &[u8], x3ld_epi: &[u8]) -> Result<Kernels<'a>, X3ldError> {
+    /// Loads the two images and resolves every instance. An instance whose static shared memory exceeds the
+    /// device's opt-in limit is refused here (like Zig's `fitShared`), not opted in: its slot stays empty and a plan
+    /// picking it refuses to launch (`Unsupported`), so decode falls back to grouped_cp_kernel.
+    pub fn load(
+        d: &'a Driver,
+        optin: u32,
+        x3ld: &[u8],
+        x3ld_epi: &[u8],
+    ) -> Result<Kernels<'a>, X3ldError> {
         let m_ld = Module::load(d, x3ld)?;
         let m_epi = Module::load(d, x3ld_epi)?;
         let mut ld: [[[Option<String>; 3]; 3]; 2] = std::array::from_fn(|_| {
@@ -322,8 +329,16 @@ impl<'a> Kernels<'a> {
                         continue; // probe 3 has the first two settings only
                     }
                     let name = ld_symbol(c[0], c[1], r[0], r[1], probe);
-                    m_ld.function(&name)
+                    let f = m_ld
+                        .function(&name)
                         .map_err(|_| X3ldError::MissingKernel(name.clone()))?;
+                    let static_bytes = f.attribute(FunctionAttribute::SharedSizeBytes)? as u32;
+                    if !shared_fits(static_bytes, 0, optin) {
+                        eprintln!(
+                            "dsv41 kernel refused on this GPU ({static_bytes} + 0 B shared > {optin}): {name}"
+                        );
+                        continue;
+                    }
                     ld[pi][ci][ri] = Some(name);
                 }
             }
@@ -335,14 +350,36 @@ impl<'a> Kernels<'a> {
             for (pi, pd) in EPI_PDS.iter().enumerate() {
                 for (ri, r) in RANGES.iter().enumerate() {
                     let name = epi_symbol(kind, *pd, r[0], r[1]);
-                    m_epi
+                    let f = m_epi
                         .function(&name)
                         .map_err(|_| X3ldError::MissingKernel(name.clone()))?;
+                    let static_bytes = f.attribute(FunctionAttribute::SharedSizeBytes)? as u32;
+                    if !shared_fits(static_bytes, 0, optin) {
+                        eprintln!(
+                            "dsv41 kernel refused on this GPU ({static_bytes} + 0 B shared > {optin}): {name}"
+                        );
+                        continue;
+                    }
                     epi[kind.index()][pi][ri] = name;
                 }
             }
         }
         Ok(Kernels { m_ld, m_epi, ld, epi })
+    }
+
+    /// The x3ld instances resolved (15 on GB10: 3 settings x 3 ranges, probe 0, plus 2 x 3 probe 3).
+    pub fn ld_instances(&self) -> usize {
+        self.ld.iter().flatten().flatten().filter(|x| x.is_some()).count()
+    }
+
+    /// The x3ld_epi instances resolved (18 on GB10: 3 kinds x 2 pds x 3 ranges).
+    pub fn epi_instances(&self) -> usize {
+        self.epi
+            .iter()
+            .flatten()
+            .flatten()
+            .filter(|x| !x.is_empty())
+            .count()
     }
 
     fn name(&self, launch: Launch) -> Option<&str> {

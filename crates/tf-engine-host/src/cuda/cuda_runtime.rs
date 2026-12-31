@@ -16,6 +16,13 @@ pub fn launch_count() -> u64 {
     LAUNCH_COUNT.load(Ordering::Relaxed)
 }
 
+/// `gpu_memory.fits`: whether a kernel's static plus dynamic shared memory fits a block's opt-in limit (Zig's
+/// `fitShared` refuses an instance whose static + dynamic exceeds the device's max shared memory per block before
+/// opting into dynamic shared memory).
+pub fn shared_fits(static_bytes: u32, dynamic: u32, limit: u32) -> bool {
+    static_bytes <= limit && dynamic <= limit - static_bytes
+}
+
 pub struct Context<'a> {
     d: &'a Driver,
     device: Device,
@@ -702,6 +709,17 @@ impl Drop for Exec<'_> {
 mod tests {
     use super::*;
     use crate::cuda_abi::Dim3;
+
+    #[test]
+    fn shared_fits_mirrors_gpu_memory_fits() {
+        // GB10 (sm_121): 101376 B opt-in, 528 B static + 107520 B dynamic refused, 528 + 100000 fits
+        assert!(!shared_fits(528, 107520, 101376));
+        assert!(shared_fits(528, 100000, 101376));
+        assert!(shared_fits(0, 101376, 101376));
+        assert!(!shared_fits(0, 101377, 101376));
+        assert!(!shared_fits(101377, 0, 101376));
+        assert!(shared_fits(101376, 0, 101376));
+    }
 
     #[test]
     fn graph_nodes_refuse_extended_launch_attributes() {
