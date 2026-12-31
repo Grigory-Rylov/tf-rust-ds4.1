@@ -49,14 +49,15 @@ tensorfold-native prepare MODEL --out DATA/rank-cache --rank 1 --world 2
 # rank 0 (213)
 TF_TP_MASTER=10.100.80.1 TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=0 \
 TF_DS_RANK_CACHE=DATA/rank-cache TF_DS_KIT=DATA/kit \
-TF_DS_ENGRAM=/home/g/engram-1214 TF_DS_TOKEN_MAP=MODEL/engram/dsv41_token_map.json \
+TF_DS_ENGRAM=/home/g/.cache/dsv41-tensorfold/engram-8108c1f4-r0 TF_DS_TOKEN_MAP=MODEL/engram/dsv41_token_map.json \
 tensorfold-native serve MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 \
   --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 \
   --parallel 4 --prompt-cache-gib 64
 
 # rank 1 (214)
 TF_TP_MASTER=10.100.80.1 TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=1 \
-TF_DS_RANK_CACHE=DATA/rank-cache TF_DS_KIT=DATA/kit ... \
+TF_DS_RANK_CACHE=DATA/rank-cache TF_DS_KIT=DATA/kit \
+TF_DS_ENGRAM=/home/g/.cache/dsv41-tensorfold/engram-8108c1f4-r1 ... \
 tensorfold-native follow MODEL DATA/kit --context 524288 --pool 524288 --streams 4
 ```
 
@@ -78,7 +79,7 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 | `TF_TP_RANK` | 0 | 0 = serve, 1 = follow |
 | `TF_TP_MASTER`, `TF_TP_PORT` | — | link bootstrap |
 | `TF_DS_RANK_CACHE`, `TF_DS_KIT` | — | prepared rank cache and kernel kit |
-| `TF_DS_ENGRAM`, `TF_DS_TOKEN_MAP` | — | Engram tables and token map |
+| `TF_DS_ENGRAM`, `TF_DS_TOKEN_MAP` | — | Engram tables and token map. `TF_DS_ENGRAM` names the packed per-rank directory of this rank (`engram-<rev>-r<rank>` with `engram-l<layer>-r<rank>of<world>.bin`, the same shards Zig reads; one 264-byte record per row — 256 FP8 values then 8 E8M0 scales, rows `[lo, hi)` of the table). A directory with only the release `*.safetensors` still works (the old two-pread path). |
 | `TF_DS_GRAPHS` | 1 | rounds' stretches as CUDA graphs (`=0` off) |
 | `TF_DS_L2_PREFETCH` | 1 | paced L2 prefetch on its own stream (`=0` off) |
 | `TF_DS_HC_SIDE` | 1 | mHC side stream (measured +1-2%; `0` disables) |
