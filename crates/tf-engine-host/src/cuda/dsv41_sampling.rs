@@ -394,6 +394,45 @@ pub fn bf16(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
+/// F16 bits as fp32 (exact, including subnormals, infinities and NaN).
+pub fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h as u32) & 0x8000) << 16;
+    let exp = (h >> 10) & 0x1F;
+    let frac = (h & 0x3FF) as u32;
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut e = -14i32;
+            let mut m = frac;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x3FF;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7F80_0000 | (frac << 13)
+    } else {
+        sign | (((exp as u32) + 127 - 15) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+/// fp32 bits to bf16 bits, ties to even, as `__float2bfloat16_rn` and the Zig's `bf16_round.bits` do.
+pub fn f32_bits_to_bf16_bits(u: u32) -> u16 {
+    if u & 0x7FFF_FFFF > 0x7F80_0000 {
+        return ((u >> 16) as u16) | 0x40;
+    }
+    ((u.wrapping_add(0x7FFF + ((u >> 16) & 1))) >> 16) as u16
+}
+
+/// The checkpoint's F16 `markov_head.head.weight` as the bf16 the device kernels read (`named.dspark`'s conversion).
+pub fn f16_bits_to_bf16_bits(h: u16) -> u16 {
+    f32_bits_to_bf16_bits(f16_bits_to_f32(h).to_bits())
+}
+
 /// `dsv41_ds_markov_pack_fp8`'s per-32x32-block UE8M0 scale: amax -> (scale byte, inverse multiplier).
 pub fn fp8_scale(amax: f32) -> (u8, f32) {
     let b = (amax.abs().max(1e-4f32) * (1.0f32 / 448.0f32)).to_bits();
@@ -1529,6 +1568,27 @@ mod tests {
         // negative ids are dead
         assert_eq!(greedy_pick(&[-1, -1], &[f32::NEG_INFINITY, f32::NEG_INFINITY]), None);
         assert_eq!(greedy_pick(&[5, 3], &[1.0, 1.0]), Some(3));
+    }
+
+    #[test]
+    fn checkpoint_f16_markov_head_converts_to_the_bf16_the_device_kernels_read() {
+        // markov_head.head.weight is F16 in the checkpoint (markov_embed is BF16); the host Markov loop reads HEAD
+        // as fp16, while the chain/full-vocab kernels read w2 as bf16. Reading the raw F16 bits as bf16 (0x3C00 vs
+        // 0x3F80 for 1.0) is the semantic bug that collapsed draft acceptance.
+        assert_eq!(f16_bits_to_bf16_bits(0x3C00), 0x3F80); // 1.0
+        assert_eq!(f16_bits_to_bf16_bits(0xC100), 0xC020); // -2.5
+        assert_eq!(f16_bits_to_bf16_bits(0x0001), 0x3380); // 2^-24 (f16 subnormal)
+        assert_eq!(f16_bits_to_bf16_bits(0x7BFF), 0x4780); // 65504 rounds up to bf16 65536
+        assert_eq!(f16_bits_to_bf16_bits(0x7C00), 0x7F80); // +inf
+        assert_eq!(f16_bits_to_bf16_bits(0x7E00), 0x7FC0); // quiet NaN
+        assert_eq!(f16_bits_to_f32(0x3C00), 1.0);
+        assert_eq!(f16_bits_to_f32(0xC100), -2.5);
+        assert_eq!(f16_bits_to_f32(0x0001), 2f32.powi(-24));
+        // ties to even, as the Zig's bf16Round
+        assert_eq!(f32_bits_to_bf16_bits((1.0f32 + 1.0 / 256.0).to_bits()), 0x3F80);
+        assert_eq!(f32_bits_to_bf16_bits((1.0f32 + 3.0 / 256.0).to_bits()), 0x3F82);
+        // the raw F16 bits are not the bf16 bits
+        assert_ne!(0x3C00u16, 0x3F80u16);
     }
 
     #[test]

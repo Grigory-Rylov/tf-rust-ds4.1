@@ -239,6 +239,9 @@ pub struct DraftDev {
     pub full_nuc_gath: u64,
     pub full_row_ids: u64,
     pub full_pos: u64,
+    /// `markov_head` converted from the checkpoint's F16 to bf16 (the Zig's `named.dspark` does this at load; the
+    /// device kernels read w2 as bf16 while the host Markov loop reads it as fp16).
+    pub mk_w2_bf16: u64,
     pub mk_w2_fp8: u64,
     pub mk_w2_scales: u64,
 }
@@ -540,6 +543,25 @@ impl Drafter {
             let full_nuc_gath = a.take(world * 4 * dsv41_sampling::FULL_NUC_RECORD_BYTES)?;
             let full_row_ids = a.take(rows_max * 8)?;
             let full_pos = a.take(rows_max * 8)?;
+            // The checkpoint stores markov_head.head.weight as F16 (and markov_embed as BF16); the host Markov loop
+            // reads HEAD as fp16, the device kernels (chain, full-vocab, FP8 pack) read w2 as bf16. Convert once.
+            let w2_elems = vocab * rank;
+            let mk_w2_bf16 = a.take(w2_elems * 2)?;
+            let conv_chunk = (1usize << 20).min(w2_elems.max(1));
+            let conv_tmp = a.take(conv_chunk * 4)?;
+            let mut off = 0usize;
+            while off < w2_elems {
+                let n = (w2_elems - off).min(conv_chunk);
+                e.ops.f16_to_f32(
+                    e.s,
+                    ds.markov_head + (off * 2) as u64,
+                    conv_tmp,
+                    n,
+                )?;
+                e.ops.to_bf16(e.s, conv_tmp, mk_w2_bf16 + (off * 2) as u64, n)?;
+                off += n;
+            }
+            e.s.synchronize()?;
             let mut mk_w2_fp8 = 0u64;
             let mut mk_w2_scales = 0u64;
             let mut fp8_on = false;
@@ -549,7 +571,7 @@ impl Drafter {
                 let q = a.take(q_bytes)?;
                 let s = a.take(s_bytes)?;
                 e.glue
-                    .markov_pack_fp8(e.s, ds.markov_head, vocab_lo as u32, v, vocab as u32, rank, q, s)?;
+                    .markov_pack_fp8(e.s, mk_w2_bf16, vocab_lo as u32, v, vocab as u32, rank, q, s)?;
                 e.s.synchronize()?;
                 mk_w2_fp8 = q;
                 mk_w2_scales = s;
@@ -587,6 +609,7 @@ impl Drafter {
                 full_nuc_gath,
                 full_row_ids,
                 full_pos,
+                mk_w2_bf16,
                 mk_w2_fp8,
                 mk_w2_scales,
             });
@@ -976,7 +999,7 @@ impl Drafter {
             n_streams,
             n_streams,
             self.ds.markov_embed,
-            self.ds.markov_head,
+            dev.mk_w2_bf16,
             self.xc,
             self.confw,
             dev.hidden,
@@ -1006,7 +1029,7 @@ impl Drafter {
         let rank = dev.rank;
         let d = dev.hidden;
         let w1 = self.ds.markov_embed;
-        let w2 = self.ds.markov_head;
+        let w2 = dev.mk_w2_bf16;
         let cw = self.confw;
         let group_max = dsv41_sampling::full_group_slots(n);
         if group_max == 0 {
