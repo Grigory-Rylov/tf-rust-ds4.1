@@ -35,12 +35,12 @@ use crate::tri_norm;
 use crate::weights;
 
 pub use crate::draft_plan::{
-    choose_k, depth, pass_steps, Pool, DEFAULT_STREAMS, DRAFT_MS, MAX_ABSORB, MAX_BLOCK, MAX_ROWS,
+    choose_k, depth, draft_ms, pass_steps, Pool, DEFAULT_STREAMS, MAX_ABSORB, MAX_BLOCK, MAX_ROWS,
     MAX_STAGES, MAX_STREAMS, PICK_PAD, RING_EXTRA, ROUND_MS,
 };
 
 // The constants (MAX_STREAMS, DEFAULT_STREAMS, MAX_ROWS, PICK_PAD, RING_EXTRA, MAX_STAGES, MAX_BLOCK, MAX_ABSORB,
-// ROUND_MS, DRAFT_MS) and the pure planning functions (depth, pass_steps, choose_k) are re-exported from draft_plan.
+// ROUND_MS, draft_ms) and the pure planning functions (depth, pass_steps, choose_k) are re-exported from draft_plan.
 
 /// `Pool` is the draft pool (`draft_plan::Pool`): one ring plane a stage, bf16 [slots * ring, head_dim]; slot s's rows
 /// [s * ring, (s + 1) * ring). Positions below `absorbed[s]` are in slot s's rings.
@@ -1253,10 +1253,10 @@ mod tests {
         assert_eq!(MAX_STAGES, 4);
         assert_eq!(MAX_BLOCK, 8);
         assert_eq!(MAX_ABSORB, 64);
-        assert_eq!(DRAFT_MS, 3.5);
+        assert_eq!(draft_ms(1), 4.015);
         assert_eq!(ROUND_MS.len(), 24);
-        assert_eq!(ROUND_MS[0], 30.0);
-        assert_eq!(ROUND_MS[23], 109.2);
+        assert_eq!(ROUND_MS[0], 25.5);
+        assert_eq!(ROUND_MS[23], 130.7);
     }
 
     #[test]

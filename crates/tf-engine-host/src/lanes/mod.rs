@@ -15,7 +15,7 @@ use tf_lanes::prompt_cache;
 use tf_lanes::stream::{LaneImage, Stream};
 
 use crate::cuda_memory::DeviceBuffer;
-use self::draft_plan::{DRAFT_MS, MAX_BLOCK, MAX_STREAMS as DRAFT_STREAMS};
+use self::draft_plan::{draft_ms, MAX_BLOCK, MAX_STREAMS as DRAFT_STREAMS};
 use self::lanes_plan::{
     draw, draw_masked, mask_words, place_soft, room_after, survivals, LanesError as PlanError,
     CHUNK_ROWS, GROWTH_ROWS, IMAGE_PIECE, PASS_FROM_DEFAULT, WINDOW_ROWS,
@@ -623,7 +623,7 @@ impl Lanes {
         let drafting = m.drafting();
         Facts {
             solo_head_overhead_ms: if drafting && self.solo_overhead {
-                Some(DRAFT_MS)
+                Some(draft_ms(1))
             } else {
                 None
             },
@@ -635,7 +635,7 @@ impl Lanes {
             speculate_early: false,
             drafts: m.dr.as_ref().map(|d| d.n as u32).unwrap_or(1),
             window_costs: self.wc.clone(),
-            mtp_step_ms: DRAFT_MS,
+            mtp_step_ms: draft_ms(1),
             streams_exact: true,
             hidden_rows: true,
             batch_rows: m.round_rows as u32,
