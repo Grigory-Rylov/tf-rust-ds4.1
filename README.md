@@ -183,6 +183,12 @@ Other knob experiments (C=1 / C=4, same bench):
   (S=2: C=1 35.4/54.1, C=4 52.5/74.9; S=4: C=1 35.9/55.1, C=4 52.4/74.9 vs S=3 35.5/54.6 and
   52.5/74.7). The ring depth is not the limit; S=3 stays. (Rebuilt cubins are bit-identical in
   SASS to the kit's; the variant knobs remain for future kernel experiments.)
+- DSpark block width (`TF_DSV41_DSPARK_WIDTH`, default 5): two missing AOT variants were captured
+  from the Triton sources (`_hc_mix_part` WORLD=2 POSTED=1 RB=2; `_rowmm_parts` N=128 BN=16 RB=3)
+  and merged into the kit on both ranks (197 -> 199 kernels). With them W=3 runs at C=1:
+  system 35.1 / decode 53.3 / ITL 18.8 ms / MTP 66% — parity with the default W=5 (35.5 / 54.6 /
+  18.3 / 67%). W=3 at C=4, W=2 and W=4 still need more captured variants (`_rowmm_parts` for the
+  batched row shapes; W=4's engine did not come up). Sweep paused; default stays 5.
 
 ## Known limitations
 
