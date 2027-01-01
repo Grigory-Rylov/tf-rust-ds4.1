@@ -822,6 +822,15 @@ mod tests {
     }
 
     #[test]
+    fn engram_dedup_defaults_on_and_reads_the_flag() {
+        assert!(engram_dedup(&env_of(&[])).unwrap());
+        assert!(engram_dedup(&env_of(&[("TF_DSV41_ENGRAM_DEDUP", "")])).unwrap());
+        assert!(engram_dedup(&env_of(&[("TF_DSV41_ENGRAM_DEDUP", "1")])).unwrap());
+        assert!(!engram_dedup(&env_of(&[("TF_DSV41_ENGRAM_DEDUP", "0")])).unwrap());
+        assert!(engram_dedup(&env_of(&[("TF_DSV41_ENGRAM_DEDUP", "2")])).is_err());
+    }
+
+    #[test]
     fn gather_bf16_defaults_off_and_reads_the_flag() {
         assert!(!gather_bf16(&env_of(&[])).unwrap());
         assert!(!gather_bf16(&env_of(&[("TF_DSV41_GATHER_BF16", "")])).unwrap());
