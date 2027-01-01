@@ -4,6 +4,8 @@
 
 use tf_config::Config;
 
+use crate::engram_io::{EngramIoError, Table};
+
 pub const MAX_LAYERS: usize = 2;
 pub const MAX_NGRAM: usize = 4;
 pub const MAX_HEADS: usize = 8;
@@ -290,6 +292,54 @@ pub fn decode_row(w: &[u8], s: &[u8], out: &mut [u16]) {
     }
 }
 
+/// `ids` sorted ascending and deduplicated, each checked against the rows table `t` holds; the unique ids are
+/// written to `out` (which must hold `ids.len()` ids) and their count returned. Mirrors `engram_rows_linux.zig`'s
+/// `unique`: a repeated n-gram is read and decoded once.
+pub fn dedup_ids(t: &Table, ids: &[i64], out: &mut [i64]) -> Result<usize, EngramIoError> {
+    let n = ids.len();
+    if out.len() < n {
+        return Err(EngramIoError::BadSize);
+    }
+    for (i, &id) in ids.iter().enumerate() {
+        if !t.row_valid(id) {
+            return Err(EngramIoError::RowOutOfRange);
+        }
+        out[i] = id;
+    }
+    out[..n].sort_unstable();
+    let mut u = 0usize;
+    for i in 0..n {
+        if u == 0 || out[i] != out[u - 1] {
+            out[u] = out[i];
+            u += 1;
+        }
+    }
+    Ok(u)
+}
+
+/// Expands the decoded unique rows `uniq_rows` (one per id in `uniq_ids`, sorted ascending as [`dedup_ids`] leaves
+/// them) to the `ids.len()` rows in `ids` order into `out` (`[ids.len(), row_w]`): a repeated id copies its unique
+/// row, so the result equals decoding every position's row separately.
+pub fn expand_rows(
+    ids: &[i64],
+    uniq_ids: &[i64],
+    uniq_rows: &[u16],
+    out: &mut [u16],
+    row_w: usize,
+) -> Result<(), EngramIoError> {
+    let m = ids.len();
+    if uniq_ids.len() * row_w > uniq_rows.len() || m * row_w > out.len() {
+        return Err(EngramIoError::BadSize);
+    }
+    for (f, &id) in ids.iter().enumerate() {
+        let u = uniq_ids
+            .binary_search(&id)
+            .map_err(|_| EngramIoError::BadSize)?;
+        out[f * row_w..(f + 1) * row_w].copy_from_slice(&uniq_rows[u * row_w..(u + 1) * row_w]);
+    }
+    Ok(())
+}
+
 /// `decode_row` over `m` rows (row_w values and row_s scales each, rows back to back), on `threads`
 /// threads when the rows are many (a prompt chunk's: 2,048 rows x 12 columns), else on this one.
 pub fn decode_rows(
@@ -437,6 +487,159 @@ mod tests {
         decode_rows(&w, &s, &mut one, m, row_w, row_s, 1);
         decode_rows(&w, &s, &mut many, m, row_w, row_s, 4);
         assert_eq!(one, many);
+    }
+
+    fn toy_table(lo: u64, hi: u64, rows: u64, packed: bool) -> Table {
+        Table {
+            fd_w: -1,
+            base_w: 0,
+            row_w: TEST_ROW_W,
+            fd_s: -1,
+            base_s: 0,
+            row_s: TEST_ROW_S,
+            rows,
+            fd_wd: -1,
+            fd_sd: -1,
+            packed,
+            lo,
+            hi,
+        }
+    }
+
+    const TEST_ROW_W: usize = 64;
+    const TEST_ROW_S: usize = 2;
+
+    /// A synthetic FP8 row and its scales for global id `id`.
+    fn synthetic_record(id: u64) -> ([u8; TEST_ROW_W], [u8; TEST_ROW_S]) {
+        let mut w = [0u8; TEST_ROW_W];
+        for (j, x) in w.iter_mut().enumerate() {
+            *x = ((id * 37 + j as u64 * 13) & 0xff) as u8;
+        }
+        let mut s = [0u8; TEST_ROW_S];
+        for (k, x) in s.iter_mut().enumerate() {
+            *x = (100 + (id as usize + k * 7) % 50) as u8;
+        }
+        (w, s)
+    }
+
+    fn synthetic_row_bf16(id: u64) -> Vec<u16> {
+        let (w, s) = synthetic_record(id);
+        let mut out = vec![0u16; TEST_ROW_W];
+        decode_row(&w, &s, &mut out);
+        out
+    }
+
+    #[test]
+    fn dedup_ids_sorts_and_dedups_and_checks_the_shard_range() {
+        let t = toy_table(1000, 1512, 2000, true);
+        let ids = [1200i64, 1000, 1200, 1511, 1000, 1001, 1511, 1200];
+        let mut out = [0i64; 8];
+        let u = dedup_ids(&t, &ids, &mut out).unwrap();
+        assert_eq!(u, 4);
+        assert_eq!(&out[..u], &[1000, 1001, 1200, 1511]);
+        // an unpacked table's rows are [0, rows)
+        let t2 = toy_table(0, 100, 100, false);
+        let mut out2 = [0i64; 3];
+        assert_eq!(dedup_ids(&t2, &[99, 0, 99], &mut out2).unwrap(), 2);
+        assert_eq!(&out2[..2], &[0, 99]);
+        // outside the shard (the Zig reader's EngramRowOutsideShard): below lo, at hi, negative, past hi
+        for bad in [-1i64, 999, 1512, 1513] {
+            assert_eq!(
+                dedup_ids(&t, &[1000, bad], &mut out),
+                Err(EngramIoError::RowOutOfRange),
+                "id {bad}"
+            );
+        }
+        assert_eq!(
+            dedup_ids(&t2, &[100], &mut out2),
+            Err(EngramIoError::RowOutOfRange)
+        );
+        // a chunk of repeated n-grams: 8192 positions from 128 ids -> 128 unique
+        let ids: Vec<i64> = (0..8192).map(|f| 1000 + (f % 128) as i64).collect();
+        let mut big = vec![0i64; ids.len()];
+        let u = dedup_ids(&t, &ids, &mut big).unwrap();
+        assert_eq!(u, 128);
+        assert!(big[..u].iter().copied().eq(1000..1128));
+        // empty input is a no-op
+        assert_eq!(dedup_ids(&t, &[], &mut []).unwrap(), 0);
+        // too small an output is refused
+        assert_eq!(
+            dedup_ids(&t, &[1000, 1001], &mut out[..1]),
+            Err(EngramIoError::BadSize)
+        );
+    }
+
+    #[test]
+    fn dedup_and_expand_match_decoding_every_position_and_duplicates_share_a_row() {
+        let t = toy_table(1000, 1512, 2000, true);
+        let row_w = TEST_ROW_W;
+        // structured repeats: 8192 positions from ~300 ids, and a chunk with no duplicate
+        let dup_ids: Vec<i64> = (0..8192)
+            .map(|f| 1000 + ((f * 7 + f / 5) % 300) as i64)
+            .collect();
+        let no_dup_ids: Vec<i64> = vec![1005, 1000, 1511, 1200, 1499, 1001];
+        for (ids, has_dups) in [(&dup_ids, true), (&no_dup_ids, false)] {
+            let m = ids.len();
+            // the non-dedup path: every position's row decoded on its own
+            let mut want = vec![0u16; m * row_w];
+            for (f, &id) in ids.iter().enumerate() {
+                let (w, s) = synthetic_record(id as u64);
+                decode_row(&w, &s, &mut want[f * row_w..(f + 1) * row_w]);
+            }
+            let mut uniq_ids = vec![0i64; m];
+            let u = dedup_ids(&t, ids, &mut uniq_ids).unwrap();
+            if has_dups {
+                assert!(u < m, "{u} unique of {m}");
+            } else {
+                assert_eq!(u, m);
+            }
+            let mut uniq_rows = vec![0u16; u * row_w];
+            for (k, &id) in uniq_ids[..u].iter().enumerate() {
+                let (w, s) = synthetic_record(id as u64);
+                decode_row(&w, &s, &mut uniq_rows[k * row_w..(k + 1) * row_w]);
+            }
+            let mut got = vec![0u16; m * row_w];
+            expand_rows(ids, &uniq_ids[..u], &uniq_rows, &mut got, row_w).unwrap();
+            assert_eq!(got, want);
+            if !has_dups {
+                // no duplicates: the expansion restores each position's own row (identity)
+                for (f, &id) in ids.iter().enumerate() {
+                    assert_eq!(
+                        &got[f * row_w..(f + 1) * row_w],
+                        synthetic_row_bf16(id as u64).as_slice()
+                    );
+                }
+            }
+        }
+        // duplicates map to the same decoded row, in flat order
+        let ids = [1200i64, 1000, 1200, 1200, 1001];
+        let mut uniq_ids = [0i64; 5];
+        let u = dedup_ids(&t, &ids, &mut uniq_ids).unwrap();
+        assert_eq!(u, 3);
+        let mut uniq_rows = vec![0u16; u * row_w];
+        for (k, &id) in uniq_ids[..u].iter().enumerate() {
+            let (w, s) = synthetic_record(id as u64);
+            decode_row(&w, &s, &mut uniq_rows[k * row_w..(k + 1) * row_w]);
+        }
+        let mut got = vec![0u16; ids.len() * row_w];
+        expand_rows(&ids, &uniq_ids[..u], &uniq_rows, &mut got, row_w).unwrap();
+        assert_eq!(got[0..row_w], got[2 * row_w..3 * row_w]);
+        assert_eq!(got[2 * row_w..3 * row_w], got[3 * row_w..4 * row_w]);
+        assert_ne!(got[0..row_w], got[row_w..2 * row_w]);
+        for (f, &id) in ids.iter().enumerate() {
+            assert_eq!(
+                &got[f * row_w..(f + 1) * row_w],
+                synthetic_row_bf16(id as u64).as_slice()
+            );
+        }
+        // a short output is refused
+        let mut short = vec![0u16; row_w];
+        assert_eq!(
+            expand_rows(&ids, &uniq_ids[..u], &uniq_rows, &mut short, row_w),
+            Err(EngramIoError::BadSize)
+        );
+        // empty is a no-op
+        expand_rows(&[], &[], &[], &mut [], row_w).unwrap();
     }
 
     #[test]

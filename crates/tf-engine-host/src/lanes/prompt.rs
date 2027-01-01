@@ -2544,6 +2544,9 @@ pub struct EngramHost {
     pub w: Vec<u8>,       // FP8 rows
     pub s: Vec<u8>,       // their E8M0 scales
     pub rows: Vec<u16>,   // bf16 [cap, (hi - lo) * head_dim]
+    /// a chunk read here: the sorted unique row ids and their decoded rows
+    pub uniq_ids: Vec<i64>,
+    pub uniq_rows: Vec<u16>,
     /// a round's reads by Linux AIO on the tables' O_DIRECT descriptors (else the pool)
     pub aio: Option<Box<Aio>>,
     /// a prompt chunk's reads the same way, on a ring of its own (else the pool)
@@ -2562,6 +2565,9 @@ pub struct EngramHost {
     pub ahead_s: [Vec<u8>; 2],
     pub ahead_rows: [Vec<u16>; 2],
     pub ahead_flat: [Vec<i64>; 2],
+    /// the chunk's sorted unique row ids and their decoded rows (the read-ahead thread's scratch)
+    pub ahead_uniq_ids: [Vec<i64>; 2],
+    pub ahead_uniq_rows: [Vec<u16>; 2],
     pub ahead_ready: [bool; 2],
     pub ahead_start: usize,
     pub ahead_n: usize,
@@ -2607,6 +2613,8 @@ impl EngramHost {
         let mut as_: [Vec<u8>; 2] = [Vec::new(), Vec::new()];
         let mut ar: [Vec<u16>; 2] = [Vec::new(), Vec::new()];
         let mut af: [Vec<i64>; 2] = [Vec::new(), Vec::new()];
+        let mut aui: [Vec<i64>; 2] = [Vec::new(), Vec::new()];
+        let mut aur: [Vec<u16>; 2] = [Vec::new(), Vec::new()];
         let layers = hasher.layers();
         for j in 0..layers {
             let tj = *tables
@@ -2617,12 +2625,16 @@ impl EngramHost {
             as_[j] = vec![0u8; cap * k * tj.row_s];
             ar[j] = vec![0u16; cap * k * tj.row_w];
             af[j] = vec![0i64; cap * k];
+            aui[j] = vec![0i64; cap * k];
+            aur[j] = vec![0u16; cap * k * tj.row_w];
         }
         Ok(EngramHost {
             ahead_w: aw,
             ahead_s: as_,
             ahead_rows: ar,
             ahead_flat: af,
+            ahead_uniq_ids: aui,
+            ahead_uniq_rows: aur,
             hasher,
             tables,
             pool,
@@ -2633,6 +2645,8 @@ impl EngramHost {
             w: vec![0u8; cap * k * t.row_w],
             s: vec![0u8; cap * k * t.row_s],
             rows: vec![0u16; cap * k * t.row_w],
+            uniq_ids: vec![0i64; cap * k],
+            uniq_rows: vec![0u16; cap * k * t.row_w],
             aio: None,
             paio: None,
             io: None,
@@ -2761,32 +2775,18 @@ fn engram_ahead1(
         }
     }
     let m = n * k;
-    // by AIO on the prompt's ring when it is open (the main thread reads by it only after joining this one)
-    if let Some(aio) = eh.paio.as_deref_mut() {
-        aio_gather(
-            aio,
-            t,
-            &eh.ahead_flat[j][..m],
-            &mut eh.ahead_w[j][..m * t.row_w],
-            &mut eh.ahead_s[j][..m * t.row_s],
-        )?;
-    } else {
-        eh.pool.gather(
-            t,
-            &eh.ahead_flat[j][..m],
-            &mut eh.ahead_w[j][..m * t.row_w],
-            &mut eh.ahead_s[j][..m * t.row_s],
-        )?;
-    }
-    engram::decode_rows(
-        &eh.ahead_w[j][..m * t.row_w],
-        &eh.ahead_s[j][..m * t.row_s],
+    // deduplicated: each distinct n-gram read and decoded once, then expanded to the positions in flat order
+    engram_rows_fill(
+        t,
+        &eh.ahead_flat[j][..m],
+        &mut eh.ahead_uniq_ids[j][..m],
+        &mut eh.ahead_w[j][..m * t.row_w],
+        &mut eh.ahead_s[j][..m * t.row_s],
+        &mut eh.ahead_uniq_rows[j][..m * t.row_w],
         &mut eh.ahead_rows[j][..m * t.row_w],
-        m,
-        t.row_w,
-        t.row_s,
-        8,
-    );
+        eh.paio.as_deref_mut(),
+        &mut eh.pool,
+    )?;
     eh.ahead_ready[j] = true;
     Ok(())
 }
@@ -2875,31 +2875,17 @@ pub fn engram_apply(
                 eh.flat[r * k + j] = eh.hashes[(r * layers + l) * cols + eh.lo + j];
             }
         }
-        if let Some(aio) = eh.paio.as_deref_mut() {
-            aio_gather(
-                aio,
-                t,
-                &eh.flat[..m],
-                &mut eh.w[..m * t.row_w],
-                &mut eh.s[..m * t.row_s],
-            )?;
-        } else {
-            eh.pool.gather(
-                t,
-                &eh.flat[..m],
-                &mut eh.w[..m * t.row_w],
-                &mut eh.s[..m * t.row_s],
-            )?;
-        }
-        engram::decode_rows(
-            &eh.w[..m * t.row_w],
-            &eh.s[..m * t.row_s],
+        engram_rows_fill(
+            t,
+            &eh.flat[..m],
+            &mut eh.uniq_ids[..m],
+            &mut eh.w[..m * t.row_w],
+            &mut eh.s[..m * t.row_s],
+            &mut eh.uniq_rows[..m * t.row_w],
             &mut eh.rows[..m * t.row_w],
-            m,
-            t.row_w,
-            t.row_s,
-            8,
-        ); // the rows on 8 threads
+            eh.paio.as_deref_mut(),
+            &mut eh.pool,
+        )?;
         src_kind = Src::Own;
     }
     if m * t.row_w != n * ew.k as usize {
@@ -3004,6 +2990,74 @@ fn lap(e: &Engine<'_>, eh: &EngramHost, t: &mut u64) -> u64 {
     let prev = *t;
     *t = now;
     now - prev
+}
+
+/// Rows `flat` of table `t` decoded to bf16 into `rows` (`[flat.len(), row_w]`): the ids are deduplicated (sorted
+/// unique, each checked against the table's rows) so every distinct row is read and decoded once, then expanded to
+/// the positions in `flat` order. `uniq_ids` (`[flat.len()]`), `w`/`s` (the FP8 rows read) and `urows` (the decoded
+/// unique rows, `[flat.len(), row_w]`) are scratch buffers owned by the caller. With no duplicate the rows are read
+/// and decoded in `flat` order straight into `rows`.
+#[allow(clippy::too_many_arguments)]
+fn engram_rows_fill(
+    t: Table,
+    flat: &[i64],
+    uniq_ids: &mut [i64],
+    w: &mut [u8],
+    s: &mut [u8],
+    urows: &mut [u16],
+    rows: &mut [u16],
+    aio: Option<&mut Aio>,
+    pool: &mut Pool,
+) -> Result<(), EngineError> {
+    let m = flat.len();
+    let u = engram::dedup_ids(&t, flat, &mut uniq_ids[..m])?;
+    if u == m {
+        engram_gather(t, flat, &mut w[..m * t.row_w], &mut s[..m * t.row_s], aio, pool)?;
+        engram::decode_rows(
+            &w[..m * t.row_w],
+            &s[..m * t.row_s],
+            &mut rows[..m * t.row_w],
+            m,
+            t.row_w,
+            t.row_s,
+            8,
+        );
+        return Ok(());
+    }
+    let ids = &uniq_ids[..u];
+    engram_gather(t, ids, &mut w[..u * t.row_w], &mut s[..u * t.row_s], aio, pool)?;
+    engram::decode_rows(
+        &w[..u * t.row_w],
+        &s[..u * t.row_s],
+        &mut urows[..u * t.row_w],
+        u,
+        t.row_w,
+        t.row_s,
+        8,
+    );
+    engram::expand_rows(
+        flat,
+        ids,
+        &urows[..u * t.row_w],
+        &mut rows[..m * t.row_w],
+        t.row_w,
+    )?;
+    Ok(())
+}
+
+/// `ids` of table `t` into `out_w` / `out_s`: by the prompt's AIO ring when it is open, else by the pool.
+fn engram_gather(
+    t: Table,
+    ids: &[i64],
+    out_w: &mut [u8],
+    out_s: &mut [u8],
+    aio: Option<&mut Aio>,
+    pool: &mut Pool,
+) -> Result<(), EngineError> {
+    match aio {
+        Some(aio) => aio_gather(aio, t, ids, out_w, out_s),
+        None => Ok(pool.gather(t, ids, out_w, out_s)?),
+    }
 }
 
 /// A chunk's rows `ids` of table `t` by AIO (the pool's bytes, at ~0.07 s for 24,576 rows where the pool's preads take
@@ -3262,6 +3316,97 @@ mod tests {
         assert_eq!(split_from(&cfg(Some("4096")).unwrap()), Some(4096));
         assert!(cfg(Some("")).is_err());
         assert!(cfg(Some("x")).is_err());
+    }
+
+    #[test]
+    fn engram_rows_fill_dedups_reads_and_expands_like_decoding_every_position() {
+        use crate::engram_io::test_support::{write_packed, TempDir};
+        const ROWS: usize = 32;
+        const ROW_W: usize = 256;
+        const ROW_S: usize = 8;
+        let tmp = TempDir::new("engram-fill");
+        let mut data = Vec::with_capacity(ROWS * (ROW_W + ROW_S));
+        for r in 0..ROWS {
+            for j in 0..ROW_W {
+                data.push(((r * 13 + j * 7) % 251) as u8);
+            }
+            for k in 0..ROW_S {
+                data.push((100 + (r + k) % 40) as u8);
+            }
+        }
+        write_packed(&tmp.path, 3, ROWS, ROW_W, ROW_S, &data);
+        let tables = Tables::open(&tmp.path, 0, 1).unwrap();
+        let t = *tables.layers.get(&3).unwrap();
+        let mut pool = Pool::init(3).unwrap();
+        let decode_all = |ids: &[i64]| -> Vec<u16> {
+            let mut out = vec![0u16; ids.len() * ROW_W];
+            for (f, &id) in ids.iter().enumerate() {
+                let rec = &data[id as usize * (ROW_W + ROW_S)..][..ROW_W + ROW_S];
+                engram::decode_row(
+                    &rec[..ROW_W],
+                    &rec[ROW_W..],
+                    &mut out[f * ROW_W..(f + 1) * ROW_W],
+                );
+            }
+            out
+        };
+        for ids in [
+            // a chunk's size: 8192 positions from 24 ids (structured repeats)
+            (0..8192)
+                .map(|f| ((f * 5 + f / 3) % 24) as i64)
+                .collect::<Vec<_>>(),
+            // no duplicates
+            vec![7i64, 0, 31, 12, 19, 3],
+            // one id repeated
+            vec![5i64; 9],
+        ] {
+            let m = ids.len();
+            let mut uniq_ids = vec![0i64; m];
+            let u = engram::dedup_ids(&t, &ids, &mut uniq_ids).unwrap();
+            if m == 8192 {
+                assert!(u <= 24, "{u} unique of {m}");
+            }
+            let mut w = vec![0u8; m * ROW_W];
+            let mut s = vec![0u8; m * ROW_S];
+            let mut urows = vec![0u16; m * ROW_W];
+            let mut rows = vec![0u16; m * ROW_W];
+            engram_rows_fill(
+                t,
+                &ids,
+                &mut uniq_ids,
+                &mut w,
+                &mut s,
+                &mut urows,
+                &mut rows,
+                None,
+                &mut pool,
+            )
+            .unwrap();
+            assert_eq!(rows, decode_all(&ids));
+        }
+        // an id outside the shard is refused before any read
+        let ids = [0i64, ROWS as i64];
+        let mut uniq_ids = [0i64; 2];
+        let mut w = vec![0u8; 2 * ROW_W];
+        let mut s = vec![0u8; 2 * ROW_S];
+        let mut urows = vec![0u16; 2 * ROW_W];
+        let mut rows = vec![0u16; 2 * ROW_W];
+        assert!(matches!(
+            engram_rows_fill(
+                t,
+                &ids,
+                &mut uniq_ids,
+                &mut w,
+                &mut s,
+                &mut urows,
+                &mut rows,
+                None,
+                &mut pool,
+            ),
+            Err(EngineError::EngramIo(engram_io::EngramIoError::RowOutOfRange))
+        ));
+        pool.deinit();
+        tables.close();
     }
 
     #[test]
