@@ -138,9 +138,11 @@ impl RouterMode {
 }
 
 /// The no-prune default of `TF_DSV41_ROUTER` unset: true takes the native gemv router, false the Triton
-/// `rowmm_gate` + `route` path. True after the parity probe (`tests/router_parity.rs`: 1332 rows over nine layers'
-/// real gate weights, 0 pick differences, max |wts diff| 1.2e-7); `TF_DSV41_ROUTER=triton` opts out.
-pub const DEFAULT_GEMV: bool = true;
+/// `rowmm_gate` + `route` path. False: the gemv router is at parity in picks (`tests/router_parity.rs`: 1332 rows
+/// over nine layers' real gate weights, 0 pick differences, max |wts diff| 1.2e-7) but costs twice the Triton
+/// route's `m_rt` (2.55 vs 1.27 ms/round at C=4, measured `PROFILE=2`), so `auto` takes Triton unless the top-p
+/// prune is requested (the prune lives in the gemv kernel). `TF_DSV41_ROUTER=gemv` forces it.
+pub const DEFAULT_GEMV: bool = false;
 
 /// Whether the decode MoE takes the native router: explicit gemv, never explicit triton, and `auto` when the default
 /// is gemv or the prune is requested (the Triton route has no prune).

@@ -125,7 +125,7 @@ L2PF_ENV=""
 [ -n "$L2PF_F2" ] && L2PF_ENV="$L2PF_ENV TF_DSV41_L2PF_F2=$L2PF_F2"
 [ -n "$L2PF_ENGRAM_LATE" ] && L2PF_ENV="$L2PF_ENV TF_DSV41_L2PF_ENGRAM_LATE=$L2PF_ENGRAM_LATE"
 [ -n "$DS_L2PF_MASK" ] && L2PF_ENV="$L2PF_ENV TF_DSV41_DS_L2PF_MASK=$DS_L2PF_MASK"
-ROUTER="${ROUTER:-gemv}"                    # TF_DSV41_ROUTER (auto|gemv|triton; default auto = gemv when the symbols resolve)
+ROUTER="${ROUTER:-auto}"                    # TF_DSV41_ROUTER (auto|gemv|triton; auto = gemv iff the prune is on, else Triton — gemv's m_rt is 2x)
 EXPERT_TOPP="${EXPERT_TOPP:-0.85}"          # TF_DSV41_EXPERT_TOPP (0..1; unset/0 off): the router's folded top-p prune (served env 0.85)
 ROUTER_ENV=""
 [ -n "$ROUTER" ] && ROUTER_ENV="$ROUTER_ENV TF_DSV41_ROUTER=$ROUTER"
