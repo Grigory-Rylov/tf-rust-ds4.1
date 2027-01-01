@@ -89,7 +89,8 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 | `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
 | `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = default width 3 (capped at the checkpoint's `dspark_block_size`); 1..=dspark_block overrides |
 | `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit; 2 = also the per-phase round/prefill timers (CUDA events, eager rounds: graphs off) |
-| `TF_DS_STATS` | counters | Live analytics for `/stats` and `/metrics`: `counters` (rounds, rows, draft passes/streams, prefills), `phases` (also the round/prefill CUDA-event phase timer, eager rounds: graphs off), `off` |
+| `TF_DS_STATS` | counters | Live analytics for `/stats` and `/metrics`: `counters` (rounds, rows, draft passes/streams, prefills), `phases` (also the round/prefill CUDA-event phase timer, eager rounds: graphs off), `off` (the engine object is empty) |
+| `TENSORFOLD_DASHBOARD` | 1 | `0`/`false`/`off` hides `/stats` (404); it is on by default |
 | `TF_EXL3_DECODE` | fused | `fused` = routed()'s fused decode (decode_prep + grouped_cp_kernel x2, PDL); `old` = the six-launch path (group, rot_in, grouped_kernel gate/up, gateup_epilogue, grouped_kernel down, down_combine) — same bits, measured slower (see Measurements) |
 
 `TF_DS_GRAPHS`, `TF_DS_L2_PREFETCH`, `TF_DS_HC_SIDE` and `TF_DS_ENGRAM_AIO` are on by default.
@@ -111,6 +112,7 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 }
 ```
 
+- `/stats` is on by default (`TENSORFOLD_DASHBOARD=0` hides it); `TF_DS_STATS=off` makes the engine object empty.
 - Counters (`rounds`, `rows`, `draft_passes`, `draft_streams`, `prefills`) are always on.
 - Timing sums (`forward_ms` …) are wall/synced only under `TF_DS_PROFILE=1`.
 - `phases` / `prefill_phases` appear when `TF_DS_STATS=phases` (or `TF_DS_PROFILE=2`): the CUDA-event
