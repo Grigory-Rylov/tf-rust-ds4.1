@@ -102,17 +102,17 @@ DRAFT_ENV=""
 [ -n "$MARKOV_FP8" ] && DRAFT_ENV="$DRAFT_ENV TF_DSV41_MARKOV_FP8=$MARKOV_FP8"
 [ -n "$NUCLEUS" ] && DRAFT_ENV="$DRAFT_ENV TF_DSV41_NUCLEUS=$NUCLEUS"
 [ -n "$DS_DRAFT_NUC" ] && DRAFT_ENV="$DRAFT_ENV TF_DSV41_DS_DRAFT_NUC=$DS_DRAFT_NUC"
-L2PF="${L2PF:-}"                            # TF_DSV41_L2PF (0|1): table-based L2 prefetch (served env: 1)
-L2PF_MB="${L2PF_MB:-}"                      # TF_DSV41_L2PF_MB (base site budget MiB, default 12)
-L2PF_O_MB="${L2PF_O_MB:-}"                  # TF_DSV41_L2PF_O_MB (site .o MiB, 0 = base)
-L2PF_F_MB="${L2PF_F_MB:-}"                  # TF_DSV41_L2PF_F_MB (site .f MiB, 0 = base)
-L2PF_X_MB="${L2PF_X_MB:-}"                  # TF_DSV41_L2PF_X_MB (site .x MiB, 0 = base)
-L2PF_HEAD_MB="${L2PF_HEAD_MB:-}"            # TF_DSV41_L2PF_HEAD_MB (head site MiB, 0 = off)
-L2PF_PACE_GBPS="${L2PF_PACE_GBPS:-}"        # TF_DSV41_L2PF_PACE_GBPS (default 150)
+L2PF="${L2PF:-1}"                           # TF_DSV41_L2PF (0|1): table-based L2 prefetch (served env: 1; measured +1-2% C1)
+L2PF_MB="${L2PF_MB:-12}"                    # TF_DSV41_L2PF_MB (base site budget MiB, default 12)
+L2PF_O_MB="${L2PF_O_MB:-16}"                # TF_DSV41_L2PF_O_MB (site .o MiB, 0 = base)
+L2PF_F_MB="${L2PF_F_MB:-11}"                # TF_DSV41_L2PF_F_MB (site .f MiB, 0 = base)
+L2PF_X_MB="${L2PF_X_MB:-16}"                # TF_DSV41_L2PF_X_MB (site .x MiB, 0 = base)
+L2PF_HEAD_MB="${L2PF_HEAD_MB:-16}"          # TF_DSV41_L2PF_HEAD_MB (head site MiB, 0 = off)
+L2PF_PACE_GBPS="${L2PF_PACE_GBPS:-150}"     # TF_DSV41_L2PF_PACE_GBPS (default 150)
 L2PF_CHUNK_KB="${L2PF_CHUNK_KB:-}"          # TF_DSV41_L2PF_CHUNK_KB (default 32)
-L2PF_F2="${L2PF_F2:-}"                      # TF_DSV41_L2PF_F2 (1: F2 16 K-stripe early heads)
-L2PF_ENGRAM_LATE="${L2PF_ENGRAM_LATE:-}"    # TF_DSV41_L2PF_ENGRAM_LATE (1: defer an Engram layer's .x)
-DS_L2PF_MASK="${DS_L2PF_MASK:-}"            # TF_DSV41_DS_L2PF_MASK (draft pass sites bitmask, served env 15)
+L2PF_F2="${L2PF_F2:-1}"                     # TF_DSV41_L2PF_F2 (1: F2 16 K-stripe early heads)
+L2PF_ENGRAM_LATE="${L2PF_ENGRAM_LATE:-1}"   # TF_DSV41_L2PF_ENGRAM_LATE (1: defer an Engram layer's .x)
+DS_L2PF_MASK="${DS_L2PF_MASK:-15}"          # TF_DSV41_DS_L2PF_MASK (draft pass sites bitmask, served env 15)
 L2PF_ENV=""
 [ -n "$L2PF" ] && L2PF_ENV="$L2PF_ENV TF_DSV41_L2PF=$L2PF"
 [ -n "$L2PF_MB" ] && L2PF_ENV="$L2PF_ENV TF_DSV41_L2PF_MB=$L2PF_MB"
