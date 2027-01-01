@@ -4,9 +4,10 @@ Rust port of the TensorFold DeepSeek-V4.1-Flash engine (EXL3 mul1 weights, TP=2 
 DGX Spark GB10 nodes). Behavior, wire format and environment knobs follow the Zig engine
 (`ref/` holds the reference Zig sources); the crate layout is idiomatic Rust by domain.
 
-Status: runs on the two Sparks — rank 0 `serve` on 213:8889, rank 1 `follow` on 214 — answers
+Status: runs on a two-node DGX Spark GB10 cluster — rank 0 `serve`, rank 1 `follow` — answers
 OpenAI-compatible `/v1/chat/completions` (streaming and non-streaming) and passes the
-`bench-real-prefill.sh` prefill/decode benchmark.
+`bench-real-prefill.sh` prefill/decode benchmark of the
+[llm-bench](https://github.com/Grigory-Rylov/llm-bench) repo.
 
 Not in this build (refused with a named error, not a silent panic):
 world 4 / 2D split, RDMA gather rings, `TF_DS_WAVES`, neighbor RDMA.
@@ -46,18 +47,18 @@ The release binary is `target/release/tensorfold-native`.
 tensorfold-native prepare MODEL --out DATA/rank-cache --rank 0 --world 2
 tensorfold-native prepare MODEL --out DATA/rank-cache --rank 1 --world 2
 
-# rank 0 (213)
-TF_TP_MASTER=10.100.80.1 TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=0 \
+# rank 0
+TF_TP_MASTER=MASTER_HOST TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=0 \
 TF_DS_RANK_CACHE=DATA/rank-cache TF_DS_KIT=DATA/kit \
-TF_DS_ENGRAM=/home/g/.cache/dsv41-tensorfold/engram-8108c1f4-r0 TF_DS_TOKEN_MAP=MODEL/engram/dsv41_token_map.json \
+TF_DS_ENGRAM=DATA/engram-<rev>-r0 TF_DS_TOKEN_MAP=MODEL/engram/dsv41_token_map.json \
 tensorfold-native serve MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 \
   --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 \
   --parallel 4 --prompt-cache-gib 64
 
-# rank 1 (214)
-TF_TP_MASTER=10.100.80.1 TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=1 \
+# rank 1
+TF_TP_MASTER=MASTER_HOST TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=1 \
 TF_DS_RANK_CACHE=DATA/rank-cache TF_DS_KIT=DATA/kit \
-TF_DS_ENGRAM=/home/g/.cache/dsv41-tensorfold/engram-8108c1f4-r1 ... \
+TF_DS_ENGRAM=DATA/engram-<rev>-r1 ... \
 tensorfold-native follow MODEL DATA/kit --context 524288 --pool 524288 --streams 4
 ```
 
@@ -100,8 +101,12 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
   Knobs: `MODE=prefill|8k|parallel`, `GRAPHS`, `PREFETCH`, `PROMPT_CACHE_GIB`, `DSPARK_WIDTH`,
   `ROUND_ROWS`, `PROFILE`, `CONCURRENCY`, `PMAX`, `PRUNS`, `DEPTHS`, `RUNS`, `DECODE_TOKENS`,
   `PASS_ROWS`, `PASS_FROM`, `PF_DENSE`, `PF_DENSE_FP8`, `GM_V2`, `GM_V3`, `FIX_K`,
+  `X3LD_EPI`, `X3LD_EPI_PD`, `L2PF`, `L2PF_MB`, `L2PF_O_MB`, `L2PF_F_MB`, `L2PF_X_MB`,
+  `L2PF_HEAD_MB`, `L2PF_PACE_GBPS`, `L2PF_F2`, `L2PF_ENGRAM_LATE`, `DS_L2PF_MASK`,
+  `DRAFT_CHAIN`, `DRAFT_CHAIN_CUDA`, `DRAFT_GRAPHS`, `MARKOV_FULL`, `MARKOV_FP8`, `NUCLEUS`,
+  `ROUTER`, `EXPERT_TOPP`, `GATHER_BF16`, `ENGRAM_DEDUP`, `DATA_DIR`, `POOL_SIZE`,
   `WATCHDOG_SECS`, `BENCH_TIMEOUT`, `PBENCH_TIMEOUT`.
-- `scripts/RUN-ON-SPARKS.md` — how an agent that does not run on 213 drives the switch.
+- `scripts/RUN-ON-SPARKS.md` — how an agent that does not run on the engine host drives the switch.
 - `scripts/bench-8k.py` — 8k-token prefill + 512-token decode bench against `:8889`.
 - `scripts/bench-zig.sh` — the same `bench-real-prefill.sh` against Zig on :8888.
 
@@ -124,7 +129,7 @@ Zig on the same bench: 2575.1 / 2313.0 tok/s prefill at 40k / 200k, 50.8 / 61.5 
 ### After the Zig prefill ports (31.12)
 
 `TF_DSV41_PF_DENSE=fused` (+ FP8 QMMA path, K2 10/12) and the x3gm prompt MoE (v2/v3, the served
-env's `GM_V2=1`, `GM_V3=1`) are ported from the served Zig tree (`/home/g/ds41-served-src/zig`):
+env's `GM_V2=1`, `GM_V3=1`) are ported from the served Zig tree:
 
 | 40k prefill (`bench-real-prefill.sh`, RUNS=1, W=5) | tok/s | TTFT |
 |---|---|---|
@@ -142,6 +147,31 @@ env's `GM_V2=1`, `GM_V3=1`) are ported from the served Zig tree (`/home/g/ds41-s
 
 The Rust engine now beats the live Zig engine on 40k prefill (+4.2% engine, TTFT −0.13 s) and is
 within ~25% of it on C=4 decode (x3ld/x3ld_epi and the other decode features are the remaining gap).
+
+### Decode and prefill ports (01.01)
+
+| change | effect |
+|---|---|
+| `x3ld`/`x3ld_epi` decode MoE (`e451413`, `7374d32`: gu pd=1, dn pd=2) | neutral vs the Triton path (same MMA-trellis kernel family) |
+| table-based L2 prefetch (`cdd45eb`: `.o/.f/.x/head` sites, F2, X_REORDER, ENGRAM_LATE, draft-pass mask) | C=4 55.5 / 80.1; `TF_DSV41_L2PF=1` default with the served budgets (12/16/11/16/16 MiB, pace 150 GB/s) |
+| native gemv router + folded top-p prune (`91f7a43`, `TF_DSV41_EXPERT_TOPP=0.85`) | C=1 37.7 / 56.5, C=4 **57.3 / 81.2**; MoE −17.5%, round 51.9 → 45.7 ms; prune is the served default, gemv is used only when prune is on (Triton route is 2× cheaper in `m_rt` without it) |
+| DSpark draft pass (chain, full-vocab Markov FP8, nucleus) (`062a303`, `d6f77b0`) | per-pass 3.90 vs 4.02 ms; host draft stays the default (`TF_DSV41_DRAFT_CHAIN=1` opts in) |
+| `TF_DS_GRAPHS=0` default (`a0e157d`) | parity (54.8 / 77.9 vs 54.9 / 76.7) |
+| Engram n-gram dedup (`97548ba`, `TF_DSV41_ENGRAM_DEDUP=1`) | prefill +2.0–2.8% on code chunks (49152 rows → 15619–18899 unique, 61–68% saved); neutral on unique book text |
+| bf16 partial exchange (`f2d2c5b`, `TF_DSV41_GATHER_BF16=1`, opt-in, lossy) | prefill +1.1% books / +0.6% code, C=4 parallel +2.7% (86.0 vs 83.7) |
+
+Code bench (`bench-real-prefill.sh` with chunks built from this repo's own `crates/**/*.rs`
+by `make-code-chunks.py` in llm-bench; 40k tokens, quiet windows, zig vs rust):
+
+| engine | corpus | prefill tok/s | decode tok/s | TTFT | MTP |
+|---|---|---|---|---|---|
+| Rust | code | **2671.1** | **95.7** | **15.0 s** | 80.4% |
+| Zig | code | 2589.2 | 91.5 | 15.45 s | 77.8% |
+| Rust | books | **2638.9** | 55.9 (C=1) / **83.7** (C=4) | **15.0 s** | 87.8% |
+| Zig | books | 2559.3 | 52.9 | 15.43 s | 55.4% |
+
+Rust is ahead of Zig on both corpora (prefill +3–5%, decode parity or better); parallel C=4 on
+code: system 66.8 / decode 103.3 tok/s.
 
 `bench-8k.py` (7974 prompt, 512 generated, k=5): prefill 2052.7 tok/s, decode 47.8 tok/s,
 speculative rounds=295 drafted=396 accepted=217 (55%), 1.74 tokens/round.
