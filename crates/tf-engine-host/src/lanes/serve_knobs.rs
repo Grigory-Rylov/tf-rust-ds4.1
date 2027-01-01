@@ -402,6 +402,16 @@ pub fn router_group_rot<E: Env + ?Sized>(get: &E) -> Result<bool> {
     ))
 }
 
+/// TF_DSV41_ENGRAM_DEDUP (0 / 1, default 1): the prompt Engram path reads and decodes each distinct n-gram row once
+/// and expands it to the chunk's positions; 0 reads and decodes every position's row in order.
+pub fn engram_dedup<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_ENGRAM_DEDUP",
+        raw(get, "TF_DSV41_ENGRAM_DEDUP").as_deref(),
+        true,
+    ))
+}
+
 /// TF_DSV41_X3LD_EPI (unset / 1 on, 0 off, else refused): the decode MoE's expert epilogues fused into the x3ld
 /// expert streamer (`x3ld_epi.cu`). The Zig default is 0; the Rust engine defaults to the served environment's 1.
 pub fn x3ld_epi<E: Env + ?Sized>(get: &E) -> Result<bool> {

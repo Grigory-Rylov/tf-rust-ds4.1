@@ -439,6 +439,8 @@ pub struct Model<'a> {
     pub router_gemv: Option<router_gemv::Kernels<'a>>,
     pub router_mode: router_gemv::RouterMode,
     pub expert_topp: Option<f64>,
+    /// TF_DSV41_ENGRAM_DEDUP (default on): the prompt Engram path reads/decodes unique n-gram rows and expands them.
+    pub engram_dedup: bool,
     /// TF_DSV41_GATHER_BF16: the TP partial-sum exchange rounds each partial to bf16 before the all-gather and widens
     /// the gathered buffer back to fp32 (opt-in lossy; off: the bit-exact fp32 exchange).
     pub gather_bf16: bool,
@@ -562,6 +564,7 @@ impl<'a> Model<'a> {
         // TF_DSV41_ROUTER / TF_DSV41_EXPERT_TOPP decide whether the native router (and its bf16 gate) is built.
         let router_mode = serve_knobs::router(&environment::ProcessEnv)?;
         let expert_topp = serve_knobs::expert_topp(&environment::ProcessEnv)?;
+        let engram_dedup = serve_knobs::engram_dedup(&environment::ProcessEnv)?;
         let gather_bf16 = serve_knobs::gather_bf16(&environment::ProcessEnv)?;
         if gather_bf16 {
             eprintln!("gather: TF_DSV41_GATHER_BF16=1 (partial exchange rounds to bf16; lossy)");
@@ -782,6 +785,7 @@ impl<'a> Model<'a> {
             router_gemv: router_gemv.as_ref(),
             router_mode,
             expert_topp,
+            engram_dedup,
             gather_bf16,
             sms,
             ops: &ops,
@@ -826,6 +830,7 @@ impl<'a> Model<'a> {
             router_gemv: router_gemv.as_ref(),
             router_mode,
             expert_topp,
+            engram_dedup,
             gather_bf16,
             sms,
             ops: &ops,
@@ -936,6 +941,7 @@ impl<'a> Model<'a> {
                 sp.rank as usize,
                 sp.world as usize,
                 CHUNK_ROWS,
+                engram_dedup,
             )?;
             if o.engram_aio {
                 host.aio = Some(Box::new(Aio::init(1024 * ((o.round_rows + 15) / 16))?));
@@ -993,6 +999,7 @@ impl<'a> Model<'a> {
             router_gemv,
             router_mode,
             expert_topp,
+            engram_dedup,
             gather_bf16,
             sms,
             ops,
@@ -1085,6 +1092,7 @@ impl<'a> Model<'a> {
             router_gemv: self.router_gemv.as_ref(),
             router_mode: self.router_mode,
             expert_topp: self.expert_topp,
+            engram_dedup: self.engram_dedup,
             gather_bf16: self.gather_bf16,
             sms: self.sms,
             ops: &self.ops,
