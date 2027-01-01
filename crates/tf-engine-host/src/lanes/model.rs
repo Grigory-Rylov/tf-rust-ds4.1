@@ -1614,9 +1614,6 @@ impl<'a> Model<'a> {
             self.t_enqueue = self.now().wrapping_sub(t0);
             self.synchronize()?;
             self.t_forward = self.now().wrapping_sub(t0);
-            if let Some(t) = self.timer.as_mut() {
-                t.finish()?;
-            }
             if self.rd.clk != 0 {
                 let mut h = [0u64; 1 + 2 * round::MAX_CLOCKS];
                 self.d.check(
@@ -1638,6 +1635,10 @@ impl<'a> Model<'a> {
                 }
                 self.clk_rounds = self.clk_rounds.wrapping_add(1);
             }
+        }
+        if let Some(t) = self.timer.as_mut() {
+            // the timer's last event synchronizes the stream: its elapsed times are readable after it
+            t.finish()?;
         }
         let t1 = self.now();
         if let Some(items) = items {
