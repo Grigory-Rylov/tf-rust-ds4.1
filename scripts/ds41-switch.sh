@@ -45,7 +45,7 @@ if [ -z "${NCCL_IB_GID_INDEX:-}" ]; then
 fi
 say "NCCL_IB_GID_INDEX=$NCCL_IB_GID_INDEX"
 NCCL_ENV="NCCL_SOCKET_IFNAME=enp1s0f0np0 NCCL_IB_HCA=rocep1s0f0,roceP2p1s0f0 NCCL_IB_GID_INDEX=$NCCL_IB_GID_INDEX NCCL_PROTO=$PROTO $ALGO_ENV NCCL_MAX_NCHANNELS=4 NCCL_BUFFSIZE=2097152 NCCL_CUMEM_ENABLE=0 NCCL_CUMEM_HOST_ENABLE=0"
-GRAPHS="${GRAPHS:-1}"            # TF_DS_GRAPHS (piecewise stretches cut before each Engram layer)
+GRAPHS="${GRAPHS:-0}"            # TF_DS_GRAPHS (piecewise stretches cut before each Engram layer); eager measured at parity (54.8/77.9 vs 54.9/76.7), so 0
 PREFETCH="${PREFETCH:-1}"        # TF_DS_L2_PREFETCH (paced L2 prefetch on its own stream)
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-64}"  # like zig (--prompt-cache-gib 64)
 DSPARK_WIDTH="${DSPARK_WIDTH:-0}"           # TF_DSV41_DSPARK_WIDTH: 0 = default 3, 1..=5 overrides
