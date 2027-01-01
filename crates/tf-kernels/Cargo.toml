@@ -2,7 +2,7 @@
 name = "tf-kernels"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 description = "CUDA kernel fatbins of the DeepSeek-V4.1 engine, built with nvcc as the Zig build does"
 
 [build-dependencies]

@@ -835,6 +835,7 @@ fn usage() {
          \x20 [--round-rows N] [--pool N] [--device N]\n\
          \x20 tensorfold-native prepare MODEL --out DIR [--rank R] [--world W] [--parity]\n\
          \x20 [--no-dspark] [--kit SRC_KIT] [--rope-bin FILE] [--context N] [--rope-rows N]\n\
+         \x20 tensorfold-native pack-engram MODEL --out DIR [--rank R] [--world W] [--chunk N]\n\
          \x20 tensorfold-native --version"
     );
 }
@@ -1062,6 +1063,80 @@ fn run_prepare(args: PrepareArgs) -> Result<(), String> {
             kit.rope_half,
             kit.vision,
             kit.grammar
+        );
+    }
+    Ok(())
+}
+
+/// `pack-engram MODEL --out DIR [--rank R] [--world W] [--chunk N]`: packs the release's FP8 Engram tables
+/// (the base model's shards 47-48) into this rank's `engram-l<layer>-r<rank>of<world>.bin` shards.
+struct PackEngramArgs {
+    model: String,
+    out: String,
+    rank: u32,
+    world: u32,
+    chunk: u64,
+}
+
+fn parse_pack_engram_args(args: &[String]) -> Result<PackEngramArgs, String> {
+    let mut positional: Vec<String> = Vec::new();
+    let mut out: Option<String> = None;
+    let mut rank = 0u32;
+    let mut world = 2u32;
+    let mut chunk = tf_engine_host::engram_pack::DEFAULT_CHUNK;
+    let mut i = 0;
+    let next = |i: &mut usize, args: &[String], flag: &str| -> Result<String, String> {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| format!("{flag} needs a value"))
+    };
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--out" => out = Some(next(&mut i, args, flag)?),
+            "--rank" => rank = next(&mut i, args, flag)?.parse().map_err(|_| "bad --rank")?,
+            "--world" => world = next(&mut i, args, flag)?.parse().map_err(|_| "bad --world")?,
+            "--chunk" => chunk = next(&mut i, args, flag)?.parse().map_err(|_| "bad --chunk")?,
+            "-h" | "--help" => {
+                usage();
+                std::process::exit(0);
+            }
+            other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
+            _ => positional.push(flag.to_string()),
+        }
+        i += 1;
+    }
+    let model = positional
+        .into_iter()
+        .next()
+        .ok_or_else(|| "pack-engram: MODEL required".to_string())?;
+    let out = out.ok_or_else(|| "pack-engram: --out DIR required".to_string())?;
+    Ok(PackEngramArgs {
+        model,
+        out,
+        rank,
+        world,
+        chunk,
+    })
+}
+
+fn run_pack_engram(args: PackEngramArgs) -> Result<(), String> {
+    let cfg = tf_config::Config::read(&args.model).map_err(|e| e.to_string())?;
+    let pack = tf_engine_host::pack::Pack::open(&args.model).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out))?;
+    for &layer in &cfg.engram_layers {
+        let span = tf_engine_host::engram_tables::rank_rows(&cfg, layer, args.rank, args.world)
+            .map_err(|e| format!("layer {layer}: {e}"))?;
+        let rows = tf_engine_host::engram_pack::pack(&pack, &args.out, layer, span, args.chunk, None)
+            .map_err(|e| format!("layer {layer}: {e}"))?;
+        println!(
+            "{{\"layer\": {}, \"shard\": \"{}\", \"rows\": {}, \"rank\": {}, \"world\": {}}}",
+            layer,
+            json_escape(&tf_engine_host::engram_pack::shard_name(layer, span)),
+            rows,
+            args.rank,
+            args.world
         );
     }
     Ok(())
@@ -1563,6 +1638,20 @@ fn main() {
                 }
             };
             if let Err(e) = run_prepare(parsed) {
+                eprintln!("tensorfold-native: {e}");
+                std::process::exit(1);
+            }
+        }
+        "pack-engram" => {
+            let parsed = match parse_pack_engram_args(&args[1..]) {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("tensorfold-native: {e}");
+                    usage();
+                    std::process::exit(2);
+                }
+            };
+            if let Err(e) = run_pack_engram(parsed) {
                 eprintln!("tensorfold-native: {e}");
                 std::process::exit(1);
             }

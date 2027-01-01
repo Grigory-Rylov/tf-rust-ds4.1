@@ -2,7 +2,7 @@
 name = "tf-engine-host"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 description = "Rust port of TensorFold DeepSeek-V4.1 pure engine-host helpers (startup line, prepared JSON bounds, row table, environment registry, served knobs, Engram table spans)"
 
 [dependencies]

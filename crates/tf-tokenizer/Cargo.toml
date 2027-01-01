@@ -2,7 +2,7 @@
 name = "tf-tokenizer"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 description = "Rust port of TensorFold's DeepSeek-V4.1 tokenizer (Zig: core/tokenizer + families/deepseek_v41/serve/tokenizer.zig)"
 
 [dependencies]

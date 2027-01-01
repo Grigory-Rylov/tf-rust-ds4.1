@@ -2,7 +2,7 @@
 name = "tf-engram"
 version = "0.1.0"
 edition = "2021"
-license = "Apache-2.0"
+license = "MIT"
 description = "Rust port of TensorFold DeepSeek-V4.1 Engram host core (hash, layout, sharding, row quantization)"
 
 [dependencies]

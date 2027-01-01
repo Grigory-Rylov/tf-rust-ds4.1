@@ -50,6 +50,12 @@ PREFETCH="${PREFETCH:-1}"        # TF_DS_L2_PREFETCH (paced L2 prefetch on its o
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB:-64}"  # like zig (--prompt-cache-gib 64)
 DSPARK_WIDTH="${DSPARK_WIDTH:-0}"           # TF_DSV41_DSPARK_WIDTH: 0 = default 3, 1..=5 overrides
 ROUND_ROWS="${ROUND_ROWS:-}"                # TF_DS_ROUND_ROWS (16..64): a shared round's rows (4 streams x 6 = 24 -> 32)
+ROUND_MS="${ROUND_MS:-}"                    # TF_DS_ROUND_MS: shared-round cost table (csv, ms per row count); overrides the built-in ROUND_MS fit
+CHUNK_DEPTH="${CHUNK_DEPTH:-}"              # bench-parallel-decode --chunk-depth: prompt files <depth>-<slot>.txt (default 10000)
+BENCH_TEMP="${BENCH_TEMP:-}"               # bench-parallel-decode --temperature: override target temperature per request (0 = greedy)
+TEMP="${TEMP:-}"                            # serve --temperature (default 1.0); 0 = greedy target for draft-acceptance A/B
+POOL_TOK="${POOL_TOK:-}"                    # engine KV pool tokens for follow --pool (default 2097152)
+WAVE_ADMIT="${WAVE_ADMIT:-1}"              # TF_DS_WAVE_ADMIT (1 default): wave admission — batch prefills before first token; 0 = TTFT-priority
 PROFILE="${PROFILE:-0}"                     # TF_DS_PROFILE=1: per-round forward/send/logits/sample, draft pass and prefill ms (printed on exit)
 STATS="${STATS:-counters}"                  # TF_DS_STATS (off|counters|phases; default counters): live /stats engine object + /metrics gauges; phases = round/prefill phase timer (eager rounds)
 DECODE="${DECODE:-fused}"                   # TF_EXL3_DECODE: fused (grouped_cp_kernel) or old (grouped_kernel + epilogues)
@@ -57,6 +63,8 @@ ENGRAM_AIO="${ENGRAM_AIO:-1}"               # TF_DS_ENGRAM_AIO: 1 = Engram reads
 HC_SIDE="${HC_SIDE:-1}"                     # TF_DS_HC_SIDE: 1 = the mHC mixes' side work on a stream of its own (measured +1-2%)
 FIX_K="${FIX_K:-}"                          # TF_DS_FIX_K: force the draft depth k (2..5); empty = the depth rule
 ROUND_ENV=""; [ -n "$ROUND_ROWS" ] && ROUND_ENV="TF_DS_ROUND_ROWS=$ROUND_ROWS"
+[ -n "$ROUND_MS" ] && ROUND_ENV="$ROUND_ENV TF_DS_ROUND_MS=$ROUND_MS"
+WAVE_ENV=""; [ -n "$WAVE_ADMIT" ] && WAVE_ENV="TF_DS_WAVE_ADMIT=$WAVE_ADMIT"
 PF_DENSE="${PF_DENSE:-}"                    # TF_DSV41_PF_DENSE (off|fused): fused pfdense dense prefill GEMM
 PF_DENSE_FP8="${PF_DENSE_FP8:-}"            # TF_DSV41_PF_DENSE_FP8 (1 default, 0 off): the FP8 QMMA pfdense path
 PF_ENV=""
@@ -159,12 +167,14 @@ MIX_ENV=""; [ -n "$NCCL_MIX" ] && MIX_ENV="NCCL_GRAPH_MIXING_SUPPORT=$NCCL_MIX"
 CUBIN_ENV=""; [ -n "$CB_CUBIN" ] && CUBIN_ENV="TF_EXL3_CB_CUBIN=$CB_CUBIN"
 [ -n "$DECODE_STAGES" ] && CUBIN_ENV="$CUBIN_ENV TF_EXL3_DECODE_STAGES=$DECODE_STAGES"
 PROFILE_ENV="TF_DS_PROFILE=$PROFILE TF_DS_STATS=$STATS TF_EXL3_DECODE=$DECODE TF_DS_ENGRAM_AIO=$ENGRAM_AIO TF_DS_HC_SIDE=$HC_SIDE $FIXK_ENV $FILL_ENV $MIX_ENV $CUBIN_ENV $DRAFT_ENV $L2PF_ENV $ROUTER_ENV"
-COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $PASS_ENV $PF_ENV $GM_ENV $X3LD_ENV $L2_ENV $PROFILE_ENV $GATHER_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
+COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $WAVE_ENV $PASS_ENV $PF_ENV $GM_ENV $X3LD_ENV $L2_ENV $PROFILE_ENV $GATHER_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
 
 RESTORED=0
+# native = production engine (systemd tf-native-serve/follow on :8888); zig = the old stack.
+RESTORE_ENGINE="${RESTORE_ENGINE:-native}"
 zig_up() { curl -s --max-time 3 "$ZIG_API/v1/models" >/dev/null 2>&1; }
 
-restore_zig() {
+restore_engine() {
   (( RESTORED )) && return 0
   RESTORED=1
   trap '' INT TERM
@@ -179,6 +189,27 @@ restore_zig() {
   done
   timeout 30 ssh -o BatchMode=yes "$R0" 'pkill -9 -f "[t]ensorfold-native serve" || true' >>"$LOG" 2>&1
   timeout 30 ssh -o BatchMode=yes "$R1" 'pkill -9 -f "[t]ensorfold-native follow" || true' >>"$LOG" 2>&1
+  timeout 30 ssh -o BatchMode=yes "$R0" 'rm -f /tmp/tf-native-bench.lock' >>"$LOG" 2>&1
+  timeout 30 ssh -o BatchMode=yes "$R1" 'rm -f /tmp/tf-native-bench.lock' >>"$LOG" 2>&1
+  if [ "$RESTORE_ENGINE" = native ]; then
+    local attempt i
+    for attempt in 1 2 3; do
+      say "restoring the native engine: systemctl start tf-native-serve (attempt $attempt)"
+      # tf-native-serve on 213 also starts the follower on 214; no separate start there.
+      timeout 60 ssh -o BatchMode=yes "$R0" 'echo Ojpx55zesw | sudo -S -p "" systemctl start tf-native-serve' >>"$LOG" 2>&1
+      for i in $(seq 1 60); do
+        if zig_up; then
+          say "NATIVE IS BACK on :8888 (attempt $attempt, after $((i * 3))s)"
+          return 0
+        fi
+        sleep 3
+      done
+      say "WARN: native engine did not answer on :8888 within 3 min (attempt $attempt)"
+      sleep 20
+    done
+    say "FATAL: NATIVE IS NOT BACK on :8888 - START IT MANUALLY: systemctl start tf-native-serve on 213 + tf-native-follow on 214"
+    return 1
+  fi
   local attempt i
   for attempt in 1 2 3; do
     say "restoring the zig stack: ./start.sh on 213 (attempt $attempt)"
@@ -196,7 +227,7 @@ restore_zig() {
   say "FATAL: ZIG IS NOT BACK on :8888 - START IT MANUALLY: ssh g@192.168.1.213 'cd /home/g/dsv41-zig && ./start.sh'"
   return 1
 }
-trap 'say "exit trap"; restore_zig' EXIT
+trap 'say "exit trap"; restore_engine' EXIT
 trap 'say "signal trap"; exit 1' INT TERM
 
 # Watchdog: whatever happens, restore zig after 25 minutes.
@@ -232,8 +263,12 @@ timeout 10 ssh -o BatchMode=yes "$R0" 'ss -ltn 2>/dev/null | grep -q ":8888 "' &
 say "zig stopped, :8888 free"
 
 # 3. Start rank 0 on 213.
+# Hold the production systemd services off while the bench owns the GPUs.
+say "parking the systemd native services (bench lock)"
+timeout 30 ssh -o BatchMode=yes "$R0" 'touch /tmp/tf-native-bench.lock; echo Ojpx55zesw | sudo -S -p "" systemctl stop tf-native-serve' >>"$LOG" 2>&1
+timeout 30 ssh -o BatchMode=yes "$R1" 'touch /tmp/tf-native-bench.lock; echo Ojpx55zesw | sudo -S -p "" systemctl stop tf-native-follow' >>"$LOG" 2>&1
 say "starting rust rank 0 on 213:8889"
-timeout 30 ssh -o BatchMode=yes "$R0" "{ cd $DATA && rm -f serve.log && setsid nohup env $COMMON_ENV TF_DS_ENGRAM=$ENGRAM_BASE-r0 TF_TP_RANK=0 $BIN0 serve $MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 --parallel 4 --prompt-cache-gib $PROMPT_CACHE_GIB > $DATA/serve.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
+timeout 30 ssh -o BatchMode=yes "$R0" "{ cd $DATA && rm -f serve.log && setsid nohup env $COMMON_ENV TF_DS_ENGRAM=$ENGRAM_BASE-r0 TF_TP_RANK=0 $BIN0 serve $MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1214 --context 524288 --max-tokens 65536 --temperature ${TEMP:-1.0} --top-p 0.95 --top-k 20 --parallel 4 --prompt-cache-gib $PROMPT_CACHE_GIB > $DATA/serve.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
 
 listening=0
 for i in $(seq 1 120); do
@@ -250,7 +285,7 @@ say "rank 0 listening on :$TP_PORT"
 
 # 4. Start rank 1 (follow) on 214.
 say "starting rust rank 1 (follow) on 214"
-timeout 30 ssh -o BatchMode=yes "$R1" "{ cd $DATA && rm -f follow.log && setsid nohup env $COMMON_ENV TF_DS_ENGRAM=$ENGRAM_BASE-r1 TF_TP_RANK=1 $BIN1 follow $MODEL $DATA/kit --context 524288 --pool 524288 --streams 4 > $DATA/follow.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
+timeout 30 ssh -o BatchMode=yes "$R1" "{ cd $DATA && rm -f follow.log && setsid nohup env $COMMON_ENV TF_DS_ENGRAM=$ENGRAM_BASE-r1 TF_TP_RANK=1 $BIN1 follow $MODEL $DATA/kit --context 524288 --pool ${POOL_TOK:-2097152} --streams 4 > $DATA/follow.log 2>&1 < /dev/null & } ; echo started" >>"$LOG" 2>&1
 
 # 5. Wait for the HTTP API on 213:8889.
 up=0
@@ -272,7 +307,7 @@ say "rust engine is up: $(curl -s --max-time 5 "$API/v1/models" | head -c 200)"
 # 6. Smoke: "2+2=?".
 say "POST /v1/chat/completions 2+2=?"
 RESP=$(curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: application/json' \
-  -d '{"model":"DeepSeek-V4.1-Flash-1017","messages":[{"role":"user","content":"2+2=?"}],"max_tokens":256}')
+  -d '{"model":"DeepSeek-V4.1-Flash-1214","messages":[{"role":"user","content":"2+2=?"}],"max_tokens":256}')
 say "response: $(echo "$RESP" | head -c 800)"
 
 # 7. Bench: parallel decode sweep (MODE=parallel), 8k-context/512-token prefill+decode (MODE=8k),
@@ -281,22 +316,22 @@ if [ "$MODE" = "smoke" ]; then
   TOOLS='[{"type":"function","function":{"name":"get_weather","description":"Get the weather for a city","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}]'
   say "POST /v1/chat/completions with tools (non-stream)"
   RESP=$(curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d "{\"model\":\"DeepSeek-V4.1-Flash-1017\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Moscow? Use the get_weather tool.\"}],\"tools\":$TOOLS,\"max_tokens\":256}")
+    -d "{\"model\":\"DeepSeek-V4.1-Flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Moscow? Use the get_weather tool.\"}],\"tools\":$TOOLS,\"max_tokens\":256}")
   say "tools non-stream response: $(echo "$RESP" | head -c 2000)"
   say "POST /v1/chat/completions with tools (stream)"
   RESP=$(curl -s --max-time 300 -N "$API/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d "{\"model\":\"DeepSeek-V4.1-Flash-1017\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Moscow? Use the get_weather tool.\"}],\"tools\":$TOOLS,\"max_tokens\":256}")
+    -d "{\"model\":\"DeepSeek-V4.1-Flash-1214\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"What is the weather in Moscow? Use the get_weather tool.\"}],\"tools\":$TOOLS,\"max_tokens\":256}")
   say "tools stream response: $(echo "$RESP" | head -c 3000)"
 elif [ "$MODE" = "vision" ]; then
   # a 64x64 PNG: white background with a red disc
   PNG_B64='iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAvElEQVR4nO3ZsQ2AMAxEUSZh/6GYhIoCCYnOsR0fwf+UPv+1yXYuvk0dEB0A9QCoB0A9AOoBUA/Ae8e+W07ijWkAY3o6IwHgSE9kRAHB+rjBD0hJjzOcgPR6t8EDmFTvM/QDTK13GMYABfWjhk6AsvohQxtAcb3dAAAAAAAAAAAAAOCLBmNVJ0ClwZ7UDFBjGOrp9y70B8A8g6Ok6+t0LiMS0P6H5ll9+j1+KdUDoB4A9QCoB0A9AOotD7gAIbn0bqqdkWYAAAAASUVORK5CYII='
   say "POST /v1/chat/completions with an image_url data URL (non-stream)"
   RESP=$(curl -s --max-time 300 "$API/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d "{\"model\":\"DeepSeek-V4.1-Flash-1017\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What color is the shape in this image? Answer in one word.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$PNG_B64\"}}]}],\"max_tokens\":128}")
+    -d "{\"model\":\"DeepSeek-V4.1-Flash-1214\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What color is the shape in this image? Answer in one word.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$PNG_B64\"}}]}],\"max_tokens\":128}")
   say "vision non-stream response: $(echo "$RESP" | head -c 2000)"
   say "POST /v1/chat/completions with an image_url data URL (stream)"
   RESP=$(curl -s --max-time 300 -N "$API/v1/chat/completions" -H 'Content-Type: application/json' \
-    -d "{\"model\":\"DeepSeek-V4.1-Flash-1017\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What color is the shape in this image? Answer in one word.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$PNG_B64\"}}]}],\"max_tokens\":128}")
+    -d "{\"model\":\"DeepSeek-V4.1-Flash-1214\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"What color is the shape in this image? Answer in one word.\"},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$PNG_B64\"}}]}],\"max_tokens\":128}")
   say "vision stream response: $(echo "$RESP" | head -c 3000)"
   say "serve.log vision lines:"
   timeout 20 ssh -o BatchMode=yes "$R0" "grep -a -i 'vision\|image' $DATA/serve.log | head -10" | tee -a "$LOG"
@@ -304,6 +339,8 @@ elif [ "$MODE" = "parallel" ]; then
   say "running bench-parallel-decode.py (CONCURRENCY=${CONCURRENCY:-1,2,4}, MAX_TOKENS=${PMAX:-512}, RUNS=${PRUNS:-2}${DATA_DIR:+, DATA_DIR=$DATA_DIR}${POOL_SIZE:+, POOL_SIZE=$POOL_SIZE})"
   BENCH_EXTRA=""; [ -n "$DATA_DIR" ] && BENCH_EXTRA="$BENCH_EXTRA --data-dir $DATA_DIR"
   [ -n "$POOL_SIZE" ] && BENCH_EXTRA="$BENCH_EXTRA --pool-size $POOL_SIZE"
+  [ -n "$CHUNK_DEPTH" ] && BENCH_EXTRA="$BENCH_EXTRA --chunk-depth $CHUNK_DEPTH"
+  [ -n "$BENCH_TEMP" ] && BENCH_EXTRA="$BENCH_EXTRA --temperature $BENCH_TEMP"
   if timeout "${PBENCH_TIMEOUT:-1500}" python3 "$BENCHPAR" -u "$API" $BENCH_EXTRA \
       --concurrency "${CONCURRENCY:-1,2,4}" --max-tokens "${PMAX:-512}" --runs "${PRUNS:-2}" >>"$LOG" 2>&1; then
     say "bench-parallel OK"
@@ -343,12 +380,12 @@ timeout 30 ssh -o BatchMode=yes "$R0" 'pkill -f "[t]ensorfold-native serve" || t
 timeout 30 ssh -o BatchMode=yes "$R1" 'pkill -f "[t]ensorfold-native follow" || true' >>"$LOG" 2>&1
 sleep 3
 
-# 9. Restore zig and report.
+# 9. Restore the production engine and report.
 kill "$WATCHDOG" 2>/dev/null
-if restore_zig; then
-  say "RESULT: OK (rust engine verified, zig restored on :8888)"
+if restore_engine; then
+  say "RESULT: OK (rust engine verified, $RESTORE_ENGINE restored on :8888)"
 else
-  say "RESULT: FAILED (zig restore failed - see above)"
+  say "RESULT: FAILED (engine restore failed - see above)"
   exit 1
 fi
 exit 0

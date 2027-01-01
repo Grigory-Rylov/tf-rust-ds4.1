@@ -2,7 +2,7 @@
 
 Rust port of the TensorFold DeepSeek-V4.1-Flash engine (EXL3 mul1 weights, TP=2 on two
 DGX Spark GB10 nodes). Behavior, wire format and environment knobs follow the Zig engine
-(`ref/` holds the reference Zig sources); the crate layout is idiomatic Rust by domain.
+(`ref/` holds the reference Zig sources).
 
 Status: runs on a two-node DGX Spark GB10 cluster — rank 0 `serve`, rank 1 `follow` — answers
 OpenAI-compatible `/v1/chat/completions` (streaming and non-streaming) and passes the
@@ -12,26 +12,42 @@ OpenAI-compatible `/v1/chat/completions` (streaming and non-streaming) and passe
 Not in this build (refused with a named error, not a silent panic):
 world 4 / 2D split, RDMA gather rings, `TF_DS_WAVES`, neighbor RDMA.
 
-## Workspace
+## Speed
 
-| crate | role |
-|---|---|
-| `tf-config` | checkpoint `config.json` → `Config`; `EngineConfig` (defaults, validation, env overrides) |
-| `tf-engine-host` | model host: weights, CUDA drivers/kernels, lanes (round loop, prompt, draft, vision), prepare |
-| `tf-lanes` | lane engine host core: streams, drafting, prompt cache, grammar, recall |
-| `tf-lane-host` | lane core served to HTTP threads (engine API) |
-| `tf-server` | HTTP/1.1 transport, OpenAI routes, SSE streaming, metrics |
-| `tf-template` | chat encoding (DeepSeek-V4.1 messages → prompt text) |
-| `tf-tokenizer` | tokenizer |
-| `tf-sampling` | keyed host sampler |
-| `tf-tools` | reply parser: reasoning/content split and DSML tool calls (whole and streamed) |
-| `tf-json` | Python-compatible JSON (ordered objects, big ints, WTF-8) |
-| `tf-safetensors` | safetensors header index |
-| `tf-engram` | Engram host core |
-| `tf-kernels` | CUDA fatbins built by `build.rs` (nvcc) and embedded |
-| `tf-native` | the binary: `prepare`, `serve`, `follow` |
+`bench-parallel-decode.py` (40k/200k prompt, 512 generated, PRUNS=2, wave admission on,
+pool 2M tokens, 64 GiB prompt cache), Rust vs Zig on the same bench:
 
-## Build and test
+| workload | Rust | Zig |
+|---|---|---|
+| 40k C=4: system / decode / ITL p50 / TTFT p50 | **25.7 / 111.1 / 36.1 ms / 60.7 s** | 9.9 / 74.0 / 59.1 ms / 182 s |
+| 40k C=4 PRUNS=1 | 25.7 / 111.1 / 36.1 ms / 60.7 s | 17.7 / 114.4 / 39.3 ms / 60.1 s |
+| 200k C=4: system / decode / ITL p50 / TTFT p50 | **6.1 / 186.6 / 23.3 ms / 325 s** | 5.2 / 110.0 / 39.1 ms / 376 s |
+| 200k C=2 | **6.0 / 86.4 / 24.5 ms / 157 s** | 4.5 / 57.6 / 38.7 ms / 180 s |
+| 40k C=1 | 20.1 / 49.6 / 20.1 ms / 15.1 s | — |
+
+Pure decode (no prefill interference): Rust ~34 ms/token, Zig ~42 ms/token — the Rust decode
+round does not grow with context (40k: 47.3 ms/round, 200k: 40.3 ms/round; MoE is 57% of the
+round). The bench ITL gap without wave admission was prefill interference: Rust admitted
+requests early and their blocking prompt passes stalled the decode rounds; `TF_DS_WAVE_ADMIT=1`
+admits a batch only while the engine is idle and delivers its first tokens after its prefills.
+
+`bench-real-prefill.sh` (40k prefill, cold, graphs + L2 prefetch + 64 GiB prompt cache):
+
+| engine | prefill tok/s | TTFT |
+|---|---|---|
+| Rust | **2638.1** | **15.04 s** |
+| Zig | 2531 engine / 2611.5 client | 15.17 s |
+
+Code bench (40k tokens from this repo's own `crates/**/*.rs`):
+
+| engine | corpus | prefill tok/s | decode tok/s | TTFT | MTP |
+|---|---|---|---|---|---|
+| Rust | code | **2671.1** | **95.7** | **15.0 s** | 80.4% |
+| Zig | code | 2589.2 | 91.5 | 15.45 s | 77.8% |
+| Rust | books | **2638.9** | 55.9 (C=1) / **83.7** (C=4) | **15.0 s** | 87.8% |
+| Zig | books | 2559.3 | 52.9 | 15.43 s | 55.4% |
+
+## Quick start
 
 ```bash
 cargo build --release --offline          # vendored crates
@@ -40,30 +56,35 @@ cargo test --workspace --offline         # ~1000 tests
 
 The release binary is `target/release/tensorfold-native`.
 
-## Run
+1. Download the weights (see [Weights](#weights)).
+2. Prepare the rank cache, the kernel kit and the Engram shards (see [Weights](#weights)).
+3. Run rank 0 (`serve`) and rank 1 (`follow`):
 
 ```bash
-# rank cache (+ optional kernel kit from the Zig kit directory)
-tensorfold-native prepare MODEL --out DATA/rank-cache --rank 0 --world 2
-tensorfold-native prepare MODEL --out DATA/rank-cache --rank 1 --world 2
-
 # rank 0
 TF_TP_MASTER=MASTER_HOST TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=0 \
 TF_DS_RANK_CACHE=DATA/rank-cache TF_DS_KIT=DATA/kit \
-TF_DS_ENGRAM=DATA/engram-<rev>-r0 TF_DS_TOKEN_MAP=MODEL/engram/dsv41_token_map.json \
-tensorfold-native serve MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1017 \
+TF_DS_ENGRAM=DATA/engram-r0 TF_DS_TOKEN_MAP=MODEL/engram/dsv41_token_map.json \
+TF_DS_WAVE_ADMIT=1 \
+tensorfold-native serve MODEL --host 0.0.0.0 --port 8889 --name DeepSeek-V4.1-Flash-1214 \
   --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 \
   --parallel 4 --prompt-cache-gib 64
 
 # rank 1
 TF_TP_MASTER=MASTER_HOST TF_TP_PORT=29571 TF_TP_WORLD=2 TF_TP_RANK=1 \
 TF_DS_RANK_CACHE=DATA/rank-cache TF_DS_KIT=DATA/kit \
-TF_DS_ENGRAM=DATA/engram-<rev>-r1 ... \
-tensorfold-native follow MODEL DATA/kit --context 524288 --pool 524288 --streams 4
+TF_DS_ENGRAM=DATA/engram-r1 \
+tensorfold-native follow MODEL DATA/kit --context 524288 --pool 2097152 --streams 4
 ```
 
 NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 `NCCL_SOCKET_IFNAME`, `NCCL_IB_HCA`, `NCCL_IB_GID_INDEX`, `NCCL_PROTO`, ... for RoCE.
+
+`scripts/ds41-switch.sh` does the whole switch on the Sparks: stops Zig on :8888, starts the
+Rust engine on :8889, runs the smoke test and the bench, stops Rust and **always** restores Zig
+(EXIT/INT/TERM trap, watchdog, waits for the Rust process to exit and SIGKILLs it, 3 start
+attempts). `scripts/RUN-ON-SPARKS.md` — how an agent that does not run on the engine host drives
+the switch.
 
 ### `serve` flags
 
@@ -72,30 +93,66 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 `--no-drafts`, `--parallel N` (1..32), `--keep-warm SECONDS`, `--prompt-cache-gib G`,
 `--device N`.
 
-### Environment (`EngineConfig`)
+## Weights
 
-| variable | default | meaning |
+The engine serves the EXL3 (`mul1`, 2.9 bpw) quantization of DeepSeek-V4.1-Flash-1214:
+
+| what | Hugging Face repo | notes |
 |---|---|---|
-| `TF_TP_WORLD` | 2 | only 2 is supported |
-| `TF_TP_RANK` | 0 | 0 = serve, 1 = follow |
-| `TF_TP_MASTER`, `TF_TP_PORT` | — | link bootstrap |
-| `TF_DS_RANK_CACHE`, `TF_DS_KIT` | — | prepared rank cache and kernel kit |
-| `TF_DS_ENGRAM`, `TF_DS_TOKEN_MAP` | — | Engram tables and token map. `TF_DS_ENGRAM` names the packed per-rank directory of this rank (`engram-<rev>-r<rank>` with `engram-l<layer>-r<rank>of<world>.bin`, the same shards Zig reads; one 264-byte record per row — 256 FP8 values then 8 E8M0 scales, rows `[lo, hi)` of the table). A directory with only the release `*.safetensors` still works (the old two-pread path). |
-| `TF_DS_GRAPHS` | 1 | rounds' stretches as CUDA graphs (`=0` off) |
-| `TF_DS_L2_PREFETCH` | 1 | paced L2 prefetch on its own stream (`=0` off) |
-| `TF_DS_HC_SIDE` | 1 | mHC side stream (measured +1-2%; `0` disables) |
-| `TF_DS_ENGRAM_AIO` | 1 | Engram reads by Linux AIO (measured +2-4%; `0` disables) |
-| `TF_DS_ROUND_ROWS`, `TF_DS_STREAMS`, `TF_DS_WINDOW` | 16, 4, — | round/stream/pool sizing |
-| `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
-| `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = default width 3 (capped at the checkpoint's `dspark_block_size`); 1..=dspark_block overrides |
-| `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit; 2 = also the per-phase round/prefill timers (CUDA events, eager rounds: graphs off) |
-| `TF_DS_STATS` | counters | Live analytics for `/stats` and `/metrics`: `counters` (rounds, rows, draft passes/streams, prefills), `phases` (also the round/prefill CUDA-event phase timer, eager rounds: graphs off), `off` (the engine object is empty) |
-| `TENSORFOLD_DASHBOARD` | 1 | `0`/`false`/`off` hides `/stats` (404); it is on by default |
-| `TF_EXL3_DECODE` | fused | `fused` = routed()'s fused decode (decode_prep + grouped_cp_kernel x2, PDL); `old` = the six-launch path (group, rot_in, grouped_kernel gate/up, gateup_epilogue, grouped_kernel down, down_combine) — same bits, measured slower (see Measurements) |
+| EXL3 checkpoint | [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw) | the served weights (EXL3 1.7.1, `mul1` codebook, 2.92 bpw) |
+| EXL3 checkpoint (derisked) | [`Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw`](https://huggingface.co/Mia-AiLab/DeepSeek-V4.1-Flash-1214-DERISKED-EXL3-v3-2.9bpw) | isolated caches variant |
+| Engram tables (shards 47–48) | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | unquantized FP8 Engram embeddings, kept external (~189 GiB) |
 
-`TF_DS_GRAPHS`, `TF_DS_L2_PREFETCH`, `TF_DS_HC_SIDE` and `TF_DS_ENGRAM_AIO` are on by default.
+### Download
 
-### Live analytics (`/stats`, `/metrics`)
+```bash
+pip install -U huggingface_hub
+
+# the EXL3 checkpoint
+hf download Mia-AiLab/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw \
+  --local-dir ~/models/hf/DeepSeek-V4.1-Flash-1214-EXL3-v3-2.9bpw
+
+# Engram shards 47 and 48 of the base model (the EXL3 checkpoint skips them)
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --include model-00047-of-00048.safetensors \
+  --include model-00048-of-00048.safetensors \
+  --include model.safetensors.index.json --include config.json \
+  --local-dir ~/models/hf/DeepSeek-V4.1-Flash-1214
+```
+
+### Prepare
+
+1. **Rank cache** (per rank, `TFDSRK01`): the checkpoint's weights split for this rank of the
+   world.
+
+```bash
+tensorfold-native prepare MODEL --out DATA/rank-cache --rank 0 --world 2
+tensorfold-native prepare MODEL --out DATA/rank-cache --rank 1 --world 2
+```
+
+2. **Kernel kit** (cubins, `aot/`, rope tables, vision, grammar) built from the Zig kit
+   directory:
+
+```bash
+tensorfold-native prepare MODEL --out DATA --rank 0 --world 2 --kit SRC_KIT
+```
+
+3. **Engram shards** (per rank, `engram-l<layer>-r<rank>of<world>.bin`, one 264-byte record per
+   row: 256 FP8 values then 8 E8M0 scales, rows `[lo, hi)` of the table):
+
+```bash
+tensorfold-native pack-engram BASE_MODEL --out DATA/engram-r0 --rank 0 --world 2
+tensorfold-native pack-engram BASE_MODEL --out DATA/engram-r1 --rank 1 --world 2
+```
+
+`BASE_MODEL` is the base-model directory with the Engram shards 47–48 and its
+`model.safetensors.index.json`. The packed shards are the same files Zig reads
+(`engram-l<layer>-r<rank>of<world>.bin`); a directory with only the release `*.safetensors`
+still works (the old two-pread path).
+
+4. **Token map**: `MODEL/engram/dsv41_token_map.json` (ships with the checkpoint).
+
+## Live analytics (`/stats`, `/metrics`)
 
 `GET /stats` (dashboard on) carries an `"engine"` object next to the existing fields:
 
@@ -135,7 +192,7 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
   `X3LD_EPI`, `X3LD_EPI_PD`, `L2PF`, `L2PF_MB`, `L2PF_O_MB`, `L2PF_F_MB`, `L2PF_X_MB`,
   `L2PF_HEAD_MB`, `L2PF_PACE_GBPS`, `L2PF_F2`, `L2PF_ENGRAM_LATE`, `DS_L2PF_MASK`,
   `DRAFT_CHAIN`, `DRAFT_CHAIN_CUDA`, `DRAFT_GRAPHS`, `MARKOV_FULL`, `MARKOV_FP8`, `NUCLEUS`,
-  `ROUTER`, `EXPERT_TOPP`, `GATHER_BF16`, `ENGRAM_DEDUP`, `DATA_DIR`, `POOL_SIZE`,
+  `ROUTER`, `EXPERT_TOPP`, `GATHER_BF16`, `ENGRAM_DEDUP`, `WAVE_ADMIT`, `DATA_DIR`, `POOL_SIZE`,
   `WATCHDOG_SECS`, `BENCH_TIMEOUT`, `PBENCH_TIMEOUT`.
 - `scripts/RUN-ON-SPARKS.md` — how an agent that does not run on the engine host drives the switch.
 - `scripts/bench-8k.py` — 8k-token prefill + 512-token decode bench against `:8889`.
@@ -288,6 +345,14 @@ Other knob experiments (C=1 / C=4, same bench):
   Width 3 wins on both levels (+7% system, +10% decode at C=1; +1% decode at C=4) — the default;
   `TF_DSV41_DSPARK_WIDTH=0` serves the same default, `1..=dspark_block` overrides.
 
+### Wave admission (01.01)
+
+`TF_DS_WAVE_ADMIT=1` (default in `scripts/ds41-switch.sh`, code default off): a batch is admitted
+only while the engine is idle and its first tokens are delivered after its prefills, so decode
+rounds never stall behind another request's prompt pass. 40k C=4 PRUNS=2: decode 41.1 -> 111.1
+tok/s, ITL 79.3 -> 36.1 ms, TTFT 23.1 -> 60.7 s, system unchanged (25.7). 200k C=4: decode 25.4 ->
+186.6 tok/s, ITL 178.2 -> 23.3 ms, TTFT 246 -> 325 s. C=1 unchanged (TTFT 15.1 s).
+
 ## Known limitations
 
 - **AOT kit variant coverage.** The Triton kernel variants come from the kit (`aot.json`);
@@ -311,3 +376,27 @@ Other knob experiments (C=1 / C=4, same bench):
   `vision/gate_bias_vl.safetensors`.
 - **Graphs** are piecewise: stretches cut before each Engram layer (the round's Engram reads
   happen on the host between stretches); draft passes are captured separately.
+
+## Environment (`EngineConfig`)
+
+| variable | default | meaning |
+|---|---|---|
+| `TF_TP_WORLD` | 2 | only 2 is supported |
+| `TF_TP_RANK` | 0 | 0 = serve, 1 = follow |
+| `TF_TP_MASTER`, `TF_TP_PORT` | — | link bootstrap |
+| `TF_DS_RANK_CACHE`, `TF_DS_KIT` | — | prepared rank cache and kernel kit |
+| `TF_DS_ENGRAM`, `TF_DS_TOKEN_MAP` | — | Engram tables and token map. `TF_DS_ENGRAM` names the packed per-rank directory of this rank (`engram-<rev>-r<rank>` with `engram-l<layer>-r<rank>of<world>.bin`, the same shards Zig reads; one 264-byte record per row — 256 FP8 values then 8 E8M0 scales, rows `[lo, hi)` of the table). A directory with only the release `*.safetensors` still works (the old two-pread path). |
+| `TF_DS_GRAPHS` | 1 | rounds' stretches as CUDA graphs (`=0` off) |
+| `TF_DS_L2_PREFETCH` | 1 | paced L2 prefetch on its own stream (`=0` off) |
+| `TF_DS_HC_SIDE` | 1 | mHC side stream (measured +1-2%; `0` disables) |
+| `TF_DS_ENGRAM_AIO` | 1 | Engram reads by Linux AIO (measured +2-4%; `0` disables) |
+| `TF_DS_WAVE_ADMIT` | 0 | wave admission: a batch is admitted only while the engine is idle and its first tokens are delivered after its prefills (decode rounds never stall behind another request's prompt pass; `scripts/ds41-switch.sh` sets it to 1) |
+| `TF_DS_ROUND_ROWS`, `TF_DS_STREAMS`, `TF_DS_WINDOW` | 16, 4, — | round/stream/pool sizing |
+| `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
+| `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = default width 3 (capped at the checkpoint's `dspark_block_size`); 1..=dspark_block overrides |
+| `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit; 2 = also the per-phase round/prefill timers (CUDA events, eager rounds: graphs off) |
+| `TF_DS_STATS` | counters | Live analytics for `/stats` and `/metrics`: `counters` (rounds, rows, draft passes/streams, prefills), `phases` (also the round/prefill CUDA-event phase timer, eager rounds: graphs off), `off` (the engine object is empty) |
+| `TENSORFOLD_DASHBOARD` | 1 | `0`/`false`/`off` hides `/stats` (404); it is on by default |
+| `TF_EXL3_DECODE` | fused | `fused` = routed()'s fused decode (decode_prep + grouped_cp_kernel x2, PDL); `old` = the six-launch path (group, rot_in, grouped_kernel gate/up, gateup_epilogue, grouped_kernel down, down_combine) — same bits, measured slower (see Measurements) |
+
+`TF_DS_GRAPHS`, `TF_DS_L2_PREFETCH`, `TF_DS_HC_SIDE` and `TF_DS_ENGRAM_AIO` are on by default.
