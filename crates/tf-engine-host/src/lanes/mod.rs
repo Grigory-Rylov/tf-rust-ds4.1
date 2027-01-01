@@ -423,6 +423,8 @@ pub struct Lanes {
     pub prof: Profile,
     /// `TF_DS_PROFILE` > 0: the timings in `prof` are synced (GPU wall) and printed on exit.
     pub prof_on: bool,
+    /// `TF_DS_STATS=off`: `stats()` reports nothing (the counters stay collected either way).
+    pub stats_off: bool,
     pub fix_k: Option<usize>,
     pub served_k: ServedK,
     pub solo_overhead: bool,
@@ -505,6 +507,7 @@ impl Lanes {
             built: Built::new(),
             prof: Profile::default(),
             prof_on,
+            stats_off: stats_mode == 0,
             fix_k: None,
             served_k: ServedK::Off,
             solo_overhead: false,
@@ -1848,6 +1851,9 @@ impl Backend for Lanes {
     }
 
     fn stats(&self) -> EngineStats {
+        if self.stats_off {
+            return EngineStats::default();
+        }
         let p = &self.prof;
         let mut st = EngineStats {
             rounds: p.rounds,

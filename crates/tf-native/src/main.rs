@@ -1257,7 +1257,11 @@ fn run(args: Args) -> Result<(), String> {
         thinking_switch: true,
         effort_levels: Vec::new(),
         think_close: Vec::new(),
-        dashboard: false,
+        // TENSORFOLD_DASHBOARD (default on): /stats (the dashboard's live counters + the engine object).
+        dashboard: !matches!(
+            std::env::var("TENSORFOLD_DASHBOARD").ok().as_deref(),
+            Some("0") | Some("false") | Some("off")
+        ),
         default_effort: None,
     };
     let created = SystemTime::now()
