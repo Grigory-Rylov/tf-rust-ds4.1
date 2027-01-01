@@ -128,12 +128,15 @@ L2PF_ENV=""
 ROUTER="${ROUTER:-auto}"                    # TF_DSV41_ROUTER (auto|gemv|triton; auto = gemv iff the prune is on, else Triton — gemv's m_rt is 2x)
 EXPERT_TOPP="${EXPERT_TOPP:-0.85}"          # TF_DSV41_EXPERT_TOPP (0..1; unset/0 off): the router's folded top-p prune (served env 0.85)
 ENGRAM_DEDUP="${ENGRAM_DEDUP:-1}"           # TF_DSV41_ENGRAM_DEDUP (1: dedup Engram n-gram rows; 0: read/decode every row)
+GATHER_BF16="${GATHER_BF16:-0}"             # TF_DSV41_GATHER_BF16 (1: bf16 TP partial exchange, half the bytes, lossy)
 DATA_DIR="${DATA_DIR:-}"                    # bench --data-dir: реальные чанки вместо дефолтного realdata (prefill-скрипт наследует env сам)
 POOL_SIZE="${POOL_SIZE:-}"                  # bench-parallel-decode.py --pool-size: число слотов чанкового пула (дефолт 12)
 ROUTER_ENV=""
 [ -n "$ROUTER" ] && ROUTER_ENV="$ROUTER_ENV TF_DSV41_ROUTER=$ROUTER"
 [ -n "$EXPERT_TOPP" ] && ROUTER_ENV="$ROUTER_ENV TF_DSV41_EXPERT_TOPP=$EXPERT_TOPP"
 [ -n "$ENGRAM_DEDUP" ] && ROUTER_ENV="$ROUTER_ENV TF_DSV41_ENGRAM_DEDUP=$ENGRAM_DEDUP"
+GATHER_ENV=""
+[ -n "$GATHER_BF16" ] && GATHER_ENV="TF_DSV41_GATHER_BF16=$GATHER_BF16"
 PASS_FROM="${PASS_FROM:-}"                  # TF_DS_PASS_FROM: positions below it take RESUME_ROWS (2048) segments
 PASS_ENV=""
 [ -n "$PASS_ROWS" ] && PASS_ENV="$PASS_ENV TF_DS_PASS_ROWS=$PASS_ROWS"
@@ -155,7 +158,7 @@ MIX_ENV=""; [ -n "$NCCL_MIX" ] && MIX_ENV="NCCL_GRAPH_MIXING_SUPPORT=$NCCL_MIX"
 CUBIN_ENV=""; [ -n "$CB_CUBIN" ] && CUBIN_ENV="TF_EXL3_CB_CUBIN=$CB_CUBIN"
 [ -n "$DECODE_STAGES" ] && CUBIN_ENV="$CUBIN_ENV TF_EXL3_DECODE_STAGES=$DECODE_STAGES"
 PROFILE_ENV="TF_DS_PROFILE=$PROFILE TF_EXL3_DECODE=$DECODE TF_DS_ENGRAM_AIO=$ENGRAM_AIO TF_DS_HC_SIDE=$HC_SIDE $FIXK_ENV $FILL_ENV $MIX_ENV $CUBIN_ENV $DRAFT_ENV $L2PF_ENV $ROUTER_ENV"
-COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $PASS_ENV $PF_ENV $GM_ENV $X3LD_ENV $L2_ENV $PROFILE_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
+COMMON_ENV="TF_TP_MASTER=$MASTER TF_TP_PORT=$TP_PORT TF_TP_WORLD=2 TF_DS_RANK_CACHE=$DATA/rank-cache TF_DS_KIT=$DATA/kit TF_DS_TOKEN_MAP=$TOKEN_MAP TF_DS_GRAPHS=$GRAPHS TF_DS_L2_PREFETCH=$PREFETCH TF_DSV41_DSPARK_WIDTH=$DSPARK_WIDTH $ROUND_ENV $PASS_ENV $PF_ENV $GM_ENV $X3LD_ENV $L2_ENV $PROFILE_ENV $GATHER_ENV LD_LIBRARY_PATH=/home/g/ds41-rust/nccl:/usr/local/cuda/lib64 $NCCL_ENV"
 
 RESTORED=0
 zig_up() { curl -s --max-time 3 "$ZIG_API/v1/models" >/dev/null 2>&1; }

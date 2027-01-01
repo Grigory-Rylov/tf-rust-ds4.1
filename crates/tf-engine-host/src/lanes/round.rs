@@ -186,6 +186,8 @@ pub struct Round<'a> {
     pub u: u64,   // bf16 [R, groups * o_lora]
     pub pa: u64,  // fp32 [R, D]
     pub ga: u64,  // fp32 [world, R, D]
+    pub pa_bf16: u64, // bf16 [R, D]: the attention partial rounded (TF_DSV41_GATHER_BF16)
+    pub ga_bf16: u64, // bf16 [world, R, D]: its bf16 gather
     // MoE
     pub gl: u64,   // fp32 [R, D / 256, experts]: the gate's chunk sums (the gemv router's [R, E] logits fit)
     pub pick: u64, // int32 [R, slots]
@@ -193,6 +195,8 @@ pub struct Round<'a> {
     pub router_cnt: u64, // int32 [128]: the gemv router's per-row-tile counters, 0 between launches
     pub pm: u64,   // fp32 [R, D]
     pub gm: u64,   // fp32 [world, R, D]
+    pub pm_bf16: u64, // bf16 [R, D]: the MoE partial rounded (TF_DSV41_GATHER_BF16)
+    pub gm_bf16: u64, // bf16 [world, R, D]: its bf16 gather
     // Engram
     pub e_in: u64, // bf16 [R, cols * engram_head_dim]: the rows read for this rank's hash columns
     pub ek: u64,   // fp32 [R, engram_wkv.n]
@@ -316,12 +320,16 @@ impl<'a> Round<'a> {
             u: a.take(rows * l0.groups as usize * l0.wo_a[0].n as usize * 2)?,
             pa: a.take(rows * d * 4)?,
             ga: a.take(e.world * rows * d * 4)?,
+            pa_bf16: a.take(rows * d * 2)?,
+            ga_bf16: a.take(e.world * rows * d * 2)?,
             gl: a.take(rows * (d / 256) * c.experts as usize * 4)?,
             pick: a.take(rows * e.slots() * 4)?,
             mw: a.take(rows * e.slots() * 4)?,
             router_cnt: a.take(router_gemv::CNT_MAX * 4)?,
             pm: a.take(rows * d * 4)?,
             gm: a.take(e.world * rows * d * 4)?,
+            pm_bf16: a.take(rows * d * 2)?,
+            gm_bf16: a.take(e.world * rows * d * 2)?,
             e_in: 0,
             ek: 0,
             ekg: 0,
@@ -2000,8 +2008,9 @@ fn stretch<'a>(
         attention(e, rd, ch, cs, rings, &mut sh, l_idx)?;
         rd.mark(e, Phase::Attn)?;
         Probe::check(probe, Point::AttnOut, l_idx, rd.pa)?;
-        e.gather_f32(rd.pa, rd.ga, r * d)?;
+        prompt::gather_partials(e, rd.pa, rd.ga, r * d, rd.pa_bf16, rd.ga_bf16)?;
         rd.mark(e, Phase::GatherA)?;
+        // with TF_DSV41_GATHER_BF16=1 the gathered buffer is bf16-rounded and differs from the f32 reference (opt-in lossy)
         Probe::check(probe, Point::AttnGather, l_idx, rd.ga)?;
         pending = Some(rd.ga);
         h = mix(
@@ -2021,11 +2030,12 @@ fn stretch<'a>(
         moe(e, rd, ch, l_idx)?;
         rd.mark(e, Phase::Moe)?;
         Probe::check(probe, Point::MoeOut, l_idx, rd.pm)?;
-        e.gather_f32(rd.pm, rd.gm, r * d)?;
+        prompt::gather_partials(e, rd.pm, rd.gm, r * d, rd.pm_bf16, rd.gm_bf16)?;
         rd.mark(e, Phase::GatherM)?;
         if rd.clk_layers {
             rd.clock(e, (64 + l_idx) as u8)?;
         }
+        // with TF_DSV41_GATHER_BF16=1 the gathered buffer is bf16-rounded and differs from the f32 reference (opt-in lossy)
         Probe::check(probe, Point::MoeGather, l_idx, rd.gm)?;
         pending = Some(rd.gm);
         std::mem::swap(&mut pre, &mut pre_f);

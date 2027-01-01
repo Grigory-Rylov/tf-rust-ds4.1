@@ -195,6 +195,9 @@ pub struct Engine<'a> {
     pub router_gemv: Option<&'a router_gemv::Kernels<'a>>,
     pub router_mode: router_gemv::RouterMode,
     pub expert_topp: Option<f64>,
+    /// TF_DSV41_GATHER_BF16: the TP partial-sum exchange rounds each partial to bf16 before the all-gather and widens
+    /// the gathered buffer back to fp32 (opt-in lossy; off: the bit-exact fp32 exchange).
+    pub gather_bf16: bool,
     /// The device's SM count (`tfl2pf`'s grid cap).
     pub sms: u32,
     pub ops: &'a Ops<'a>,
@@ -320,6 +323,8 @@ pub struct Chunk {
     pub u: u64,      // bf16 [cap, groups * o_lora]
     pub pa: u64,     // fp32 [cap, D]: the attention partial
     pub ga: u64,     // fp32 [world, cap, D]: its gather
+    pub pa_bf16: u64, // bf16 [cap, D]: the attention partial rounded (TF_DSV41_GATHER_BF16)
+    pub ga_bf16: u64, // bf16 [world, cap, D]: its bf16 gather
     pub neg: u64,    // int64 [cap], -1: no ring slot (model.py _neg)
     pub ring_idx: u64, // int64 [ring]
     pub rslot: u64,  // int64 [RING_EXTRA]: ring mode's slots, pos % R
@@ -370,6 +375,8 @@ pub struct Chunk {
     pub wts: u64,    // fp32 [cap, slots]
     pub pm: u64,     // fp32 [cap, D]: the MoE partial
     pub gm: u64,     // fp32 [world, cap, D]: its gather (the pending post)
+    pub pm_bf16: u64, // bf16 [cap, D]: the MoE partial rounded (TF_DSV41_GATHER_BF16)
+    pub gm_bf16: u64, // bf16 [world, cap, D]: its bf16 gather
     pub ga_rs: usize, // ga's and gm's rank stride in elements as their last gather left them
     pub gm_rs: usize,
     pub y_neg: bool, // TF_DS_2D_YX: ga's and gm's rank-1 slot at cap * D holds -0.0 (written once)
@@ -450,6 +457,8 @@ impl Default for Chunk {
             u: 0,
             pa: 0,
             ga: 0,
+            pa_bf16: 0,
+            ga_bf16: 0,
             neg: 0,
             ring_idx: 0,
             rslot: 0,
@@ -496,6 +505,8 @@ impl Default for Chunk {
             wts: 0,
             pm: 0,
             gm: 0,
+            pm_bf16: 0,
+            gm_bf16: 0,
             ga_rs: 0,
             gm_rs: 0,
             y_neg: false,
@@ -583,6 +594,8 @@ impl Chunk {
         ch.u = a.take(cap * groups * o_lora * 2)?;
         ch.pa = a.take(cap * d * 4)?;
         ch.ga = a.take(e.world * cap * d * 4)?;
+        ch.pa_bf16 = a.take(cap * d * 2)?;
+        ch.ga_bf16 = a.take(e.world * cap * d * 2)?;
         ch.neg = a.take(cap * 8)?;
         ch.ring_idx = a.take((c.window as usize + RING_EXTRA) * 8)?;
         ch.rslot = a.take(RING_EXTRA * 8)?;
@@ -599,6 +612,8 @@ impl Chunk {
         ch.wts_vl = a.take(cap * sl * 4)?;
         ch.pm = a.take(cap * d * 4)?;
         ch.gm = a.take(e.world * cap * d * 4)?;
+        ch.pm_bf16 = a.take(cap * d * 2)?;
+        ch.gm_bf16 = a.take(e.world * cap * d * 2)?;
         // compressed layers: the smallest ratio sets the most compressed entries a row can see
         let mut min_ratio: usize = 0;
         for lay in &e.w.layers {
@@ -2274,12 +2289,39 @@ pub fn scale(hd: usize) -> f32 {
     (hd as f64).powf(-0.5) as f32
 }
 
+/// Comm.gather of the hidden-size partials: [world, count] fp32 of every rank's partial, in rank order; returns the
+/// rank stride in elements (`count`). Off (TF_DSV41_GATHER_BF16=0): one fp32 all-gather, bit-identical to the
+/// served exchange. On: round the local partial to bf16 (RNE), all-gather the bf16 partials, widen the gathered
+/// buffer back to fp32 (exact), halving the interconnect bytes; the consumer kernels read the same fp32 layout.
+pub fn gather_partials(
+    e: &Engine<'_>,
+    src: u64,
+    dst: u64,
+    count: usize,
+    src_bf16: u64,
+    dst_bf16: u64,
+) -> Result<usize, EngineError> {
+    if !e.gather_bf16 {
+        e.comm.all_gather(src, dst, count, DataType::F32, e.s)?;
+        return Ok(count);
+    }
+    e.ops.to_bf16(e.s, src, src_bf16, count)?;
+    e.comm
+        .all_gather(src_bf16, dst_bf16, count, DataType::Bf16, e.s)?;
+    e.ops.to_f32(e.s, dst_bf16, dst, e.world * count)?;
+    Ok(count)
+}
+
 /// Comm.gather: [world, n, D] fp32 of every rank's partial, in rank order; returns the rank stride in elements, for
 /// the posting kernels' RS (TP2: NCCL all-gather; the 2D split's y_sums and quarters are not ported).
 pub fn gather(e: &Engine<'_>, ch: &Chunk, src: u64, dst: u64) -> Result<usize, EngineError> {
     let count = ch.n * e.c.hidden as usize;
-    e.comm.all_gather(src, dst, count, DataType::F32, e.s)?;
-    Ok(count)
+    let (src_bf16, dst_bf16) = if src == ch.pa {
+        (ch.pa_bf16, ch.ga_bf16)
+    } else {
+        (ch.pm_bf16, ch.gm_bf16)
+    };
+    gather_partials(e, src, dst, count, src_bf16, dst_bf16)
 }
 
 /// Layer `li`'s FFN mixes: hc_pre_pf with the gathered attention partials posted into the streams first; x the MoE's

@@ -287,6 +287,8 @@ pub struct Drafter<'a> {
     pub xb: u64, // fp16 [R, wo_b.k]: wo_b's rotated input rows (wo_a's epilogue writes them)
     pub pa: u64,
     pub ga: u64,
+    pub pa_bf16: u64, // bf16 [R, D]: the attention partial rounded (TF_DSV41_GATHER_BF16)
+    pub ga_bf16: u64, // bf16 [world, R, D]: its bf16 gather
     // MoE
     pub gl: u64,
     pub xf: u64, // fp32 [R, D]: a wide pass's rows for the gate's cuBLAS matmul
@@ -295,6 +297,8 @@ pub struct Drafter<'a> {
     pub mw: u64,
     pub pm: u64,
     pub gm: u64,
+    pub pm_bf16: u64, // bf16 [R, D]: the MoE partial rounded (TF_DSV41_GATHER_BF16)
+    pub gm_bf16: u64, // bf16 [world, R, D]: its bf16 gather
     pub xsd: exl3_experts::DecodeScratch,
     pub xs: exl3_experts::Scratch, // a pass of EXACT_ROWS rows or more (13+ streams): the chunk path on a scratch of its own (d48)
     // the head
@@ -398,6 +402,8 @@ impl<'a> Drafter<'a> {
         let xb = a.take(r * b0.wo_b.k as usize * 2)?;
         let pa = a.take(r * d * 4)?;
         let ga = a.take(e.world * r * d * 4)?;
+        let pa_bf16 = a.take(r * d * 2)?;
+        let ga_bf16 = a.take(e.world * r * d * 2)?;
         let ne = b0.experts.count as usize - 1;
         let gl = a.take((16 * (d / 256)).max(r) * ne * 4)?;
         let xf = a.take(r * d * 4)?;
@@ -411,6 +417,8 @@ impl<'a> Drafter<'a> {
         let mw = a.take(r * slots_moe * 4)?;
         let pm = a.take(r * d * 4)?;
         let gm = a.take(e.world * r * d * 4)?;
+        let pm_bf16 = a.take(r * d * 2)?;
+        let gm_bf16 = a.take(e.world * r * d * 2)?;
         // Model._moe_scratch(("moe", top-k + 1, the stages' experts, decode)): one decode scratch of their own
         let xsd = prompt::decode_scratch(e, a, &b0.experts, slots_moe)?;
         let xs = {
@@ -687,6 +695,8 @@ impl<'a> Drafter<'a> {
             xb,
             pa,
             ga,
+            pa_bf16,
+            ga_bf16,
             gl,
             xf,
             gate_f,
@@ -694,6 +704,8 @@ impl<'a> Drafter<'a> {
             mw,
             pm,
             gm,
+            pm_bf16,
+            gm_bf16,
             xsd,
             xs,
             xc,
@@ -1473,7 +1485,8 @@ impl<'a> Drafter<'a> {
             // DS site .f after attention (the router gate and shared expert gate/up), paced on the prefetch stream
             self.pf_site(e, j, Site::F, r)?;
             Probe::check(probe, Point::AttnOut, j, self.pa)?;
-            e.gather_f32(self.pa, self.ga, r * d)?;
+            prompt::gather_partials(e, self.pa, self.ga, r * d, self.pa_bf16, self.ga_bf16)?;
+            // with TF_DSV41_GATHER_BF16=1 the gathered buffer is bf16-rounded and differs from the f32 reference (opt-in lossy)
             Probe::check(probe, Point::AttnGather, j, self.ga)?;
             pending = Some(self.ga);
             h = self.mix(
@@ -1496,7 +1509,8 @@ impl<'a> Drafter<'a> {
                 self.pf_head_site(e, r)?;
             }
             Probe::check(probe, Point::MoeOut, j, self.pm)?;
-            e.gather_f32(self.pm, self.gm, r * d)?;
+            prompt::gather_partials(e, self.pm, self.gm, r * d, self.pm_bf16, self.gm_bf16)?;
+            // with TF_DSV41_GATHER_BF16=1 the gathered buffer is bf16-rounded and differs from the f32 reference (opt-in lossy)
             Probe::check(probe, Point::MoeGather, j, self.gm)?;
             pending = Some(self.gm);
             std::mem::swap(&mut pre, &mut pre_f);

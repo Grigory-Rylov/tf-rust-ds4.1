@@ -274,6 +274,16 @@ pub fn router<E: Env + ?Sized>(get: &E) -> Result<crate::cuda::router_gemv::Rout
     crate::cuda::router_gemv::RouterMode::parse(raw.as_deref()).ok_or(KnobError::InvalidEnvironment)
 }
 
+/// TF_DSV41_GATHER_BF16 (0 / 1, default 0): the TP partial-sum exchange rounds the local partial to bf16 (RNE)
+/// before the all-gather and widens the gathered buffer back to fp32, halving the interconnect bytes (opt-in lossy).
+pub fn gather_bf16<E: Env + ?Sized>(get: &E) -> Result<bool> {
+    env(environment::value_bool(
+        "TF_DSV41_GATHER_BF16",
+        raw(get, "TF_DSV41_GATHER_BF16").as_deref(),
+        false,
+    ))
+}
+
 /// TF_DSV41_SAMP_BATCH (0 / 1, default 0): batched keyed sampling segments (the Rust samples on the host).
 pub fn samp_batch<E: Env + ?Sized>(get: &E) -> Result<bool> {
     env(environment::value_bool(
@@ -799,5 +809,14 @@ mod tests {
         .is_err());
         // but not read when off
         assert!(l2pf(&env_of(&[("TF_DSV41_L2PF_SITES", "x,o")])).is_ok());
+    }
+
+    #[test]
+    fn gather_bf16_defaults_off_and_reads_the_flag() {
+        assert!(!gather_bf16(&env_of(&[])).unwrap());
+        assert!(!gather_bf16(&env_of(&[("TF_DSV41_GATHER_BF16", "")])).unwrap());
+        assert!(!gather_bf16(&env_of(&[("TF_DSV41_GATHER_BF16", "0")])).unwrap());
+        assert!(gather_bf16(&env_of(&[("TF_DSV41_GATHER_BF16", "1")])).unwrap());
+        assert!(gather_bf16(&env_of(&[("TF_DSV41_GATHER_BF16", "2")])).is_err());
     }
 }

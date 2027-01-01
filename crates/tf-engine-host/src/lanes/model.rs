@@ -439,6 +439,9 @@ pub struct Model<'a> {
     pub router_gemv: Option<router_gemv::Kernels<'a>>,
     pub router_mode: router_gemv::RouterMode,
     pub expert_topp: Option<f64>,
+    /// TF_DSV41_GATHER_BF16: the TP partial-sum exchange rounds each partial to bf16 before the all-gather and widens
+    /// the gathered buffer back to fp32 (opt-in lossy; off: the bit-exact fp32 exchange).
+    pub gather_bf16: bool,
     /// The device's SM count (`tfl2pf`'s grid cap).
     pub sms: u32,
     pub streams: usize,
@@ -559,6 +562,10 @@ impl<'a> Model<'a> {
         // TF_DSV41_ROUTER / TF_DSV41_EXPERT_TOPP decide whether the native router (and its bf16 gate) is built.
         let router_mode = serve_knobs::router(&environment::ProcessEnv)?;
         let expert_topp = serve_knobs::expert_topp(&environment::ProcessEnv)?;
+        let gather_bf16 = serve_knobs::gather_bf16(&environment::ProcessEnv)?;
+        if gather_bf16 {
+            eprintln!("gather: TF_DSV41_GATHER_BF16=1 (partial exchange rounds to bf16; lossy)");
+        }
         let want_gemv =
             router_gemv::use_gemv(router_mode, router_gemv::DEFAULT_GEMV, expert_topp.is_some());
         let mut dev = CudaDevice::new(driver);
@@ -775,6 +782,7 @@ impl<'a> Model<'a> {
             router_gemv: router_gemv.as_ref(),
             router_mode,
             expert_topp,
+            gather_bf16,
             sms,
             ops: &ops,
             exact: &ex,
@@ -818,6 +826,7 @@ impl<'a> Model<'a> {
             router_gemv: router_gemv.as_ref(),
             router_mode,
             expert_topp,
+            gather_bf16,
             sms,
             ops: &ops,
             exact: &ex,
@@ -984,6 +993,7 @@ impl<'a> Model<'a> {
             router_gemv,
             router_mode,
             expert_topp,
+            gather_bf16,
             sms,
             ops,
             ex,
@@ -1075,6 +1085,7 @@ impl<'a> Model<'a> {
             router_gemv: self.router_gemv.as_ref(),
             router_mode: self.router_mode,
             expert_topp: self.expert_topp,
+            gather_bf16: self.gather_bf16,
             sms: self.sms,
             ops: &self.ops,
             exact: &self.ex,

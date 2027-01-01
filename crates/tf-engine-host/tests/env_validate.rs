@@ -118,7 +118,7 @@ fn deepseek_strict_env_shared_table_holds_every_runtime_setting_in_its_family_sc
             counts[group(r) as usize] += 1;
         }
     }
-    assert_eq!(counts, [132, 75, 45, 55]);
+    assert_eq!(counts, [134, 75, 45, 55]);
     assert_eq!(environment::rule("TF_DSV41_LAYER_HASH").kind, Kind::Path);
 }
 

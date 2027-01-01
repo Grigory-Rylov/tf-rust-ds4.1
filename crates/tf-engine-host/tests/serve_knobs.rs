@@ -4,9 +4,9 @@ use tf_config::Config;
 use tf_engine_host::knob_types::{KnobError, PfDense};
 use tf_engine_host::router_gemv::RouterMode;
 use tf_engine_host::serve_knobs::{
-    expert_topp, float_linear, gm_v2, gm_v3, kv_norm_store, pf_dense, pf_dense_fp8, prefill_mode,
-    prefill_rows, prefetch_ahead, prompt_split, prompt_tail, router, router_group_rot,
-    stream_scratch, x3ld_epi, x3ld_epi_pd, PrefillMode, PromptTail,
+    expert_topp, float_linear, gather_bf16, gm_v2, gm_v3, kv_norm_store, pf_dense, pf_dense_fp8,
+    prefill_mode, prefill_rows, prefetch_ahead, prompt_split, prompt_tail, router,
+    router_group_rot, stream_scratch, x3ld_epi, x3ld_epi_pd, PrefillMode, PromptTail,
 };
 use tf_engine_host::x3gm::GmMode;
 
@@ -60,6 +60,22 @@ fn x3ld_epi_defaults_to_the_served_env_and_pd_is_1_or_2() {
         assert_eq!(
             x3ld_epi_pd(&get_from(&[("TF_DSV41_X3LD_EPI_PD", bad)])),
             Err(KnobError::InvalidEnvironment)
+        );
+    }
+}
+
+#[test]
+fn gather_bf16_is_opt_in_and_accepts_only_zero_or_one() {
+    let empty: &[(&str, &str)] = &[];
+    assert!(!gather_bf16(&get_from(empty)).unwrap());
+    assert!(!gather_bf16(&get_from(&[("TF_DSV41_GATHER_BF16", "0")])).unwrap());
+    assert!(gather_bf16(&get_from(&[("TF_DSV41_GATHER_BF16", "1")])).unwrap());
+    assert!(!gather_bf16(&get_from(&[("TF_DSV41_GATHER_BF16", "")])).unwrap());
+    for bad in ["2", "x", "true"] {
+        assert_eq!(
+            gather_bf16(&get_from(&[("TF_DSV41_GATHER_BF16", bad)])),
+            Err(KnobError::InvalidEnvironment),
+            "GATHER_BF16={bad}"
         );
     }
 }
