@@ -127,11 +127,13 @@ L2PF_ENV=""
 [ -n "$DS_L2PF_MASK" ] && L2PF_ENV="$L2PF_ENV TF_DSV41_DS_L2PF_MASK=$DS_L2PF_MASK"
 ROUTER="${ROUTER:-auto}"                    # TF_DSV41_ROUTER (auto|gemv|triton; auto = gemv iff the prune is on, else Triton — gemv's m_rt is 2x)
 EXPERT_TOPP="${EXPERT_TOPP:-0.85}"          # TF_DSV41_EXPERT_TOPP (0..1; unset/0 off): the router's folded top-p prune (served env 0.85)
+ENGRAM_DEDUP="${ENGRAM_DEDUP:-1}"           # TF_DSV41_ENGRAM_DEDUP (1: dedup Engram n-gram rows; 0: read/decode every row)
 DATA_DIR="${DATA_DIR:-}"                    # bench --data-dir: реальные чанки вместо дефолтного realdata (prefill-скрипт наследует env сам)
 POOL_SIZE="${POOL_SIZE:-}"                  # bench-parallel-decode.py --pool-size: число слотов чанкового пула (дефолт 12)
 ROUTER_ENV=""
 [ -n "$ROUTER" ] && ROUTER_ENV="$ROUTER_ENV TF_DSV41_ROUTER=$ROUTER"
 [ -n "$EXPERT_TOPP" ] && ROUTER_ENV="$ROUTER_ENV TF_DSV41_EXPERT_TOPP=$EXPERT_TOPP"
+[ -n "$ENGRAM_DEDUP" ] && ROUTER_ENV="$ROUTER_ENV TF_DSV41_ENGRAM_DEDUP=$ENGRAM_DEDUP"
 PASS_FROM="${PASS_FROM:-}"                  # TF_DS_PASS_FROM: positions below it take RESUME_ROWS (2048) segments
 PASS_ENV=""
 [ -n "$PASS_ROWS" ] && PASS_ENV="$PASS_ENV TF_DS_PASS_ROWS=$PASS_ROWS"
@@ -315,6 +317,7 @@ elif [ "$MODE" = "8k" ]; then
 else
   say "running bench-real-prefill.sh (URL=$API, DEPTHS=${DEPTHS:-40000,150000,200000}, RUNS=${RUNS:-3}, MAX_TOKENS=${MAX_TOKENS:-16}, DECODE_PROBE=${DECODE_PROBE:-1}, DECODE_TOKENS=${DECODE_TOKENS:-2048}, DECODE_RUNS=${DECODE_RUNS:-3}, CLIENT=${CLIENT:-0}, QUIET=${QUIET:-1})"
   if URL="$API" \
+      DATA_DIR="${DATA_DIR:-}" \
       DEPTHS="${DEPTHS:-40000,150000,200000}" \
       RUNS="${RUNS:-3}" \
       MAX_TOKENS="${MAX_TOKENS:-16}" \
