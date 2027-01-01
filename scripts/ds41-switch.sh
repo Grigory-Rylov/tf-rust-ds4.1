@@ -127,6 +127,8 @@ L2PF_ENV=""
 [ -n "$DS_L2PF_MASK" ] && L2PF_ENV="$L2PF_ENV TF_DSV41_DS_L2PF_MASK=$DS_L2PF_MASK"
 ROUTER="${ROUTER:-auto}"                    # TF_DSV41_ROUTER (auto|gemv|triton; auto = gemv iff the prune is on, else Triton — gemv's m_rt is 2x)
 EXPERT_TOPP="${EXPERT_TOPP:-0.85}"          # TF_DSV41_EXPERT_TOPP (0..1; unset/0 off): the router's folded top-p prune (served env 0.85)
+DATA_DIR="${DATA_DIR:-}"                    # bench --data-dir: реальные чанки вместо дефолтного realdata (prefill-скрипт наследует env сам)
+POOL_SIZE="${POOL_SIZE:-}"                  # bench-parallel-decode.py --pool-size: число слотов чанкового пула (дефолт 12)
 ROUTER_ENV=""
 [ -n "$ROUTER" ] && ROUTER_ENV="$ROUTER_ENV TF_DSV41_ROUTER=$ROUTER"
 [ -n "$EXPERT_TOPP" ] && ROUTER_ENV="$ROUTER_ENV TF_DSV41_EXPERT_TOPP=$EXPERT_TOPP"
@@ -293,8 +295,10 @@ elif [ "$MODE" = "vision" ]; then
   say "serve.log vision lines:"
   timeout 20 ssh -o BatchMode=yes "$R0" "grep -a -i 'vision\|image' $DATA/serve.log | head -10" | tee -a "$LOG"
 elif [ "$MODE" = "parallel" ]; then
-  say "running bench-parallel-decode.py (CONCURRENCY=${CONCURRENCY:-1,2,4}, MAX_TOKENS=${PMAX:-512}, RUNS=${PRUNS:-2})"
-  if timeout "${PBENCH_TIMEOUT:-1500}" python3 "$BENCHPAR" -u "$API" \
+  say "running bench-parallel-decode.py (CONCURRENCY=${CONCURRENCY:-1,2,4}, MAX_TOKENS=${PMAX:-512}, RUNS=${PRUNS:-2}${DATA_DIR:+, DATA_DIR=$DATA_DIR}${POOL_SIZE:+, POOL_SIZE=$POOL_SIZE})"
+  BENCH_EXTRA=""; [ -n "$DATA_DIR" ] && BENCH_EXTRA="$BENCH_EXTRA --data-dir $DATA_DIR"
+  [ -n "$POOL_SIZE" ] && BENCH_EXTRA="$BENCH_EXTRA --pool-size $POOL_SIZE"
+  if timeout "${PBENCH_TIMEOUT:-1500}" python3 "$BENCHPAR" -u "$API" $BENCH_EXTRA \
       --concurrency "${CONCURRENCY:-1,2,4}" --max-tokens "${PMAX:-512}" --runs "${PRUNS:-2}" >>"$LOG" 2>&1; then
     say "bench-parallel OK"
   else
