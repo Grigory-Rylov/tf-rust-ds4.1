@@ -145,6 +145,9 @@ pub struct EngineConfig {
     pub fill_first: usize,
     pub fill_many: bool,
     pub fill_rounds: u32,
+    /// Wave admission: a batch is admitted only while the engine is idle and its prefills finish before the
+    /// first token is delivered, so decode rounds never stall behind another request's prompt pass.
+    pub wave_admit: bool,
     pub solo_overhead: bool,
     pub no_copies: bool,
     pub pass_rows: usize,
@@ -207,6 +210,7 @@ impl Default for EngineConfig {
             fill_first: 0,
             fill_many: false,
             fill_rounds: DEFAULT_FILL_ROUNDS,
+            wave_admit: false,
             solo_overhead: false,
             no_copies: false,
             pass_rows: CHUNK_ROWS,
@@ -421,6 +425,7 @@ impl EngineConfig {
             Some(v) => v.parse::<u32>().map_err(|_| EngineConfigError::BadFill)?,
             None => DEFAULT_FILL_ROUNDS,
         };
+        c.wave_admit = flag(&get, "TF_DS_WAVE_ADMIT");
         c.solo_overhead = flag(&get, "TF_DS_SOLO_OVERHEAD");
         c.no_copies = flag(&get, "TF_DS_NO_COPIES");
         c.pass_rows = match get("TF_DS_PASS_ROWS") {

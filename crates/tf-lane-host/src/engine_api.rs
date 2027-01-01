@@ -415,6 +415,9 @@ pub struct Info {
     /// The live streams' rounds the lane host runs between two steps of a prompt pass (0: a step every turn of its loop,
     /// a round between); none waits while no stream decodes.
     pub fill_rounds: u32,
+    /// Admit a batch only while the engine is idle and deliver its first tokens after its prefills: decode rounds
+    /// never stall behind another request's prompt pass.
+    pub wave_admit: bool,
     /// The engine keeps prompt states between requests, so `prefilled` counts the tokens it restored.
     pub prompt_cache: bool,
     /// The policy the engine runs under, one line (`/health` shows it); empty: none.
@@ -458,6 +461,7 @@ impl Default for Info {
             prompt_logprobs: false,
             prefill_step: 0,
             fill_rounds: 0,
+            wave_admit: false,
             prompt_cache: false,
             policy: String::new(),
             startup: String::new(),

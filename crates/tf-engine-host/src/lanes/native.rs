@@ -250,6 +250,7 @@ pub struct LaneSettings {
     pub fill_first: usize,
     pub fill_many: bool,
     pub fill_rounds: u32,
+    pub wave_admit: bool,
     pub solo_overhead: bool,
     pub no_copies: bool,
     pub pass_rows: usize,
@@ -271,6 +272,7 @@ impl LaneSettings {
             fill_first: c.fill_first,
             fill_many: c.fill_many,
             fill_rounds: c.fill_rounds,
+            wave_admit: c.wave_admit,
             solo_overhead: c.solo_overhead,
             no_copies: c.no_copies,
             pass_rows: c.pass_rows,
@@ -413,6 +415,8 @@ pub struct Loaded {
     pub lane_vision: Option<LaneVision>,
     /// The other streams' rounds between two pieces of a prompt pass (`TF_FILL_ROUNDS`).
     pub fill_rounds: u32,
+    /// Wave admission (`TF_DS_WAVE_ADMIT`): a batch is admitted only while the engine is idle.
+    pub wave_admit: bool,
     /// The engine settings this open parsed (strict input limits, the prepared layout, ...).
     pub config: tf_config::EngineConfig,
 }
@@ -592,6 +596,7 @@ pub fn open_config(
         snaps,
         lane_vision,
         fill_rounds,
+        wave_admit: lane.wave_admit,
         config,
     })
 }

@@ -1186,6 +1186,7 @@ fn run(args: Args) -> Result<(), String> {
         prompt_logprobs: false,
         prefill_step: 0,
         fill_rounds: loaded.fill_rounds,
+        wave_admit: loaded.wave_admit,
         prompt_cache: true,
         policy: format!(
             "lanes; rounds {} rows; {} stream(s)",

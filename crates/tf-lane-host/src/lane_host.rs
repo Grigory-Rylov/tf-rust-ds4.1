@@ -84,6 +84,8 @@ pub struct LaneHost {
     pub filling: Vec<*mut Job>,
     /// the rounds since a prompt pass's last step (`Info.fill_rounds`)
     pub fill_since: u32,
+    /// `Info.wave_admit`: the engine thread opens admission for one batch while the engine is idle
+    pub admit_open: bool,
     pub cancels: Vec<api::Id>,
     pub closing: bool,
     pub stale: bool,
@@ -306,6 +308,7 @@ impl LaneHost {
             admitted: Vec::new(),
             filling: Vec::new(),
             fill_since: 0,
+            admit_open: false,
             cancels: Vec::new(),
             closing: false,
             stale: false,
@@ -628,6 +631,9 @@ impl LaneHost {
 
     /// Prefills the next queued request into a free lane; false when none waits or no lane is free.
     fn admit_one(&mut self) -> bool {
+        if self.info_.wave_admit && !self.admit_open {
+            return false;
+        }
         let h = self as *mut LaneHost;
         let job: *mut Job;
         {
@@ -837,7 +843,9 @@ impl LaneHost {
             let _g = self.mutex.lock();
             self.finish_until = Some(now + FINISH_NS);
         }
-        let _ = self.deliver(job);
+        if !self.info_.wave_admit {
+            let _ = self.deliver(job);
+        }
         true
     }
 
@@ -1143,8 +1151,16 @@ fn run(h: *mut LaneHost) {
         ends::take_cancels(h);
         rows_host::answer(h);
         learn::refuse(h);
+        // Wave admission: one batch at a time, admitted while the engine is idle; its prefills finish before the
+        // first token is delivered, so the decode rounds do not stall behind another request's prompt pass.
+        unsafe {
+            (*h).admit_open = (*(*h).core).active_count() == 0;
+        }
         // SAFETY: the engine thread owns the host's queue and admitted lists (mutations lock the mutex).
         while unsafe { (&mut *h).admit_one() } {}
+        unsafe {
+            (*h).admit_open = false;
+        }
         unsafe { (&mut *h).fill_one() };
         status::note_live(h);
         // SAFETY: the engine thread locks the host mutex for shared-state reads.
