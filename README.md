@@ -89,9 +89,38 @@ NCCL needs `LD_LIBRARY_PATH` with the NCCL and CUDA libraries and
 | `TF_DS_ROUND_MS`, `TF_DS_FIX_K`, `TF_DS_SERVED_K` | — | draft depth and cost overrides |
 | `TF_DSV41_DSPARK_WIDTH` | 0 | 0 = default width 3 (capped at the checkpoint's `dspark_block_size`); 1..=dspark_block overrides |
 | `TF_DS_PROFILE` | 0 | 1 = time the backend (round forward/send/logits/sample, draft pass, prefill) and print the summary on exit; 2 = also the per-phase round/prefill timers (CUDA events, eager rounds: graphs off) |
+| `TF_DS_STATS` | counters | Live analytics for `/stats` and `/metrics`: `counters` (rounds, rows, draft passes/streams, prefills), `phases` (also the round/prefill CUDA-event phase timer, eager rounds: graphs off), `off` |
 | `TF_EXL3_DECODE` | fused | `fused` = routed()'s fused decode (decode_prep + grouped_cp_kernel x2, PDL); `old` = the six-launch path (group, rot_in, grouped_kernel gate/up, gateup_epilogue, grouped_kernel down, down_combine) — same bits, measured slower (see Measurements) |
 
 `TF_DS_GRAPHS`, `TF_DS_L2_PREFETCH`, `TF_DS_HC_SIDE` and `TF_DS_ENGRAM_AIO` are on by default.
+
+### Live analytics (`/stats`, `/metrics`)
+
+`GET /stats` (dashboard on) carries an `"engine"` object next to the existing fields:
+
+```json
+"engine": {
+  "rounds": 334, "rows": 2260, "rows_per_round": 6.767,
+  "forward_ms": 17034.0, "send_ms": 1.2, "logits_ms": 0.4, "sample_ms": 0.3,
+  "draft_passes": 310, "draft_streams_per_pass": 3.7, "draft_pass_ms": 1888.0,
+  "prefills": 4, "prefill_ms": 60000.0,
+  "phase_rounds": 334,
+  "phases": {"moe": 10900.0, "attn": 4200.0, "m_rt": 850.0, "...": 0.0},
+  "prefill_phase_rounds": 4,
+  "prefill_phases": {"moe": 12000.0, "engram": 3400.0, "...": 0.0}
+}
+```
+
+- Counters (`rounds`, `rows`, `draft_passes`, `draft_streams`, `prefills`) are always on.
+- Timing sums (`forward_ms` …) are wall/synced only under `TF_DS_PROFILE=1`.
+- `phases` / `prefill_phases` appear when `TF_DS_STATS=phases` (or `TF_DS_PROFILE=2`): the CUDA-event
+  phase timer, ms summed over the run by phase (`round_plan::PHASES`: start, embed, engram, mix_attn,
+  attn, gather_a, mix_ffn, moe, gather_m, post, head, a_in, a_q, a_idx, a_core, a_woa, a_x, m_rt,
+  m_gu, m_x) — eager rounds, graphs off.
+- `GET /metrics` adds the matching gauges: `tensorfold:dsv41_rounds_total`, `dsv41_rows_total`,
+  `dsv41_rows_per_round`, `dsv41_forward_ms_per_round`, `dsv41_draft_pass_ms`,
+  `dsv41_draft_streams_per_pass`, `dsv41_prefills_total`, `dsv41_prefill_ms_per_call`,
+  `dsv41_round_phase_ms{phase="moe"}`, `dsv41_prefill_phase_ms{phase="engram"}`.
 
 ## Scripts
 
