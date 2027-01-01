@@ -683,6 +683,55 @@ pub struct Status {
     pub fill_run: u64,
 }
 
+/// The backend's lifetime counters and phase timings (`/stats` and `/metrics`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EngineStats {
+    pub rounds: u64,
+    pub rows: u64,
+    pub forward_ns: u64,
+    pub send_ns: u64,
+    pub logits_ns: u64,
+    pub sample_ns: u64,
+    pub draft_passes: u64,
+    pub draft_streams: u64,
+    pub draft_pass_ns: u64,
+    pub prefills: u64,
+    pub prefill_ns: u64,
+    pub phase_rounds: u64,
+    pub prefill_phase_rounds: u64,
+    pub round_phases: [f64; tf_lanes::backend::PHASE_COUNT],
+    pub prefill_phases: [f64; tf_lanes::backend::PHASE_COUNT],
+}
+
+impl From<tf_lanes::backend::EngineStats> for EngineStats {
+    fn from(s: tf_lanes::backend::EngineStats) -> EngineStats {
+        let mut out = EngineStats {
+            rounds: s.rounds,
+            rows: s.rows,
+            forward_ns: s.forward_ns,
+            send_ns: s.send_ns,
+            logits_ns: s.logits_ns,
+            sample_ns: s.sample_ns,
+            draft_passes: s.draft_passes,
+            draft_streams: s.draft_streams,
+            draft_pass_ns: s.draft_pass_ns,
+            prefills: s.prefills,
+            prefill_ns: s.prefill_ns,
+            phase_rounds: s.phase_rounds,
+            prefill_phase_rounds: s.prefill_phase_rounds,
+            ..Default::default()
+        };
+        for (dst, src) in out.round_phases.iter_mut().zip(s.round_phases.iter()) {
+            *dst = *src;
+        }
+        for (dst, src) in out.prefill_phases.iter_mut().zip(s.prefill_phases.iter()) {
+            *dst = *src;
+        }
+        out
+    }
+}
+
 /// What a reply refused or ended for `Stale` says, a submit's error and a queued job's failure alike.
 #[allow(non_upper_case_globals)]
 pub const stale_message: &str = "a Living Weights delete could not be put back on the device: send the delete again to retry it, or restart the server";
@@ -918,6 +967,11 @@ impl Engine {
         (self.vtable.status)(self.ctx, out, stream_tokens);
     }
 
+    /// Lifetime counters and phase timings for the status routes.
+    pub fn stats(self) -> EngineStats {
+        (self.vtable.stats)(self.ctx)
+    }
+
     /// Device memory in bytes, the peak since the last reset; None when the backend keeps no count.
     pub fn memory(self, reset_peak: bool) -> Option<Memory> {
         (self.vtable.memory)(self.ctx, reset_peak)
@@ -984,6 +1038,8 @@ pub struct VTable {
     /// Ends a request between rounds; its `Finished` (Cancelled) still arrives. Unknown ids are ignored.
     pub cancel: fn(*mut c_void, Id),
     pub status: fn(*mut c_void, *mut Status, &mut [u32]),
+    /// Lifetime counters and phase timings for the status routes.
+    pub stats: fn(*mut c_void) -> EngineStats,
     /// Device memory in bytes, the peak since the last reset; None when the backend keeps no count.
     pub memory: fn(*mut c_void, bool) -> Option<Memory>,
     /// The engine's queue as a keepalive target, or None when the backend is not Metal.
@@ -1297,6 +1353,14 @@ mod tests {
         }
     }
 
+    fn fake_stats(_ctx: *mut c_void) -> EngineStats {
+        EngineStats {
+            rounds: 5,
+            rows: 12,
+            ..EngineStats::default()
+        }
+    }
+
     fn fake_memory(_ctx: *mut c_void, _reset_peak: bool) -> Option<Memory> {
         Some(Memory {
             active: 10,
@@ -1380,6 +1444,7 @@ mod tests {
         submit: fake_submit,
         cancel: fake_cancel,
         status: fake_status,
+        stats: fake_stats,
         memory: fake_memory,
         keepalive: Some(fake_keepalive),
         score: Some(fake_score),
@@ -1395,6 +1460,7 @@ mod tests {
         submit: fake_submit,
         cancel: fake_cancel,
         status: fake_status,
+        stats: fake_stats,
         memory: fake_memory,
         keepalive: None,
         score: None,

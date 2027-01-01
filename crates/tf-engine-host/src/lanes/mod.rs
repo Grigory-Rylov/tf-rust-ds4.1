@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tf_lanes::backend::{
-    Backend, BackendResult, DraftRequest, Feed, Stop, Verified, Window,
+    Backend, BackendResult, DraftRequest, EngineStats, Feed, Stop, Verified, Window,
 };
 use tf_lanes::config::Model as Facts;
 use tf_lanes::prompt_cache;
@@ -420,7 +420,9 @@ pub struct Lanes {
     used: [bool; MAX_STREAMS],
     seqs: [Vec<i32>; MAX_STREAMS],
     built: Built,
-    pub prof: Option<Profile>,
+    pub prof: Profile,
+    /// `TF_DS_PROFILE` > 0: the timings in `prof` are synced (GPU wall) and printed on exit.
+    pub prof_on: bool,
     pub fix_k: Option<usize>,
     pub served_k: ServedK,
     pub solo_overhead: bool,
@@ -465,24 +467,31 @@ impl Lanes {
             Ok(v) => v.parse().unwrap_or(0),
             Err(_) => 0,
         };
-        let prof = if prof_mode > 0 {
-            if !m.is_null() {
-                // SAFETY: the caller keeps the model alive for the Lanes lifetime; the engine thread owns it.
-                unsafe {
+        // TF_DS_STATS (off | counters | phases; default counters): the live analytics the status routes read.
+        // `phases` runs the round/prefill CUDA-event phase timer, which needs eager rounds (graphs off).
+        let stats_mode: u8 = match std::env::var("TF_DS_STATS").ok().as_deref() {
+            Some("off") => 0,
+            Some("phases") => 2,
+            Some("counters") => 1,
+            _ => 1,
+        };
+        let prof_on = prof_mode > 0;
+        let phases = prof_mode >= 2 || (stats_mode > 0 && stats_mode >= 2);
+        if !m.is_null() {
+            // SAFETY: the caller keeps the model alive for the Lanes lifetime; the engine thread owns it.
+            unsafe {
+                if prof_on {
                     (*m).prof = true;
-                    if prof_mode >= 2 {
-                        // phase timers are CUDA events on the main stream: eager rounds only
-                        (*m).graphs = None;
-                        if let Err(e) = (*m).use_phase_timer() {
-                            eprintln!("profile: phase timer unavailable: {e}");
-                        }
+                }
+                if phases {
+                    // phase timers are CUDA events on the main stream: eager rounds only
+                    (*m).graphs = None;
+                    if let Err(e) = (*m).use_phase_timer() {
+                        eprintln!("profile: phase timer unavailable: {e}");
                     }
                 }
             }
-            Some(Profile::default())
-        } else {
-            None
-        };
+        }
         Lanes {
             m,
             has_peer,
@@ -494,7 +503,8 @@ impl Lanes {
             used: [false; MAX_STREAMS],
             seqs: std::array::from_fn(|_| Vec::new()),
             built: Built::new(),
-            prof,
+            prof: Profile::default(),
+            prof_on,
             fix_k: None,
             served_k: ServedK::Off,
             solo_overhead: false,
@@ -540,7 +550,8 @@ impl Lanes {
             im.spans.clear();
             im.rows.clear();
         }
-        if let Some(p) = self.prof {
+        if self.prof_on {
+            let p = &self.prof;
             let ms = |ns: u64| ns as f64 / 1e6;
             let per = |total: f64, n: u64| if n > 0 { total / n as f64 } else { 0.0 };
             eprintln!(
@@ -785,8 +796,8 @@ impl Lanes {
         };
         let res = self.prefill_loop(s, &mut f, chunks);
         let t1 = self.model().map(|m| m.now()).unwrap_or(0);
-        if let Some(p) = self.prof.as_mut() {
-            p.prefill += t1.saturating_sub(t0);
+        if self.prof_on {
+            self.prof.prefill += t1.saturating_sub(t0);
         }
         if res.is_err() {
             self.drop_fill(f.slot);
@@ -840,9 +851,7 @@ impl Lanes {
         }
         let done = *f;
         self.drop_fill(done.slot);
-        if let Some(p) = self.prof.as_mut() {
-            p.prefills += 1;
-        }
+        self.prof.prefills += 1;
         if !done.head {
             return err(LanesError::NoPromptLogits);
         }
@@ -1286,14 +1295,15 @@ impl Lanes {
             l.nheld = 0;
         }
         let t4 = self.model().map(|m| m.now()).unwrap_or(t3);
-        if let Some(p) = self.prof.as_mut() {
+        if self.prof_on {
+            let p = &mut self.prof;
             p.send += t1.saturating_sub(t0);
             p.forward += t2.saturating_sub(t1);
             p.logits += t3.saturating_sub(t2);
             p.sample += t4.saturating_sub(t3);
-            p.rounds += 1;
-            p.rows += rows_len as u64;
         }
+        self.prof.rounds += 1;
+        self.prof.rows += rows_len as u64;
         Ok(())
     }
 
@@ -1388,11 +1398,11 @@ impl Lanes {
                 .pass(&tokens[g0..g1], &q0[g0..g1], &slots[g0..g1], steps)
                 .map_err(|e| Box::new(model_err(e)) as BoxError)?;
             let t1 = self.model().map(|m| m.now()).unwrap_or(t0);
-            if let Some(p) = self.prof.as_mut() {
-                p.pass += t1.saturating_sub(t0);
-                p.passes += 1;
-                p.pass_streams += (g1 - g0) as u64;
+            if self.prof_on {
+                self.prof.pass += t1.saturating_sub(t0);
             }
+            self.prof.passes += 1;
+            self.prof.pass_streams += (g1 - g0) as u64;
             let (drafts, confs) = {
                 let m = self.model().ok_or_else(|| Box::new(LanesError::NoDraftHead) as BoxError)?;
                 let d = m.dr.as_ref().ok_or_else(|| Box::new(LanesError::NoDraftHead) as BoxError)?;
@@ -1835,6 +1845,35 @@ impl Backend for Lanes {
 
     fn reports_fill(&self) -> bool {
         true
+    }
+
+    fn stats(&self) -> EngineStats {
+        let p = &self.prof;
+        let mut st = EngineStats {
+            rounds: p.rounds,
+            rows: p.rows,
+            forward_ns: p.forward,
+            send_ns: p.send,
+            logits_ns: p.logits,
+            sample_ns: p.sample,
+            draft_passes: p.passes,
+            draft_streams: p.pass_streams,
+            draft_pass_ns: p.pass,
+            prefills: p.prefills,
+            prefill_ns: p.prefill,
+            ..Default::default()
+        };
+        if let Some(m) = self.model() {
+            if let Some(t) = m.timer.as_deref() {
+                st.round_phases = t.ms().to_vec();
+                st.phase_rounds = t.rounds();
+            }
+            if let Some(t) = m.ptimer.as_deref() {
+                st.prefill_phases = t.ms().to_vec();
+                st.prefill_phase_rounds = t.rounds();
+            }
+        }
+        st
     }
 }
 

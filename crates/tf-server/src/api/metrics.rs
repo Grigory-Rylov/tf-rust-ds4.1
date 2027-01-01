@@ -1,6 +1,8 @@
 //! Prometheus text for GET /metrics, family for family as the Python server writes it.
 //! Mirrors `server/metrics.zig`.
 
+use tf_engine_host::lanes::round_plan::PHASES;
+
 use crate::status_routes::EngineStatus;
 
 pub const PREFIX: &str = "tensorfold:";
@@ -250,6 +252,11 @@ fn family(out: &mut String, name: &str, kind: &str, help: &str) {
 }
 
 fn gauge(out: &mut String, name: &str, kind: &str, help: &str, value: u64) {
+    family(out, name, kind, help);
+    out.push_str(&format!("{PREFIX}{name} {value}\n"));
+}
+
+fn gauge_f(out: &mut String, name: &str, kind: &str, help: &str, value: f64) {
     family(out, name, kind, help);
     out.push_str(&format!("{PREFIX}{name} {value}\n"));
 }
@@ -689,7 +696,84 @@ pub fn render(metrics: &Metrics, engine: &dyn EngineStatus, window: u32) -> Stri
             p,
         );
     }
+    engine_stats_families(&mut out, &engine.stats());
     out
+}
+
+/// The backend's lifetime counters and phase timings (`TF_DS_STATS`; phases need `phases` or `TF_DS_PROFILE=2`).
+fn engine_stats_families(out: &mut String, es: &crate::status_routes::EngineStats) {
+    if es.rounds > 0 || es.rows > 0 || es.prefills > 0 || es.draft_passes > 0 {
+        gauge(out, "dsv41_rounds_total", "counter", "Decode rounds run by the backend.", es.rounds);
+        gauge(out, "dsv41_rows_total", "counter", "Rows the backend's decode rounds verified.", es.rows);
+        gauge_f(
+            out,
+            "dsv41_rows_per_round",
+            "gauge",
+            "Average rows per decode round.",
+            if es.rounds > 0 { es.rows as f64 / es.rounds as f64 } else { 0.0 },
+        );
+        gauge_f(
+            out,
+            "dsv41_forward_ms_per_round",
+            "gauge",
+            "Average forward ms per decode round (synced under TF_DS_PROFILE).",
+            if es.rounds > 0 { es.forward_ns as f64 / 1e6 / es.rounds as f64 } else { 0.0 },
+        );
+        gauge_f(
+            out,
+            "dsv41_draft_pass_ms",
+            "gauge",
+            "Average draft pass ms (synced under TF_DS_PROFILE).",
+            if es.draft_passes > 0 { es.draft_pass_ns as f64 / 1e6 / es.draft_passes as f64 } else { 0.0 },
+        );
+        gauge_f(
+            out,
+            "dsv41_draft_streams_per_pass",
+            "gauge",
+            "Average streams per draft pass.",
+            if es.draft_passes > 0 { es.draft_streams as f64 / es.draft_passes as f64 } else { 0.0 },
+        );
+        gauge(out, "dsv41_prefills_total", "counter", "Prompt passes run by the backend.", es.prefills);
+        gauge_f(
+            out,
+            "dsv41_prefill_ms_per_call",
+            "gauge",
+            "Average prompt pass ms (synced under TF_DS_PROFILE).",
+            if es.prefills > 0 { es.prefill_ns as f64 / 1e6 / es.prefills as f64 } else { 0.0 },
+        );
+    }
+    if es.phase_rounds > 0 || es.round_phases.iter().any(|v| *v != 0.0) {
+        family(
+            out,
+            "dsv41_round_phase_ms",
+            "gauge",
+            "Decode round time by phase, ms summed over the run (CUDA events, TF_DS_STATS=phases).",
+        );
+        for (i, name) in PHASES.iter().enumerate() {
+            if es.round_phases[i] != 0.0 {
+                out.push_str(&format!(
+                    "{PREFIX}dsv41_round_phase_ms{{phase=\"{name}\"}} {}\n",
+                    es.round_phases[i]
+                ));
+            }
+        }
+    }
+    if es.prefill_phase_rounds > 0 || es.prefill_phases.iter().any(|v| *v != 0.0) {
+        family(
+            out,
+            "dsv41_prefill_phase_ms",
+            "gauge",
+            "Prompt pass time by phase, ms summed over the run (CUDA events, TF_DS_STATS=phases).",
+        );
+        for (i, name) in PHASES.iter().enumerate() {
+            if es.prefill_phases[i] != 0.0 {
+                out.push_str(&format!(
+                    "{PREFIX}dsv41_prefill_phase_ms{{phase=\"{name}\"}} {}\n",
+                    es.prefill_phases[i]
+                ));
+            }
+        }
+    }
 }
 
 /// GET /metrics: Prometheus text, version 0.0.4.
@@ -718,6 +802,7 @@ mod tests {
         memory: Option<(u64, u64, u64, u64, Option<u64>)>,
         prompt_cache: bool,
         preemptions: Option<u64>,
+        stats: crate::status_routes::EngineStats,
     }
 
     impl Default for StubEngine {
@@ -730,6 +815,7 @@ mod tests {
                 memory: None,
                 prompt_cache: false,
                 preemptions: None,
+                stats: crate::status_routes::EngineStats::default(),
             }
         }
     }
@@ -764,6 +850,10 @@ mod tests {
                 prompt_cache: self.prompt_cache,
                 ..Default::default()
             }
+        }
+
+        fn stats(&self) -> crate::status_routes::EngineStats {
+            self.stats
         }
     }
 
@@ -818,6 +908,42 @@ mod tests {
             Some(0.012)
         );
         assert_eq!(m.tpot_value(Some(5), Some(1), 3), Some(0.0));
+    }
+
+    #[test]
+    fn render_engine_stats_families_reports_counters_and_phases() {
+        let mut eng = StubEngine::default();
+        eng.stats = crate::status_routes::EngineStats {
+            rounds: 10,
+            rows: 25,
+            forward_ns: 500_000_000,
+            draft_passes: 4,
+            draft_streams: 8,
+            draft_pass_ns: 20_000_000,
+            prefills: 2,
+            prefill_ns: 1_000_000_000,
+            phase_rounds: 10,
+            prefill_phase_rounds: 2,
+            ..Default::default()
+        };
+        eng.stats.round_phases[7] = 300.0; // moe
+        eng.stats.prefill_phases[2] = 120.0; // engram
+        let text = render(&Metrics::default(), &eng, 4096);
+        assert!(text.contains("tensorfold:dsv41_rounds_total 10\n"));
+        assert!(text.contains("tensorfold:dsv41_rows_total 25\n"));
+        assert!(text.contains("tensorfold:dsv41_rows_per_round 2.5\n"));
+        assert!(text.contains("tensorfold:dsv41_forward_ms_per_round 50\n"));
+        assert!(text.contains("tensorfold:dsv41_draft_pass_ms 5\n"));
+        assert!(text.contains("tensorfold:dsv41_draft_streams_per_pass 2\n"));
+        assert!(text.contains("tensorfold:dsv41_prefills_total 2\n"));
+        assert!(text.contains("tensorfold:dsv41_prefill_ms_per_call 500\n"));
+        assert!(text.contains("tensorfold:dsv41_round_phase_ms{phase=\"moe\"} 300\n"));
+        assert!(text.contains("tensorfold:dsv41_prefill_phase_ms{phase=\"engram\"} 120\n"));
+
+        // A backend that counts nothing shows no engine families.
+        let plain = render(&Metrics::default(), &StubEngine::default(), 4096);
+        assert!(!plain.contains("dsv41_rounds_total"));
+        assert!(!plain.contains("dsv41_round_phase_ms"));
     }
 
     #[test]

@@ -1257,6 +1257,7 @@ static VTABLE: api::VTable = api::VTable {
     submit: LaneHost::submit_fn,
     cancel: LaneHost::cancel_fn,
     status: status::read,
+    stats: status::stats,
     memory: LaneHost::memory_fn,
     keepalive: Some(LaneHost::keepalive_fn),
     score: None,

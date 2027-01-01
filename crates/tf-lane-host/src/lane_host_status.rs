@@ -56,6 +56,18 @@ pub fn read(ctx: *mut c_void, out: *mut api::Status, stream_tokens: &mut [u32]) 
     }
 }
 
+/// Engine.stats: the backend's lifetime counters and phase timings, read under the host's lock.
+pub fn stats(ctx: *mut c_void) -> api::EngineStats {
+    let h = ctx as *mut LaneHost;
+    // SAFETY: `ctx` is the live LaneHost; the lock serializes shared state with the engine thread.
+    let _g = unsafe { (*h).mutex.lock() };
+    // SAFETY: `core` is the lane core the host serves and lives as long as the host.
+    let s = unsafe { (*h).core.as_ref() }
+        .map(|c| c.backend.stats())
+        .unwrap_or_default();
+    s.into()
+}
+
 /// A job whose prompt pass has not reported yet is filling; the engine thread publishes that with `fill_on`.
 fn fill_totals(h: &LaneHost, out: &mut api::Status) {
     let mut total: u64 = 0;

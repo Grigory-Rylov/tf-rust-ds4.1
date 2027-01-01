@@ -1,6 +1,7 @@
 //! Pure response builders for `/health`, `/v1/models`, `/metrics`, and `/stats`.
 //! Mirrors `status_routes.zig` and the response-shaping half of `live.zig`.
 
+use tf_engine_host::lanes::round_plan::{PHASE_COUNT, PHASES};
 use tf_json::{Object, Value};
 
 use crate::identity::Identity;
@@ -34,6 +35,28 @@ pub struct Memory {
     pub limit: Option<u64>,
 }
 
+/// The engine's lifetime counters and phase timings (`/stats`'s "engine" object, `/metrics` gauges).
+/// Timings are only meaningful while `TF_DS_PROFILE` syncs the round (`prof`), phases while
+/// `TF_DS_STATS=phases` runs the CUDA-event phase timer.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EngineStats {
+    pub rounds: u64,
+    pub rows: u64,
+    pub forward_ns: u64,
+    pub send_ns: u64,
+    pub logits_ns: u64,
+    pub sample_ns: u64,
+    pub draft_passes: u64,
+    pub draft_streams: u64,
+    pub draft_pass_ns: u64,
+    pub prefills: u64,
+    pub prefill_ns: u64,
+    pub phase_rounds: u64,
+    pub prefill_phase_rounds: u64,
+    pub round_phases: [f64; PHASE_COUNT],
+    pub prefill_phases: [f64; PHASE_COUNT],
+}
+
 /// Engine capabilities named by `/health` and `/v1/models`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Info {
@@ -52,6 +75,10 @@ pub trait EngineStatus {
     /// Current and lifetime peak process footprint where the platform counts it (macOS Metal); None elsewhere.
     fn process_footprint(&self) -> Option<(u64, u64)> {
         None
+    }
+    /// Lifetime counters and phase timings of the backend (empty when the engine does not count them).
+    fn stats(&self) -> EngineStats {
+        EngineStats::default()
     }
 }
 
@@ -296,11 +323,70 @@ pub fn models_response(config: &ServerConfig, engine: &dyn EngineStatus, created
     )
 }
 
-/// `/stats`'s JSON body, matching the dashboard's field names.
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+fn ms3(ns: u64) -> Value {
+    Value::Float(round3(ns as f64 / 1e6))
+}
+
+fn per(n: f64, d: u64) -> Value {
+    Value::Float(if d > 0 { round3(n / d as f64) } else { 0.0 })
+}
+
+fn phases_value(phases: &[f64; PHASE_COUNT]) -> Value {
+    let mut entries = Vec::new();
+    for (i, name) in PHASES.iter().enumerate() {
+        if phases[i] != 0.0 {
+            entries.push((*name, Value::Float(round3(phases[i]))));
+        }
+    }
+    obj(entries)
+}
+
+/// `/stats`'s `"engine"` object: the backend's lifetime counters and phase timings.
+pub fn engine_stats_value(e: &EngineStats) -> Value {
+    let mut fields = vec![
+        ("rounds", int(e.rounds)),
+        ("rows", int(e.rows)),
+        ("rows_per_round", per(e.rows as f64, e.rounds)),
+        ("forward_ms", ms3(e.forward_ns)),
+        ("send_ms", ms3(e.send_ns)),
+        ("logits_ms", ms3(e.logits_ns)),
+        ("sample_ms", ms3(e.sample_ns)),
+        ("draft_passes", int(e.draft_passes)),
+        ("draft_streams_per_pass", per(e.draft_streams as f64, e.draft_passes)),
+        ("draft_pass_ms", ms3(e.draft_pass_ns)),
+        ("prefills", int(e.prefills)),
+        ("prefill_ms", ms3(e.prefill_ns)),
+    ];
+    if e.phase_rounds > 0 || e.round_phases.iter().any(|v| *v != 0.0) {
+        fields.push(("phase_rounds", int(e.phase_rounds)));
+        fields.push(("phases", phases_value(&e.round_phases)));
+    }
+    if e.prefill_phase_rounds > 0 || e.prefill_phases.iter().any(|v| *v != 0.0) {
+        fields.push(("prefill_phase_rounds", int(e.prefill_phase_rounds)));
+        fields.push(("prefill_phases", phases_value(&e.prefill_phases)));
+    }
+    obj(fields)
+}
+
+/// `/stats`'s JSON body, matching the dashboard's field names (without engine stats).
 pub fn stats_snapshot(
     status: &Status,
     memory: Option<&Memory>,
     counters: &StatsCounters,
+) -> Value {
+    stats_snapshot_with_engine(status, memory, counters, &EngineStats::default())
+}
+
+/// `/stats`'s JSON body including the backend's lifetime counters and phase timings.
+pub fn stats_snapshot_with_engine(
+    status: &Status,
+    memory: Option<&Memory>,
+    counters: &StatsCounters,
+    engine_stats: &EngineStats,
 ) -> Value {
     let mut fields = vec![
         ("running", int(status.running)),
@@ -348,6 +434,7 @@ pub fn stats_snapshot(
         None => obj(Vec::new()),
     };
     fields.push(("memory", mem));
+    fields.push(("engine", engine_stats_value(engine_stats)));
     obj(fields)
 }
 
@@ -362,7 +449,7 @@ pub fn stats_response(
     }
     let (status, _) = engine.status();
     let memory = engine.memory(false);
-    let body = stats_snapshot(&status, memory.as_ref(), counters);
+    let body = stats_snapshot_with_engine(&status, memory.as_ref(), counters, &engine.stats());
     router::send_value(200, &body)
 }
 
@@ -502,6 +589,7 @@ mod tests {
         status: Status,
         memory: Option<Memory>,
         info: Info,
+        stats: EngineStats,
     }
 
     impl FakeEngine {
@@ -510,6 +598,7 @@ mod tests {
                 status: Status::default(),
                 memory: None,
                 info: Info::default(),
+                stats: EngineStats::default(),
             }
         }
     }
@@ -525,6 +614,17 @@ mod tests {
 
         fn info(&self) -> Info {
             self.info.clone()
+        }
+
+        fn stats(&self) -> EngineStats {
+            self.stats
+        }
+    }
+
+    fn float_value(v: &Value) -> Option<f64> {
+        match v {
+            Value::Float(f) => Some(*f),
+            _ => None,
         }
     }
 
@@ -753,6 +853,55 @@ mod tests {
             with_memory.get(b"decode_rounds_total").and_then(int_text),
             Some(&b"7"[..])
         );
+    }
+
+    #[test]
+    fn stats_snapshot_reports_the_engine_counters_and_phases() {
+        let counters = StatsCounters::default();
+        let mut es = EngineStats::default();
+        es.rounds = 4;
+        es.rows = 10;
+        es.forward_ns = 40_000_000;
+        es.draft_passes = 2;
+        es.draft_streams = 4;
+        es.draft_pass_ns = 8_000_000;
+        es.prefills = 1;
+        es.prefill_ns = 15_000_000;
+        es.phase_rounds = 4;
+        es.round_phases[7] = 12.5; // moe
+        es.prefill_phase_rounds = 1;
+        es.prefill_phases[2] = 3.25; // engram
+        let v = stats_snapshot_with_engine(&Status::default(), None, &counters, &es);
+        let engine = v.get(b"engine").and_then(Value::as_object).unwrap();
+        assert_eq!(engine.get(b"rounds").and_then(int_text), Some(&b"4"[..]));
+        assert_eq!(engine.get(b"rows").and_then(int_text), Some(&b"10"[..]));
+        assert_eq!(engine.get(b"rows_per_round").and_then(float_value), Some(2.5));
+        assert_eq!(engine.get(b"forward_ms").and_then(float_value), Some(40.0));
+        assert_eq!(engine.get(b"draft_streams_per_pass").and_then(float_value), Some(2.0));
+        assert_eq!(engine.get(b"prefill_ms").and_then(float_value), Some(15.0));
+        let phases = engine.get(b"phases").and_then(Value::as_object).unwrap();
+        assert_eq!(phases.get(b"moe").and_then(float_value), Some(12.5));
+        assert!(phases.get(b"start").is_none());
+        let prefill = engine.get(b"prefill_phases").and_then(Value::as_object).unwrap();
+        assert_eq!(prefill.get(b"engram").and_then(float_value), Some(3.25));
+
+        // Without the phase timer the phase fields are absent; an engine that counts nothing reports zeros.
+        let plain = stats_snapshot(&Status::default(), None, &counters);
+        let e2 = plain.get(b"engine").and_then(Value::as_object).unwrap();
+        assert_eq!(e2.get(b"rounds").and_then(int_text), Some(&b"0"[..]));
+        assert!(e2.get(b"phases").is_none());
+        assert!(e2.get(b"phase_rounds").is_none());
+        assert!(e2.get(b"prefill_phases").is_none());
+
+        // The /stats route carries the engine's stats through.
+        let mut engine = FakeEngine::new();
+        engine.stats = es;
+        let mut cfg = config();
+        cfg.dashboard = true;
+        let shown = stats_response(&cfg, &engine, &counters);
+        let body = String::from_utf8(shown.body).unwrap();
+        assert!(body.contains("\"engine\": {"));
+        assert!(body.contains("\"moe\": 12.5"));
     }
 
     #[test]

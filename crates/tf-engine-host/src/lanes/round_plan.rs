@@ -111,6 +111,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn phase_count_matches_the_lanes_constant() {
+        assert_eq!(PHASE_COUNT, tf_lanes::backend::PHASE_COUNT);
+    }
+
+    #[test]
     fn phase_names_match_the_enum_order() {
         assert_eq!(PHASES.len(), PHASE_COUNT);
         assert_eq!(Phase::Start.index(), 0);

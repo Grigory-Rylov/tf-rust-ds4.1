@@ -252,6 +252,30 @@ impl<'a> DraftRequest<'a> {
     }
 }
 
+/// The number of round/prefill phases (matches `tf-engine-host`'s `round_plan::PHASES`).
+pub const PHASE_COUNT: usize = 20;
+
+/// Lifetime counters and phase timings of a backend (live analytics: `/stats`, `/metrics`).
+/// The phase vectors are empty while the phase timer is off (`TF_DS_STATS=phases` or `TF_DS_PROFILE=2`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EngineStats {
+    pub rounds: u64,
+    pub rows: u64,
+    pub forward_ns: u64,
+    pub send_ns: u64,
+    pub logits_ns: u64,
+    pub sample_ns: u64,
+    pub draft_passes: u64,
+    pub draft_streams: u64,
+    pub draft_pass_ns: u64,
+    pub prefills: u64,
+    pub prefill_ns: u64,
+    pub round_phases: Vec<f64>,
+    pub phase_rounds: u64,
+    pub prefill_phases: Vec<f64>,
+    pub prefill_phase_rounds: u64,
+}
+
 /// What the round loop asks a backend to compute.
 ///
 /// Zig used a pointer plus a vtable; the optional callbacks that were nullable there are default methods here.
@@ -359,6 +383,11 @@ pub trait Backend {
     /// The backend stores `Stream.fill_at` as its pass runs: the status reader may count its fill totals.
     fn reports_fill(&self) -> bool {
         false
+    }
+
+    /// Lifetime counters and phase timings for the status routes (`/stats`, `/metrics`).
+    fn stats(&self) -> EngineStats {
+        EngineStats::default()
     }
 
     /// `prefill_step` holds one prompt pass at a time: while a pass fills, the host admits no other request, so
@@ -586,6 +615,14 @@ mod tests {
         assert!(m.opening(&mut s).is_err());
         assert_eq!((m.prefills, m.firsts, m.reads, m.releases), (1, 0, 0, 1));
         assert!(s.emitted().is_empty());
+    }
+
+    #[test]
+    fn a_backend_that_counts_nothing_reports_empty_stats() {
+        let m = Mock::new();
+        assert_eq!(m.stats(), EngineStats::default());
+        assert_eq!(m.stats().rounds, 0);
+        assert!(m.stats().round_phases.is_empty());
     }
 
     #[test]

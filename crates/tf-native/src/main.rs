@@ -24,8 +24,8 @@ use tf_server::identity::Identity;
 use tf_server::key_store::Store as KeyStore;
 use tf_server::metrics::Metrics;
 use tf_server::status_routes::{
-    EngineStatus, Info as StatusInfo, Memory as StatusMemory, ServerConfig,
-    Status as ServerStatus,
+    EngineStats as StatusEngineStats, EngineStatus, Info as StatusInfo, Memory as StatusMemory,
+    ServerConfig, Status as ServerStatus,
 };
 use tf_server::token_routes::{TokenizeError, Tokenizer as TokenizerTrait};
 use tf_server::{serve_connection_with, Request, Response};
@@ -197,6 +197,27 @@ impl EngineStatus for LaneEngine {
             policy: self.info.policy.clone(),
             vision: self.info.vision.is_some() || self.info.lane_vision.is_some(),
             prompt_cache: self.info.prompt_cache,
+        }
+    }
+
+    fn stats(&self) -> StatusEngineStats {
+        let s = self.api.stats();
+        StatusEngineStats {
+            rounds: s.rounds,
+            rows: s.rows,
+            forward_ns: s.forward_ns,
+            send_ns: s.send_ns,
+            logits_ns: s.logits_ns,
+            sample_ns: s.sample_ns,
+            draft_passes: s.draft_passes,
+            draft_streams: s.draft_streams,
+            draft_pass_ns: s.draft_pass_ns,
+            prefills: s.prefills,
+            prefill_ns: s.prefill_ns,
+            phase_rounds: s.phase_rounds,
+            prefill_phase_rounds: s.prefill_phase_rounds,
+            round_phases: s.round_phases,
+            prefill_phases: s.prefill_phases,
         }
     }
 }
