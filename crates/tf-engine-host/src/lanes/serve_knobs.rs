@@ -250,15 +250,28 @@ pub fn gm_v3<E: Env + ?Sized>(get: &E) -> Result<bool> {
     ))
 }
 
-/// TF_DSV41_EXPERT_TOPP (unset: off): the router's expert top-p prune; the Rust router has no prune (reported).
+/// TF_DSV41_EXPERT_TOPP (unset or 0: off): the router's expert top-p prune (`router_gemv.cu`'s folded `Prune`);
+/// (0, 1] keeps the row's K weights until the cumulative mass reaches `topp` (at least `min_k = 3`); anything else
+/// is refused.
 pub fn expert_topp<E: Env + ?Sized>(get: &E) -> Result<Option<f64>> {
-    match raw(get, "TF_DSV41_EXPERT_TOPP") {
-        None => Ok(None),
-        Some(v) => {
-            let x = env(environment::value_f64("TF_DSV41_EXPERT_TOPP", Some(&v), 0.0))?;
-            Ok(Some(x))
-        }
+    let Some(v) = raw(get, "TF_DSV41_EXPERT_TOPP") else {
+        return Ok(None);
+    };
+    let x = env(environment::value_f64("TF_DSV41_EXPERT_TOPP", Some(&v), 0.0))?;
+    if x == 0.0 {
+        Ok(None)
+    } else if x > 0.0 && x <= 1.0 {
+        Ok(Some(x))
+    } else {
+        Err(KnobError::InvalidEnvironment)
     }
+}
+
+/// TF_DSV41_ROUTER (gemv | triton | auto; unset or blank: auto): the decode MoE's router. `auto` takes the native
+/// gemv router when `router_gemv::DEFAULT_GEMV` is set or the top-p prune is requested, else the Triton route.
+pub fn router<E: Env + ?Sized>(get: &E) -> Result<crate::cuda::router_gemv::RouterMode> {
+    let raw = raw(get, "TF_DSV41_ROUTER");
+    crate::cuda::router_gemv::RouterMode::parse(raw.as_deref()).ok_or(KnobError::InvalidEnvironment)
 }
 
 /// TF_DSV41_SAMP_BATCH (0 / 1, default 0): batched keyed sampling segments (the Rust samples on the host).

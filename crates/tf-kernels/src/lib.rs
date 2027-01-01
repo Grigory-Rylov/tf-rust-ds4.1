@@ -27,6 +27,9 @@ pub static GLUE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/glue.fatbin")
 pub static L2PF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/l2pf.fatbin"));
 /// `l2pace.cu`: `dsv41_l2pace::paced_kernel`, a site's table touched into L2 at a paced rate.
 pub static L2PACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/l2pace.fatbin"));
+/// `router_gemv.cu`: the native MoE router (`dsv41_rg::gemv_kernel` / `narrow_kernel`: gate GEMV, bias, top-K
+/// and the folded top-p prune), the served Zig's `dsv41_router_gemv` image.
+pub static ROUTER_GEMV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/router_gemv.fatbin"));
 
 /// The images the prompt engine's modules load, by the names `ops::Ops::load`, `exact::Exact::load` and the model use.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +52,7 @@ pub struct KernelImages<'a> {
     pub glue: &'a [u8],
     pub l2pf: &'a [u8],
     pub l2pace: &'a [u8],
+    pub router_gemv: &'a [u8],
 }
 
 impl<'a> KernelImages<'a> {
@@ -73,6 +77,7 @@ impl<'a> KernelImages<'a> {
             glue: GLUE,
             l2pf: L2PF,
             l2pace: L2PACE,
+            router_gemv: ROUTER_GEMV,
         }
     }
 }
@@ -105,6 +110,7 @@ mod tests {
             ("glue", GLUE),
             ("l2pf", L2PF),
             ("l2pace", L2PACE),
+            ("router_gemv", ROUTER_GEMV),
         ] {
             assert!(image.len() > 16, "{name} is empty");
             assert_eq!(&image[..4], &[0x50, 0xed, 0x55, 0xba], "{name} is not a CUDA fatbin");

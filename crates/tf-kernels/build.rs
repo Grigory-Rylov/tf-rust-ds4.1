@@ -167,6 +167,13 @@ const KERNELS: &[Kernel] = &[
         include: Some("cuda"),
         arch_specific: false,
     },
+    Kernel {
+        name: "router_gemv",
+        source: "cuda/deepseek_v41/router_gemv.cu",
+        flags: &["-O3"],
+        include: Some("cuda"),
+        arch_specific: false,
+    },
 ];
 
 fn nvcc() -> String {

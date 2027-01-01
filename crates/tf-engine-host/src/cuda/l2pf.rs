@@ -565,6 +565,7 @@ mod tests {
             idx_wk: None,
             idx_k_norm: 0,
             gate_w: 0x8000,
+            gate_w_bf16: 0,
             gate_b: 0x9000,
             gate_b_vl: 0,
             experts: Experts {

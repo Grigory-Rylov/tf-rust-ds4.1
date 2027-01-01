@@ -35,6 +35,7 @@ use crate::l2pf::{self, Mode, Site, Sites, Span, Table};
 use crate::ops::Prefetch;
 use crate::prompt::{self, Arena, Caches, Chunk, EngramHost, Engine, Rope, Shared};
 use crate::round_glue;
+use crate::router_gemv;
 use crate::tri::{self, TritonLaunch};
 use crate::tri_attn;
 use crate::tri_basic;
@@ -186,9 +187,10 @@ pub struct Round<'a> {
     pub pa: u64,  // fp32 [R, D]
     pub ga: u64,  // fp32 [world, R, D]
     // MoE
-    pub gl: u64,   // fp32 [R, D / 256, experts]: the gate's chunk sums
+    pub gl: u64,   // fp32 [R, D / 256, experts]: the gate's chunk sums (the gemv router's [R, E] logits fit)
     pub pick: u64, // int32 [R, slots]
     pub mw: u64,   // fp32 [R, slots]
+    pub router_cnt: u64, // int32 [128]: the gemv router's per-row-tile counters, 0 between launches
     pub pm: u64,   // fp32 [R, D]
     pub gm: u64,   // fp32 [world, R, D]
     // Engram
@@ -317,6 +319,7 @@ impl<'a> Round<'a> {
             gl: a.take(rows * (d / 256) * c.experts as usize * 4)?,
             pick: a.take(rows * e.slots() * 4)?,
             mw: a.take(rows * e.slots() * 4)?,
+            router_cnt: a.take(router_gemv::CNT_MAX * 4)?,
             pm: a.take(rows * d * 4)?,
             gm: a.take(e.world * rows * d * 4)?,
             e_in: 0,
@@ -352,6 +355,7 @@ impl<'a> Round<'a> {
         rd.ids = rd.inputs;
         rd.pos = rd.inputs;
         prompt::fill(e, rd.zero, 0, 8)?;
+        prompt::fill(e, rd.router_cnt, 0, router_gemv::CNT_MAX * 4)?;
         {
             // topk_select_pruned's `every`: a visible count past every tile position (torch.full, each call)
             let ev = [tri_index::EVERY_VIS; MAX_ROWS];
@@ -1456,32 +1460,88 @@ fn moe<'a>(
     let c = e.c;
     let r = rd.r;
     let sl = e.slots();
-    let (l, kc) = tri_norm::rowmm_gate(
-        e.t,
-        rd.x,
-        c.hidden as usize,
-        lay.gate_w,
-        rd.gl,
-        r,
-        c.hidden as usize,
-        c.experts as usize,
-    );
-    e.run_triton(&l)?;
-    let l = tri_norm::route(
-        e.t,
-        rd.gl,
-        kc,
-        lay.gate_b,
-        c.topk as usize,
-        c.routed_scale,
-        lay.experts.count as usize - 1,
-        rd.pick,
-        rd.mw,
-        r,
-        c.experts as usize,
-        sl,
-    );
-    e.run_triton(&l)?;
+    let mut routed = false;
+    // TF_DSV41_ROUTER / TF_DSV41_EXPERT_TOPP: the native gemv router (gate GEMV + top-K + the folded prune) when its
+    // image loaded and the shape fits; otherwise the Triton rowmm_gate + route below.
+    if let Some(k) = e.router_gemv {
+        let want = router_gemv::use_gemv(
+            e.router_mode,
+            router_gemv::DEFAULT_GEMV,
+            e.expert_topp.is_some(),
+        );
+        let topk = c.topk as usize;
+        let experts = c.experts as usize;
+        let table = lay.experts.count as usize;
+        if want
+            && lay.gate_w_bf16 != 0
+            && router_gemv::plan(r, experts, topk, sl, c.hidden as usize, c.hidden as usize, table).is_ok()
+        {
+            let prune = match e.expert_topp {
+                Some(topp) => router_gemv::Prune {
+                    min_w: 0.0,
+                    topp: topp as f32,
+                    scale: c.routed_scale,
+                    min_k: 3,
+                    orig: 0,
+                    drop: table as i32,
+                    dup: 0,
+                    on: 1,
+                },
+                None => router_gemv::Prune::default(),
+            };
+            // no prune: the weights stay fp32, the Triton route's contract; prune: prune_row then the kit rounding
+            let kit = prune.on != 0;
+            router_gemv::route(
+                k,
+                e.s,
+                rd.x,
+                c.hidden as usize,
+                lay.gate_w_bf16,
+                lay.gate_b,
+                rd.pick,
+                rd.mw,
+                rd.gl,
+                rd.router_cnt,
+                r,
+                experts,
+                topk,
+                sl,
+                c.routed_scale,
+                kit,
+                prune,
+                0.0,
+            )?;
+            routed = true;
+        }
+    }
+    if !routed {
+        let (l, kc) = tri_norm::rowmm_gate(
+            e.t,
+            rd.x,
+            c.hidden as usize,
+            lay.gate_w,
+            rd.gl,
+            r,
+            c.hidden as usize,
+            c.experts as usize,
+        );
+        e.run_triton(&l)?;
+        let l = tri_norm::route(
+            e.t,
+            rd.gl,
+            kc,
+            lay.gate_b,
+            c.topk as usize,
+            c.routed_scale,
+            lay.experts.count as usize - 1,
+            rd.pick,
+            rd.mw,
+            r,
+            c.experts as usize,
+            sl,
+        );
+        e.run_triton(&l)?;
+    }
     rd.mark(e, Phase::MRt)?;
     exl3_experts::decode(
         e.ex,

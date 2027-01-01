@@ -69,6 +69,7 @@ pub use cuda::ops;
 pub use cuda::pfdense;
 pub use cuda::qmmf;
 pub use cuda::rdma_plan;
+pub use cuda::router_gemv;
 pub use cuda::rowmode;
 pub use cuda::rowtab;
 pub use cuda::sampling;

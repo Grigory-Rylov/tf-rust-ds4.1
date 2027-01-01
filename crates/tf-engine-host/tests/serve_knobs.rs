@@ -2,10 +2,11 @@
 
 use tf_config::Config;
 use tf_engine_host::knob_types::{KnobError, PfDense};
+use tf_engine_host::router_gemv::RouterMode;
 use tf_engine_host::serve_knobs::{
-    float_linear, gm_v2, gm_v3, kv_norm_store, pf_dense, pf_dense_fp8, prefill_mode, prefill_rows,
-    prefetch_ahead, prompt_split, prompt_tail, router_group_rot, stream_scratch, x3ld_epi,
-    x3ld_epi_pd, PrefillMode, PromptTail,
+    expert_topp, float_linear, gm_v2, gm_v3, kv_norm_store, pf_dense, pf_dense_fp8, prefill_mode,
+    prefill_rows, prefetch_ahead, prompt_split, prompt_tail, router, router_group_rot,
+    stream_scratch, x3ld_epi, x3ld_epi_pd, PrefillMode, PromptTail,
 };
 use tf_engine_host::x3gm::GmMode;
 
@@ -59,6 +60,36 @@ fn x3ld_epi_defaults_to_the_served_env_and_pd_is_1_or_2() {
         assert_eq!(
             x3ld_epi_pd(&get_from(&[("TF_DSV41_X3LD_EPI_PD", bad)])),
             Err(KnobError::InvalidEnvironment)
+        );
+    }
+}
+
+#[test]
+fn router_mode_defaults_to_auto_and_expert_topp_accepts_only_zero_or_the_unit_interval() {
+    let empty: &[(&str, &str)] = &[];
+    assert_eq!(router(&get_from(empty)).unwrap(), RouterMode::Auto);
+    assert_eq!(router(&get_from(&[("TF_DSV41_ROUTER", "gemv")])).unwrap(), RouterMode::Gemv);
+    assert_eq!(router(&get_from(&[("TF_DSV41_ROUTER", " triton ")])).unwrap(), RouterMode::Triton);
+    assert_eq!(router(&get_from(&[("TF_DSV41_ROUTER", "auto")])).unwrap(), RouterMode::Auto);
+    assert_eq!(
+        router(&get_from(&[("TF_DSV41_ROUTER", "other")])),
+        Err(KnobError::InvalidEnvironment)
+    );
+    assert_eq!(expert_topp(&get_from(empty)).unwrap(), None);
+    assert_eq!(expert_topp(&get_from(&[("TF_DSV41_EXPERT_TOPP", "0")])).unwrap(), None);
+    assert_eq!(
+        expert_topp(&get_from(&[("TF_DSV41_EXPERT_TOPP", "0.85")])).unwrap(),
+        Some(0.85)
+    );
+    assert_eq!(
+        expert_topp(&get_from(&[("TF_DSV41_EXPERT_TOPP", "1")])).unwrap(),
+        Some(1.0)
+    );
+    for bad in ["-0.5", "1.5", "nan", "text"] {
+        assert_eq!(
+            expert_topp(&get_from(&[("TF_DSV41_EXPERT_TOPP", bad)])),
+            Err(KnobError::InvalidEnvironment),
+            "TF_DSV41_EXPERT_TOPP={bad}"
         );
     }
 }

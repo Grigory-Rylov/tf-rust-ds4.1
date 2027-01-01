@@ -218,7 +218,7 @@ pub fn bf16_widen(h: u16) -> f32 {
     f32::from_bits((h as u32) << 16)
 }
 
-fn f16_widen(h: u16) -> f32 {
+pub(crate) fn f16_widen(h: u16) -> f32 {
     let sign = ((h & 0x8000) as u32) << 16;
     let exp = (h >> 10) & 0x1f;
     let frac = (h & 0x03ff) as u32;
@@ -239,6 +239,18 @@ fn f16_widen(h: u16) -> f32 {
     } else {
         f32::from_bits(sign | (((exp as u32) + 112) << 23) | (frac << 13))
     }
+}
+
+/// A tensor of fp16 values rounded fp32 -> bf16 (the Zig named pack's `Out::Bf16`), little-endian, same length.
+pub fn f16_to_bf16_bytes(src: &[u8]) -> Vec<u8> {
+    assert!(src.len() % 2 == 0);
+    let mut out = vec![0u8; src.len()];
+    for (i, c) in src.chunks_exact(2).enumerate() {
+        let h = u16::from_le_bytes([c[0], c[1]]);
+        let b = bf16_round(f16_widen(h));
+        out[2 * i..2 * i + 2].copy_from_slice(&b.to_le_bytes());
+    }
+    out
 }
 
 /// One stored element as fp32 (bf16, fp16 and fp32 storage).

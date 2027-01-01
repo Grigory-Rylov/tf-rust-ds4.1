@@ -59,6 +59,7 @@ pub mod ops;
 pub mod pfdense;
 pub mod qmmf;
 pub mod rdma_plan;
+pub mod router_gemv;
 pub mod rowmode;
 pub mod rowtab;
 pub mod sampling;

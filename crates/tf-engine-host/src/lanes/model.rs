@@ -40,6 +40,7 @@ use crate::model_plan::{self, ModelPlanError};
 use crate::ops::{self, Ops};
 use crate::pfdense;
 use crate::prompt::{self, Arena, Caches, Chunk, EngramHost, Engine, Rope, Shared, Span};
+use crate::router_gemv;
 use crate::dsv41_sampling;
 use crate::x3gm;
 use crate::x3ld;
@@ -433,6 +434,11 @@ pub struct Model<'a> {
     /// l2pf.cu / l2pace.cu: the table-based L2 prefetch kernels and their settings (`TF_DSV41_L2PF`).
     pub l2pf: l2pf::Kernels<'a>,
     pub l2pf_settings: l2pf::Settings,
+    /// router_gemv.cu's native MoE router (`TF_DSV41_ROUTER`; None: the Triton route) and the expert top-p prune
+    /// (`TF_DSV41_EXPERT_TOPP`; None: off).
+    pub router_gemv: Option<router_gemv::Kernels<'a>>,
+    pub router_mode: router_gemv::RouterMode,
+    pub expert_topp: Option<f64>,
     /// The device's SM count (`tfl2pf`'s grid cap).
     pub sms: u32,
     pub streams: usize,
@@ -550,6 +556,11 @@ impl<'a> Model<'a> {
         let ix = rank_cache::open(&cache_path)?;
         let cache_file = File::open(&cache_path)?;
         let sp = Split::new(o.rank, o.world);
+        // TF_DSV41_ROUTER / TF_DSV41_EXPERT_TOPP decide whether the native router (and its bf16 gate) is built.
+        let router_mode = serve_knobs::router(&environment::ProcessEnv)?;
+        let expert_topp = serve_knobs::expert_topp(&environment::ProcessEnv)?;
+        let want_gemv =
+            router_gemv::use_gemv(router_mode, router_gemv::DEFAULT_GEMV, expert_topp.is_some());
         let mut dev = CudaDevice::new(driver);
         let w = weights::load(
             &mut dev,
@@ -561,6 +572,7 @@ impl<'a> Model<'a> {
             sp,
             o.drafts,
             o.config.load_direct,
+            want_gemv,
         )?;
         if o.drafts && w.dspark.is_none() {
             return Err(EngineError::NoDrafter);
@@ -645,6 +657,29 @@ impl<'a> Model<'a> {
         // l2pf.cu / l2pace.cu: the table-based L2 prefetch (`TF_DSV41_L2PF`) and its per-site budgets/pace
         let l2pf_kernels = l2pf::Kernels::load(driver, tf_kernels::L2PF, tf_kernels::L2PACE)?;
         let l2pf_settings = serve_knobs::l2pf(&environment::ProcessEnv)?;
+        // router_gemv.cu: the native MoE router (optional: a missing image or symbol falls back to the Triton route)
+        let router_gemv = if want_gemv {
+            match router_gemv::Kernels::load(driver, tf_kernels::ROUTER_GEMV) {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    eprintln!("router: native gemv router unavailable ({e}); falling back to the Triton route");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let router_on = router_gemv.is_some();
+        if router_on {
+            eprintln!(
+                "router: native gemv route (mode {router_mode:?}, expert_topp {expert_topp:?})"
+            );
+        } else if expert_topp.is_some() {
+            eprintln!(
+                "router: TF_DSV41_EXPERT_TOPP={} requested but the native router is off or unavailable; the prune is not applied",
+                expert_topp.unwrap()
+            );
+        }
         // sampling.cu / glue.cu: the DSpark device chain, candidates and full-vocab Markov chain (symbols optional)
         let sampling = dsv41_sampling::SamplingKernels::load(driver, tf_kernels::SAMPLING);
         let glue = dsv41_sampling::GlueKernels::load(driver, tf_kernels::GLUE);
@@ -667,9 +702,6 @@ impl<'a> Model<'a> {
         }
         if serve_knobs::sampled_cal(&environment::ProcessEnv)? {
             eprintln!("sampling: TF_DSV41_SAMPLED_CAL is not in this build (the cost table is fixed)");
-        }
-        if let Some(v) = serve_knobs::expert_topp(&environment::ProcessEnv)? {
-            eprintln!("router: TF_DSV41_EXPERT_TOPP={v} is not in this build (no expert top-p prune)");
         }
         if serve_knobs::stream_lazy(&environment::ProcessEnv)? {
             eprintln!("long-context: TF_DSV41_STREAM_LAZY is not in this build");
@@ -740,6 +772,9 @@ impl<'a> Model<'a> {
             glue: &glue,
             l2pf: &l2pf_kernels,
             l2pf_settings: l2pf_settings.clone(),
+            router_gemv: router_gemv.as_ref(),
+            router_mode,
+            expert_topp,
             sms,
             ops: &ops,
             exact: &ex,
@@ -780,6 +815,9 @@ impl<'a> Model<'a> {
             glue: &glue,
             l2pf: &l2pf_kernels,
             l2pf_settings: l2pf_settings.clone(),
+            router_gemv: router_gemv.as_ref(),
+            router_mode,
+            expert_topp,
             sms,
             ops: &ops,
             exact: &ex,
@@ -943,6 +981,9 @@ impl<'a> Model<'a> {
             glue,
             l2pf: l2pf_kernels,
             l2pf_settings,
+            router_gemv,
+            router_mode,
+            expert_topp,
             sms,
             ops,
             ex,
@@ -1031,6 +1072,9 @@ impl<'a> Model<'a> {
             glue: &self.glue,
             l2pf: &self.l2pf,
             l2pf_settings: self.l2pf_settings.clone(),
+            router_gemv: self.router_gemv.as_ref(),
+            router_mode: self.router_mode,
+            expert_topp: self.expert_topp,
             sms: self.sms,
             ops: &self.ops,
             exact: &self.ex,

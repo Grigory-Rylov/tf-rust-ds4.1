@@ -41,6 +41,7 @@ use crate::knob_types::PfDense;
 use crate::l2pf;
 use crate::ops::Ops;
 use crate::pfdense;
+use crate::router_gemv;
 use crate::tri::{self, Tri, TritonLaunch};
 use crate::tri_attn;
 use crate::tri_basic;
@@ -189,6 +190,11 @@ pub struct Engine<'a> {
     /// l2pf.cu / l2pace.cu: the table-based L2 prefetch kernels (`TF_DSV41_L2PF`) and their settings.
     pub l2pf: &'a l2pf::Kernels<'a>,
     pub l2pf_settings: l2pf::Settings,
+    /// router_gemv.cu's native MoE router (`TF_DSV41_ROUTER`), None when it is off or its image failed to load, and
+    /// the expert top-p prune (`TF_DSV41_EXPERT_TOPP`; None: off).
+    pub router_gemv: Option<&'a router_gemv::Kernels<'a>>,
+    pub router_mode: router_gemv::RouterMode,
+    pub expert_topp: Option<f64>,
     /// The device's SM count (`tfl2pf`'s grid cap).
     pub sms: u32,
     pub ops: &'a Ops<'a>,

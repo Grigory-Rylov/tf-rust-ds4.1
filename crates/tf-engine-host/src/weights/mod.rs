@@ -183,6 +183,9 @@ pub struct Layer {
     pub idx_wk: Option<Linear>,
     pub idx_k_norm: u64,
     pub gate_w: u64,
+    /// The router gate in bf16 (`moe.gate` of the Zig named pack): `gate_w` (fp16) rounded fp32 -> bf16, built only
+    /// when the native router can run (`TF_DSV41_ROUTER`/`TF_DSV41_EXPERT_TOPP`).
+    pub gate_w_bf16: u64,
     pub gate_b: u64,
     pub gate_b_vl: u64,
     pub experts: Experts,
@@ -439,7 +442,7 @@ fn has_id(ids: &[u32], i: usize) -> bool {
 }
 
 /// IEEE 754 binary16 rounding (round to nearest even), as Zig's `@floatCast(f16, v)`.
-fn narrow_half(v: f32) -> u16 {
+pub fn narrow_half(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32;
@@ -521,12 +524,13 @@ struct Loader<'d, 's, D: Device> {
     span: SpanBuf,
     direct: Option<pack_read::Reader>,
     load_direct: bool,
+    gate_bf16: bool,
     span_bytes: u64,
     span_ns: u128,
 }
 
 impl<'d, 's, D: Device> Loader<'d, 's, D> {
-    fn new(dev: &'d mut D, src: Source<'s>, load_direct: bool) -> Self {
+    fn new(dev: &'d mut D, src: Source<'s>, load_direct: bool, gate_bf16: bool) -> Self {
         Self {
             dev,
             src,
@@ -536,6 +540,7 @@ impl<'d, 's, D: Device> Loader<'d, 's, D> {
             span: SpanBuf::default(),
             direct: None,
             load_direct,
+            gate_bf16,
             span_bytes: 0,
             span_ns: 0,
         }
@@ -642,6 +647,20 @@ impl<'d, 's, D: Device> Loader<'d, 's, D> {
         let key = plain_key(tensor, dtype)?;
         let bytes = entry(&self.src, &mut self.host, &self.span, &key)?;
         upload(self.dev, &mut self.w, tensor, bytes)
+    }
+
+    /// The router gate: the fp16 rank-cache tensor as `gate_w`, and (when `bf16`) the same values rounded fp32 -> bf16
+    /// as `gate_w_bf16` (the Zig named pack's `moe.gate`, `Out::Bf16`).
+    fn gate(&mut self, tensor: &str, bf16: bool) -> Result<(u64, u64), WeightsError> {
+        let key = plain_key(tensor, Some(DType::F16))?;
+        let bytes = entry(&self.src, &mut self.host, &self.span, &key)?;
+        let fp16 = upload(self.dev, &mut self.w, tensor, bytes)?;
+        let mut gate_bf16 = 0;
+        if bf16 {
+            let out = named::f16_to_bf16_bytes(bytes);
+            gate_bf16 = upload(self.dev, &mut self.w, &format!("{tensor}.bf16"), &out)?;
+        }
+        Ok((fp16, gate_bf16))
     }
 
     /// linear(prefix, cols, rows): Exl3Linear.from_tensors in strips.
@@ -1127,6 +1146,7 @@ impl<'d, 's, D: Device> Loader<'d, 's, D> {
             idx_wk: None,
             idx_k_norm: 0,
             gate_w: 0,
+            gate_w_bf16: 0,
             gate_b: 0,
             gate_b_vl: 0,
             experts: Experts::default(),
@@ -1205,7 +1225,10 @@ impl<'d, 's, D: Device> Loader<'d, 's, D> {
                 lay.idx_k_norm = self.plain(&format!("{p}.attn.indexer.k_norm.weight"), None)?;
             }
         }
-        lay.gate_w = self.plain(&format!("{p}.ffn.gate.weight"), Some(DType::F16))?;
+        let want_bf16 = self.gate_bf16;
+        let (gate_w, gate_w_bf16) = self.gate(&format!("{p}.ffn.gate.weight"), want_bf16)?;
+        lay.gate_w = gate_w;
+        lay.gate_w_bf16 = gate_w_bf16;
         lay.gate_b = self.plain(&format!("{p}.ffn.gate.bias"), Some(DType::F32))?;
         let xp = s.expert_parts(c);
         lay.experts = self.experts(
@@ -1257,8 +1280,9 @@ pub fn load<D: Device>(
     s: Split,
     dspark: bool,
     load_direct: bool,
+    gate_bf16: bool,
 ) -> Result<Weights<D::Buffer>, WeightsError> {
-    let mut l = Loader::new(dev, src, load_direct);
+    let mut l = Loader::new(dev, src, load_direct, gate_bf16);
     let embed = l.plain("embed.weight", None)?;
     l.w.embed = embed;
     let norm = l.plain("norm.weight", None)?;
@@ -1629,7 +1653,7 @@ mod tests {
             }
         }
         let mut dev = NoDevice;
-        let mut l = Loader::new(&mut dev, Source::Cache { file: &file, index: &ix }, true);
+        let mut l = Loader::new(&mut dev, Source::Cache { file: &file, index: &ix }, true, false);
 
         let first = ix.get("first").unwrap();
         let last = ix.get("last").unwrap();
@@ -1690,6 +1714,7 @@ mod tests {
             },
             &c,
             s,
+            true,
             true,
             true,
         )
