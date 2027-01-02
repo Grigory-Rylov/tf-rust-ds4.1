@@ -63,6 +63,7 @@ ENGRAM_AIO="${ENGRAM_AIO:-1}"               # TF_DS_ENGRAM_AIO: 1 = Engram reads
 HC_SIDE="${HC_SIDE:-1}"                     # TF_DS_HC_SIDE: 1 = the mHC mixes' side work on a stream of its own (measured +1-2%)
 FIX_K="${FIX_K:-}"                          # TF_DS_FIX_K: force the draft depth k (2..5); empty = the depth rule
 DRAFT_FLOOR="${DRAFT_FLOOR:-}"              # TF_DS_DRAFT_FLOOR: minimum drafts per stream in a shared round (0 = allocator's choice)
+CORPUS_DRAFT="${CORPUS_DRAFT:-}"            # TF_DS_CORPUS_DRAFT: 1 = Tundra's corpus draft (recent replies' tokens propose continuations)
 ROUND_ENV=""; [ -n "$ROUND_ROWS" ] && ROUND_ENV="TF_DS_ROUND_ROWS=$ROUND_ROWS"
 [ -n "$ROUND_MS" ] && ROUND_ENV="$ROUND_ENV TF_DS_ROUND_MS=$ROUND_MS"
 WAVE_ENV=""; [ -n "$WAVE_ADMIT" ] && WAVE_ENV="TF_DS_WAVE_ADMIT=$WAVE_ADMIT"
@@ -153,6 +154,7 @@ PASS_ENV=""
 [ -n "$PASS_FROM" ] && PASS_ENV="$PASS_ENV TF_DS_PASS_FROM=$PASS_FROM"
 FIXK_ENV=""; [ -n "$FIX_K" ] && FIXK_ENV="TF_DS_FIX_K=$FIX_K"
 [ -n "$DRAFT_FLOOR" ] && FIXK_ENV="$FIXK_ENV TF_DS_DRAFT_FLOOR=$DRAFT_FLOOR"
+[ -n "$CORPUS_DRAFT" ] && FIXK_ENV="$FIXK_ENV TF_DS_CORPUS_DRAFT=$CORPUS_DRAFT"
 FILL_CHUNKS="${FILL_CHUNKS:-}"              # TF_FILL_CHUNKS: prefill chunks a step (0 = one go)
 FILL_FIRST="${FILL_FIRST:-}"                # TF_FILL_FIRST: the first step's chunks
 FILL_MANY="${FILL_MANY:-}"                  # TF_FILL_MANY: 1 = a fill step may hold several streams

@@ -111,6 +111,9 @@ pub struct LaneHost {
     pub cache: Option<*mut pc::Store>,
     /// Recall's record: drafts from earlier requests (`lane_host_recall.rs`)
     pub recall: Option<*mut tf_lanes::recall_store::Store>,
+    /// Tundra's corpus draft: recent replies' tokens, shared across jobs (`TF_DS_CORPUS_DRAFT=1`)
+    pub corpus: std::sync::Arc<std::sync::Mutex<proposer::Corpus>>,
+    pub corpus_draft: bool,
     /// the backend prefills `Request.decode_spans` with decoded rows' arithmetic, cache or not
     pub decoded_rows: bool,
     /// the backend's memory counts; None: `Engine.memory` reports none
@@ -159,6 +162,8 @@ pub struct Job {
     pub sink: api::Sink,
     pub stream: stream::Stream,
     pub proposer: Option<Box<SuffixLookup>>,
+    /// Tundra's corpus draft proposer (TF_DS_CORPUS_DRAFT=1): proposes from recent replies' tokens
+    pub corpus_proposer: Option<Box<proposer::CorpusProposer>>,
     /// its reads of Recall's record (`lane_host_recall.rs`)
     pub recall: recalls::Slot,
     pub delivered: usize,
@@ -199,6 +204,7 @@ impl Job {
             // Placeholder until `admit_one` builds the real stream from the request.
             stream: stream::Stream::init(stream::Spec::default()),
             proposer: None,
+            corpus_proposer: None,
             recall: recalls::Slot::default(),
             delivered: 0,
             started: false,
@@ -269,21 +275,37 @@ fn kept_hook(ptr: *mut c_void, s: &mut stream::Stream, at: u32) {
     }
 }
 
-/// A proposer that delegates to the job's `SuffixLookup` by raw pointer (the job owns the lookup).
-struct ProposerPtr(*mut SuffixLookup);
+/// A proposer that delegates to the job's `SuffixLookup` (and the corpus proposer, when on) by raw pointer
+/// (the job owns both).
+struct ProposerPtr(*mut SuffixLookup, *mut proposer::CorpusProposer);
 
 impl proposer::Proposer for ProposerPtr {
     fn propose<'a>(&'a mut self, context: &[u32], max_draft: i64) -> &'a [u32] {
-        // SAFETY: the pointer is the live SuffixLookup owned by the Job for the stream's lifetime.
+        // SAFETY: the pointers are the live proposers owned by the Job for the stream's lifetime.
+        if !self.1.is_null() {
+            let got = unsafe { (&mut *self.1).propose(context, max_draft) };
+            if !got.is_empty() {
+                return got;
+            }
+        }
         unsafe { (&mut *self.0).propose(context, max_draft) }
     }
 
     fn last_match(&self) -> i64 {
+        if !self.1.is_null() {
+            let m = unsafe { (*self.1).last_match };
+            if m > 0 {
+                return m;
+            }
+        }
         unsafe { (*self.0).last_match }
     }
 
     fn observe(&mut self, proposed: i64, accepted: i64) {
         unsafe { (&mut *self.0).observe(proposed, accepted) }
+        if !self.1.is_null() {
+            unsafe { (&mut *self.1).observe(proposed, accepted) }
+        }
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -327,6 +349,8 @@ impl LaneHost {
             lone_job: None,
             cache: None,
             recall: None,
+            corpus: std::sync::Arc::new(std::sync::Mutex::new(proposer::Corpus::new(3, 32768))),
+            corpus_draft: std::env::var("TF_DS_CORPUS_DRAFT").ok().as_deref() == Some("1"),
             decoded_rows: false,
             memory: None,
             explain: None,
@@ -620,12 +644,23 @@ impl LaneHost {
         if started {
             // SAFETY: the stream and its owned grammar are live here; the job is freed at the end.
             unsafe {
+                if self.corpus_draft {
+                    // Tundra's corpus draft: the reply's tokens join the shared corpus for later requests.
+                    let s = &(*job).stream;
+                    if s.prompt_len < s.context.len() {
+                        let reply = &s.context[s.prompt_len..];
+                        if let Ok(mut c) = self.corpus.lock() {
+                            c.append(reply);
+                        }
+                    }
+                }
                 if let Some(g) = (*job).stream.grammar.take() {
                     (*g).deinit();
                     drop(Box::from_raw(g));
                 }
                 (*job).stream.deinit();
                 (*job).proposer = None;
+                (*job).corpus_proposer = None;
                 recalls::release(job);
             }
         }
@@ -736,10 +771,21 @@ impl LaneHost {
             Ok(p) => unsafe { (*job).proposer = Some(Box::new(p)) },
             Err(_) => return self.drop(job, "the drafter could not start"),
         }
+        if self.corpus_draft {
+            // Tundra's corpus draft: a suffix of at least 12 tokens found in recent replies proposes the continuation.
+            let cp = proposer::CorpusProposer::new(self.corpus.clone(), 12, 64);
+            unsafe { (*job).corpus_proposer = Some(Box::new(cp)) };
+        }
         let recall_ptr = recalls::reader(h, job);
         let proposer_box: Option<Box<dyn proposer::Proposer>> = unsafe {
             match (*job).proposer.as_mut() {
-                Some(p) => Some(Box::new(ProposerPtr(p.as_mut() as *mut SuffixLookup))),
+                Some(p) => {
+                    let cp = match (*job).corpus_proposer.as_mut() {
+                        Some(c) => c.as_mut() as *mut proposer::CorpusProposer,
+                        None => std::ptr::null_mut(),
+                    };
+                    Some(Box::new(ProposerPtr(p.as_mut() as *mut SuffixLookup, cp)))
+                }
                 None => None,
             }
         };
@@ -749,6 +795,7 @@ impl LaneHost {
                 Err(_) => {
                     // SAFETY: the job is live; drop the proposer and reader before failing it.
                     unsafe { (*job).proposer = None };
+                    unsafe { (*job).corpus_proposer = None };
                     recalls::release(job);
                     return self.drop(job, "the reply's grammar could not start (xgrammar)");
                 }
@@ -1082,6 +1129,7 @@ impl LaneHost {
             }
             (*job).stream.deinit();
             (*job).proposer = None;
+            (*job).corpus_proposer = None;
             recalls::release(job);
             (*job).started = false;
             (*job).fill_began = false;
@@ -1125,6 +1173,7 @@ impl LaneHost {
             }
             (*job).stream.deinit();
             (*job).proposer = None;
+            (*job).corpus_proposer = None;
             recalls::release(job);
             (*job).started = false;
             (*job).fill_began = false;
