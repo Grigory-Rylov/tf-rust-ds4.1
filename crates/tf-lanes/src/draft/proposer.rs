@@ -397,10 +397,8 @@ impl CorpusProposer {
         &self.out
     }
 
-    pub fn observe(&mut self, proposed: i64, accepted: i64) {
-        self.proposed_tokens += 0;
+    pub fn observe(&mut self, _proposed: i64, accepted: i64) {
         self.accepted_tokens += accepted;
-        let _ = proposed;
     }
 }
 
