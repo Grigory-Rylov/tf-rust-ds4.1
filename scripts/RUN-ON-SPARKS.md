@@ -83,3 +83,34 @@ client-side (TTFT, wall) and engine-side (`/metrics` `request_prefill_seconds` /
 ```bash
 MODE=8k bash /home/grishberg/projects/rust/ds41-rust/scripts/ds41-switch.sh; echo "EXIT=$?"
 ```
+
+## Watchdog and fault injection (zombie serve)
+
+The engine exits on its own when a key part dies: a panic in any thread aborts the process
+(panic hook), the accept loop exits(1) when the engine thread is gone, and a teardown that
+hangs (NCCL destroy / engine-thread join with a dead peer) is cut after 15 s. `native-up.sh`
+restarts on any exit (rc=0 included) unless `$DATA/stop` exists.
+
+Second line of defence: `scripts/watchdog.sh` (systemd user timer `tf-native-watchdog.timer`,
+every 30 s on 213): `/health` fails 3 times in a row while serve is alive -> `kill -9 serve`;
+follower missing 3 times -> kill serve; serve dead but follower alive -> kill the orphan
+follower; serve and wrapper both dead -> start the wrapper.
+
+Fault injection for the tests (env on the serve process):
+
+- `TF_DS_FAULT=panic` — a background thread panics after 5 s; the process must abort with
+  `tensorfold-native: panic in thread ...` in serve.log and the wrapper must restart it.
+- `TF_DS_FAULT=teardown` — the teardown hangs after the listener closes; the process must exit
+  after 15 s with `teardown did not finish in 15 s; exiting` and the wrapper must restart it.
+
+Install the timer on 213 (user systemd):
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp /home/g/ds41-rust/scripts/tf-native-watchdog.{service,timer} ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now tf-native-watchdog.timer
+```
+
+The stale `dsv41-tensorfold.service` (Zig `start.sh`, failed since 01.01) must be disabled so
+it does not fight the Rust engine: `systemctl --user disable --now dsv41-tensorfold.service`.

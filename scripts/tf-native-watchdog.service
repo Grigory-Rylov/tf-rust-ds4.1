@@ -1,0 +1,7 @@
+[Unit]
+Description=Watchdog for the two-node Rust engine (rank 0 on this host, rank 1 on 214)
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=/home/g/ds41-rust/scripts/watchdog.sh
