@@ -64,6 +64,8 @@ pub enum EngineConfigError {
     BadNeighborMode,
     #[error("TF_DS_FIX_K: a whole number")]
     BadFixK,
+    #[error("TF_DS_DRAFT_FLOOR: a whole number")]
+    BadDraftFloor,
     #[error("TF_FILL_CHUNKS, TF_FILL_FIRST and TF_FILL_ROUNDS: whole numbers")]
     BadFill,
     #[error("TF_DS_PASS_ROWS: a multiple of the resume grid, at most the chunk rows")]
@@ -141,6 +143,8 @@ pub struct EngineConfig {
     // Lane settings.
     pub fix_k: Option<usize>,
     pub served_k: ServedK,
+    /// Minimum drafts per stream in a shared round (0: the allocator's own choice).
+    pub draft_floor: u32,
     pub fill_chunks: usize,
     pub fill_first: usize,
     pub fill_many: bool,
@@ -206,6 +210,7 @@ impl Default for EngineConfig {
             imprint_verify: false,
             fix_k: None,
             served_k: ServedK::Off,
+            draft_floor: 0,
             fill_chunks: 0,
             fill_first: 0,
             fill_many: false,
@@ -411,6 +416,10 @@ impl EngineConfig {
         c.served_k = match get("TF_DS_SERVED_K") {
             Some(v) => parse_served_k(&v),
             None => ServedK::Off,
+        };
+        c.draft_floor = match get("TF_DS_DRAFT_FLOOR") {
+            Some(v) => v.parse::<u32>().map_err(|_| EngineConfigError::BadDraftFloor)?,
+            None => 0,
         };
         c.fill_chunks = match get("TF_FILL_CHUNKS") {
             Some(v) => v.parse::<usize>().map_err(|_| EngineConfigError::BadFill)?,

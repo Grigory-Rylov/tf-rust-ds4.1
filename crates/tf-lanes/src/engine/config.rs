@@ -45,6 +45,7 @@ pub struct Model {
     pub shared_costs: Vec<Cost>,            // shared forwards' ms by total rows (timed at load)
     pub draft_probabilities: bool,          // the head gives each drafted node's chance of landing
     pub draft_streams: bool,                // the head drafts every stream of a shared round in one batch
+    pub draft_floor: u32,                   // minimum drafts per stream in a shared round (0: the allocator's choice)
     pub head_trees: bool,                   // the head drafts trees of lanes (DraftRequest.lanes) and holds them
     pub lane_costs: Vec<Cost>,              // a lone stream's window ms by rows, up to its widest tree (timed at load)
     pub lone_copies: bool,                  // a lone stream proposes copies (false: only streams in shared rounds do)
@@ -74,6 +75,7 @@ impl Default for Model {
             shared_costs: Vec::new(),
             draft_probabilities: false,
             draft_streams: false,
+            draft_floor: 0,
             head_trees: false,
             lane_costs: Vec::new(),
             lone_copies: true,
@@ -102,6 +104,7 @@ pub struct Config {
     pub fill_match: u32,  // context tokens a suffix-match branch must match (shorter ones are coincidental phrases)
     pub fill_floor: f64,  // the share of grafted rows a stream must keep to go on reading its chain back every round
     pub draft_streams: bool,
+    pub draft_floor: u32,
     pub head_trees: bool,
     pub head_lanes: u32, // a lone stream's lanes at most, the planner picking each round's (0: the depth rule's chain)
     pub head_depth: u32, // and their depth at most
@@ -196,6 +199,7 @@ impl Config {
             fill_match: 8,
             fill_floor: 0.35,
             draft_streams: m.draft_streams,
+            draft_floor: m.draft_floor,
             head_trees: m.head_trees,
             head_lanes: 0,
             head_depth: 16,

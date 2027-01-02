@@ -26,13 +26,16 @@ pub fn last_pow2(n: usize) -> usize {
 
 /// Reduce.cuh's block width for the mean over a contiguous last dim of d floats (vectorized: d / 4 vector lanes) at
 /// `rows` outputs, 512 threads a block at most (ReduceConfig.set_block_dimension).
-pub fn rms_lanes(d: usize, rows: usize) -> usize {
+///
+/// Batch-invariant (Tundra's RMSNorm): the width is the one-row width for every `rows`, so a row's reduction
+/// order — and its bits — do not depend on how many rows share the launch.
+pub fn rms_lanes(d: usize, _rows: usize) -> usize {
     let dim0 = d / 4;
-    let d0 = if dim0 < 512 { last_pow2(dim0) } else { 512 };
-    let d1 = if rows < 512 { last_pow2(rows) } else { 512 };
-    let bw = d0.min(32);
-    let bh = d1.min(512 / bw);
-    d0.min(512 / bh)
+    if dim0 < 512 {
+        last_pow2(dim0)
+    } else {
+        512
+    }
 }
 
 /// The indexer's weight scale as Python computes it (idx_dim ** -0.5 * idx_heads ** -0.5) and torch passes it (fp32).
@@ -352,16 +355,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn torch_s_reduction_block_widths_for_the_norms_the_forward_takes() {
-        // d 512: 32 lanes from 16 rows up, 64 at 8 rows, 128 at 4 or fewer (the recorded launches' blocks)
-        assert_eq!(rms_lanes(512, 1024), 32);
-        assert_eq!(rms_lanes(512, 16), 32);
-        assert_eq!(rms_lanes(512, 8), 64);
+    fn rms_lanes_is_the_one_row_width_for_every_row_count() {
+        // batch-invariant: the same width at 1 row and at 1024 rows
+        assert_eq!(rms_lanes(512, 1024), 128);
+        assert_eq!(rms_lanes(512, 16), 128);
+        assert_eq!(rms_lanes(512, 8), 128);
         assert_eq!(rms_lanes(512, 4), 128);
         assert_eq!(rms_lanes(512, 1), 128);
         // d 128: 32 vector lanes, always one warp
         assert_eq!(rms_lanes(128, 1), 32);
         assert_eq!(rms_lanes(128, 2048), 32);
+        // d 5120: 512 lanes (the cap)
+        assert_eq!(rms_lanes(5120, 1), 512);
+        assert_eq!(rms_lanes(5120, 64), 512);
     }
 
     #[test]
@@ -396,13 +402,13 @@ mod tests {
             plan_rms_norm(0, 8, 0, 0, 8, 1, 124, 1e-5).err(),
             Some(ExactError::UnsupportedShape)
         );
-        // rows 16, d 512: 32 lanes, h = 16, no shared memory
+        // rows 16, d 512: 128 lanes (the one-row width), h = 4, shared = lanes * h * 4
         let p = plan_rms_norm(0x10, 1024, 0x20, 0x30, 512, 16, 512, 1e-5)
             .unwrap()
             .unwrap();
-        assert_eq!(p.config.grid.x, 1);
-        assert_eq!((p.config.block.x, p.config.block.y), (32, 16));
-        assert_eq!(p.config.shared, 0);
+        assert_eq!(p.config.grid.x, 4);
+        assert_eq!((p.config.block.x, p.config.block.y), (128, 4));
+        assert_eq!(p.config.shared, 2048);
         assert_eq!(p.args.len(), 9);
         assert_eq!(p.args.integer(0), Some(0x10));
         assert_eq!(p.args.integer(1), Some(1024));
@@ -414,7 +420,7 @@ mod tests {
         assert_eq!(p.args.size(7), Some(4));
         assert_eq!(p.args.size(8), Some(4));
         assert_eq!(p.args.integer(7), Some(0x3b00_0000)); // 16 / 8192 = 0.001953125
-        // rows 4, d 512: 128 lanes, h = 4, shared = lanes * h * 4
+        // rows 4, d 512: the same 128 lanes, h = 4, shared = lanes * h * 4
         let p = plan_rms_norm(0x10, 1024, 0x20, 0x30, 512, 4, 512, 1e-5)
             .unwrap()
             .unwrap();

@@ -151,6 +151,20 @@ fn find(costs: &[Cost], width: u32) -> Option<f64> {
     costs.iter().find(|c| c.width == width).map(|c| c.ms)
 }
 
+/// A shared round's floor (basalt's batch_confident_shares): every stream keeps at least `floor`
+/// drafts, capped by the drafts it holds. A lone stream keeps the allocator's own choice.
+pub fn apply_floor(counts: &mut [u32], caps: &[usize], floor: u32) {
+    if floor == 0 || counts.len() < 2 {
+        return;
+    }
+    for (i, c) in counts.iter_mut().enumerate() {
+        let cap = caps.get(i).copied().unwrap_or(0) as u32;
+        if cap > 0 {
+            *c = (*c).max(floor.min(cap));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +175,25 @@ mod tests {
         let probs = vec![vec![0.9, 0.5], vec![0.8]];
         let counts = allocate(&[1, 1], &probs, &empty, 0.0, 8);
         assert_eq!(counts, vec![2, 1]);
+    }
+
+    #[test]
+    fn apply_floor_gives_every_stream_of_a_shared_round_at_least_the_floor() {
+        let mut counts = vec![0u32, 1, 3];
+        apply_floor(&mut counts, &[4, 4, 4], 2);
+        assert_eq!(counts, vec![2, 2, 3]);
+        // capped by the drafts a stream holds
+        let mut counts = vec![0u32, 0];
+        apply_floor(&mut counts, &[1, 0], 2);
+        assert_eq!(counts, vec![1, 0]);
+        // a lone stream keeps the allocator's choice
+        let mut counts = vec![0u32];
+        apply_floor(&mut counts, &[4], 2);
+        assert_eq!(counts, vec![0]);
+        // floor 0 is a no-op
+        let mut counts = vec![0u32, 0];
+        apply_floor(&mut counts, &[4, 4], 0);
+        assert_eq!(counts, vec![0, 0]);
     }
 
     #[test]

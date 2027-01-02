@@ -427,6 +427,8 @@ pub struct Lanes {
     pub stats_off: bool,
     pub fix_k: Option<usize>,
     pub served_k: ServedK,
+    /// Minimum drafts per stream in a shared round (0: the allocator's own choice).
+    pub draft_floor: u32,
     pub solo_overhead: bool,
     pub no_copies: bool,
     drawn: [u32; RING],
@@ -510,6 +512,7 @@ impl Lanes {
             stats_off: stats_mode == 0,
             fix_k: None,
             served_k: ServedK::Off,
+            draft_floor: 0,
             solo_overhead: false,
             no_copies: false,
             drawn: [0; RING],
@@ -657,6 +660,7 @@ impl Lanes {
             shared_costs: self.sc[..m.round_rows.min(self.sc.len())].to_vec(),
             draft_probabilities: drafting,
             draft_streams: drafting,
+            draft_floor: self.draft_floor,
             ..Facts::default()
         }
     }

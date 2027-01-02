@@ -61,6 +61,8 @@ pub enum NativeError {
     BadStreams,
     #[error("BadFixK")]
     BadFixK,
+    #[error("BadDraftFloor")]
+    BadDraftFloor,
     #[error("BadFill")]
     BadFill,
     #[error("BadPassRows")]
@@ -141,6 +143,7 @@ fn native_error(e: EngineConfigError) -> NativeError {
         EngineConfigError::BadStreams => NativeError::BadStreams,
         EngineConfigError::BadNeighborMode => NativeError::BadNeighborMode,
         EngineConfigError::BadFixK => NativeError::BadFixK,
+        EngineConfigError::BadDraftFloor => NativeError::BadDraftFloor,
         EngineConfigError::BadFill => NativeError::BadFill,
         EngineConfigError::BadPassRows => NativeError::BadPassRows,
         EngineConfigError::BadIdxSplit => NativeError::BadIdxSplit,
@@ -246,6 +249,7 @@ impl ModelOptions {
 pub struct LaneSettings {
     pub fix_k: Option<usize>,
     pub served_k: ServedK,
+    pub draft_floor: u32,
     pub fill_chunks: usize,
     pub fill_first: usize,
     pub fill_many: bool,
@@ -268,6 +272,7 @@ impl LaneSettings {
         Self {
             fix_k: c.fix_k,
             served_k: c.served_k,
+            draft_floor: c.draft_floor,
             fill_chunks: c.fill_chunks,
             fill_first: c.fill_first,
             fill_many: c.fill_many,
@@ -503,6 +508,7 @@ pub fn open_config(
     let m_ptr: *mut Model<'static> = Box::into_raw(Box::new(model));
     let mut lanes = Box::new(Lanes::init(m_ptr));
     lanes.fix_k = lane.fix_k;
+    lanes.draft_floor = lane.draft_floor;
     lanes.served_k = match lane.served_k {
         ServedK::Off => crate::lanes::ServedK::Off,
         ServedK::All => crate::lanes::ServedK::All,

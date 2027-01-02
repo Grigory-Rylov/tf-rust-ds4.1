@@ -405,13 +405,17 @@ pub fn allocate(e: &mut Engine, plans: &mut [Plan]) -> BackendResult<()> {
         n,
         if n > 0 { plans[0].kind } else { Kind::None },
     );
-    let counts = alloc::allocate(
+    let mut counts = alloc::allocate(
         &fixed,
         &probs,
         &e.cfg.shared_costs,
         overhead,
         n.max(e.cfg.batch_rows as usize) as u64,
     );
+    // A shared round's floor: every stream keeps at least `draft_floor` drafts (basalt's
+    // batch_confident_shares: at least 2, at most 4), capped by the drafts it holds.
+    let caps: Vec<usize> = probs.iter().map(|p| p.len()).collect();
+    alloc::apply_floor(&mut counts, &caps, e.cfg.draft_floor);
     for i in 0..n {
         let c = counts[i];
         let p = &mut plans[i];
