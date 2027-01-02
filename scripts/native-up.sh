@@ -25,18 +25,21 @@ ENVV="TF_TP_MASTER=10.100.80.1 TF_TP_PORT=29571 TF_TP_WORLD=2 TF_DS_RANK_CACHE=$
 # The engine only completes its NCCL rendezvous when spawned by sshd (every manual and
 # switch-script launch), not as a direct systemd child: the unit therefore loops a
 # loopback ssh so the process keeps the known-good lineage and environment.
+# A clean exit (rc=0) is not a stop: the engine exits 0 on a bounded teardown too, and the wrapper
+# must bring it back. Only the stop marker ends the loop.
 if [ "$RANK" = 0 ]; then
   while :; do
     ssh -o BatchMode=yes -o StrictHostKeyChecking=no localhost "cd $DATA && exec env $ENVV $BIN serve $MODEL --host 0.0.0.0 --port 8888 --name DeepSeek-V4.1-Flash-1214 --context 524288 --max-tokens 65536 --temperature 1.0 --top-p 0.95 --top-k 20 --parallel 4 --prompt-cache-gib 64"
     rc=$?
-    [ "$rc" -eq 0 ] && break
+    [ -e "$DATA/stop" ] && break
     echo "serve exited rc=$rc, restarting" >&2
+    sleep 2
   done
 else
   while :; do
     ssh -o BatchMode=yes -o StrictHostKeyChecking=no localhost "cd $DATA && exec env $ENVV $BIN follow $MODEL $DATA/kit --context 524288 --pool 2097152 --streams 4"
     rc=$?
-    [ "$rc" -eq 0 ] && break
+    [ -e "$DATA/stop" ] && break
     echo "follow exited rc=$rc, retry in 10s" >&2
     sleep 10
   done

@@ -34,6 +34,51 @@ use tf_template::{self as template, Problem};
 static STOP: AtomicBool = AtomicBool::new(false);
 static NEXT_JOB: AtomicU64 = AtomicU64::new(1);
 
+/// Any panic in any thread kills the process: a dead engine thread or listener must not leave a
+/// process that holds the GPU and answers nothing (the wrapper restarts it).
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>");
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| info.payload().downcast_ref::<String>().map(|s| s.as_str()))
+            .unwrap_or("<non-string panic>");
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_default();
+        eprintln!("tensorfold-native: panic in thread '{name}' at {loc}: {msg}");
+        let _ = std::io::stderr().flush();
+        std::process::abort();
+    }));
+}
+
+/// Teardown can block on a peer that is gone (NCCL destroy, the engine thread's join): a process
+/// that closed its listener but never exits is a zombie holding the GPU. Bound it.
+fn arm_teardown_watchdog(secs: u64) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(secs));
+        eprintln!("tensorfold-native: teardown did not finish in {secs} s; exiting");
+        let _ = std::io::stderr().flush();
+        std::process::exit(0);
+    });
+}
+
+/// Fault injection for the watchdog tests: `TF_DS_FAULT=panic` panics in a background thread after
+/// 5 s (the panic hook must abort the process); `TF_DS_FAULT=teardown` hangs the teardown after
+/// the listener closes (the teardown watchdog must exit the process).
+fn arm_fault() {
+    if std::env::var("TF_DS_FAULT").ok().as_deref() == Some("panic") {
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(5));
+            panic!("injected fault: background thread panic");
+        });
+    }
+}
+
 extern "C" fn on_signal(_: libc::c_int) {
     STOP.store(true, Ordering::Release);
 }
@@ -1373,6 +1418,7 @@ fn run(args: Args) -> Result<(), String> {
         .set_nonblocking(true)
         .map_err(|e| format!("listener: {e}"))?;
     install_signals();
+    arm_fault();
     let mut out = std::io::stdout();
     let _ = writeln!(
         out,
@@ -1381,6 +1427,10 @@ fn run(args: Args) -> Result<(), String> {
     );
     let _ = out.flush();
     while !STOP.load(Ordering::Acquire) {
+        if !tf_lane_host::lane_host::ENGINE_ALIVE.load(Ordering::Acquire) {
+            eprintln!("tensorfold-native: engine thread exited; exiting");
+            std::process::exit(1);
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
@@ -1403,6 +1453,14 @@ fn run(args: Args) -> Result<(), String> {
                 eprintln!("tensorfold-native: accept error: {e}");
                 std::thread::sleep(Duration::from_millis(50));
             }
+        }
+    }
+    arm_teardown_watchdog(15);
+    if std::env::var("TF_DS_FAULT").ok().as_deref() == Some("teardown") {
+        eprintln!("tensorfold-native: injected fault: teardown hangs");
+        let _ = std::io::stderr().flush();
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
         }
     }
     Ok(())
@@ -1590,6 +1648,7 @@ mod tests {
 }
 
 fn main() {
+    install_panic_hook();
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         usage();

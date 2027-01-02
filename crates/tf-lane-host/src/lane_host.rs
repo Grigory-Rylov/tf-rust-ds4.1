@@ -22,6 +22,10 @@ use crate::lane_host_recall as recalls;
 use crate::lane_host_rows as rows_host;
 use crate::lane_host_status as status;
 
+/// Set while the engine thread runs; cleared when it returns. The HTTP listener exits the process
+/// when the engine thread is gone: a listener answering requests nobody serves is a zombie.
+pub static ENGINE_ALIVE: AtomicBool = AtomicBool::new(false);
+
 const FULL_RETRY_NS: i64 = 1_000_000_000;
 const LONG_PASS_NS: i64 = 1_000_000_000;
 const FINISH_NS: i64 = 5 * 1_000_000_000;
@@ -346,6 +350,8 @@ impl LaneHost {
     }
 
     pub fn start(&mut self) -> std::io::Result<()> {
+        // Set before the spawn so the listener never sees a false "engine gone" in the start race.
+        ENGINE_ALIVE.store(true, Ordering::Release);
         // SAFETY: the thread joins before `stop`/drop; the host lives until then (as in Zig's Thread.spawn).
         let addr = self as *mut LaneHost as usize;
         let thread = std::thread::Builder::new()
@@ -1177,6 +1183,7 @@ fn run(h: *mut LaneHost) {
             }
             if left == 0 {
                 rows_host::flush(h);
+                ENGINE_ALIVE.store(false, Ordering::Release);
                 return;
             }
             ends::close_all(h);
